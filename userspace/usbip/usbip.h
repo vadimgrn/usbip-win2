@@ -8,6 +8,7 @@
 #include <libusbip/remote.h>
 
 #include <set>
+#include <stop_token>
 #include <string>
 
 namespace usbip
@@ -34,6 +35,8 @@ struct attach_args
         bool stop{};
         bool once{};
         receive_mode recv_mode = receive_mode::zero_copy;
+        isolation iso_mode = isolation::none;
+        std::string user;
 
         // --persistent,--stashed
         bool persistent{};
@@ -63,7 +66,11 @@ struct port_args
 {
         std::set<int> ports;
         bool persistent{};
+        bool map_volumes{};
 };
 bool cmd_port(const port_args &args);
+
+bool should_isolate_volumes_in_session(_In_ const device_config &cfg) noexcept;
+bool isolate_and_print_volumes(_In_ HANDLE dev, _In_ int port, _In_ bool terse, _In_ std::stop_token stoken);
 
 } // namespace usbip

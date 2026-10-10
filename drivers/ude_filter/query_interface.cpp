@@ -6,6 +6,8 @@
 #include "trace.h"
 #include "query_interface.tmh"
 
+#include <usbip/offsetof_ex.h>
+
 #include <usb.h>
 #include <usbbusif.h>
 
@@ -37,19 +39,19 @@ namespace
  */
 _Function_class_(PUSB_BUSIFFN_QUERY_BUS_TIME)
 _IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
+_IRQL_requires_max_(HIGH_LEVEL)
 _Must_inspect_result_ NTSTATUS USB_BUSIFFN QueryBusTime(
-	_In_opt_ void*, // BusContext
-	_Out_opt_ ULONG *CurrentUsbFrame)
+        _In_opt_ void*, // BusContext
+        _Out_opt_ ULONG *CurrentUsbFrame)
 {
-	if (!CurrentUsbFrame) { // like usbport.sys and Microsoft/ReactOS ucx01000.sys do
-		return STATUS_INVALID_PARAMETER;
-	}
+        if (!CurrentUsbFrame) { // like usbport.sys and Microsoft/ReactOS ucx01000.sys do
+                return STATUS_INVALID_PARAMETER;
+        }
 
-	static LONG frame;
-	*CurrentUsbFrame = InterlockedIncrement(&frame);
+        static LONG frame;
+        *CurrentUsbFrame = InterlockedIncrement(&frame);
 
-	return STATUS_SUCCESS;
+        return STATUS_SUCCESS;
 }
 
 /*
@@ -65,20 +67,43 @@ _Must_inspect_result_ NTSTATUS USB_BUSIFFN QueryBusTime(
  */
 _Function_class_(PUSB_BUSIFFN_QUERY_BUS_TIME_EX)
 _IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
+_IRQL_requires_max_(HIGH_LEVEL)
 _Must_inspect_result_ NTSTATUS USB_BUSIFFN QueryBusTimeEx(
-	_In_opt_ void *BusContext,
-	_Out_opt_ ULONG *HighSpeedFrameCounter)
+        _In_opt_ void *BusContext,
+        _Out_opt_ ULONG *HighSpeedFrameCounter)
 {
-	if (!HighSpeedFrameCounter) {
-		return STATUS_INVALID_PARAMETER;
-	}
+        if (!HighSpeedFrameCounter) {
+                return STATUS_INVALID_PARAMETER;
+        }
 
-	auto st = QueryBusTime(BusContext, HighSpeedFrameCounter);
-	if (NT_SUCCESS(st)) {
-		*HighSpeedFrameCounter <<= 3; // 8 micro-frames per 1ms frame
-	}
-	return st;
+        ULONG frame;
+        auto st = QueryBusTime(BusContext, &frame);
+        if (NT_SUCCESS(st)) {
+                *HighSpeedFrameCounter = frame << 3; // 8 micro-frames per 1ms frame
+        }
+        return st;
+}
+
+template <typename Fn>
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED void substitute_if_failed(
+        _Inout_ Fn* &fn, _In_opt_ void *bus_ctx, _In_ Fn *replacement, _In_z_ const char *name)
+{
+        PAGED_CODE();
+
+        if (!fn) {
+                TraceDbg("%s is NULL, substituted", name);
+                fn = replacement;
+                return;
+        }
+
+        ULONG dummy;
+        auto st = fn(bus_ctx, &dummy);
+        if (!NT_SUCCESS(st)) {
+                TraceDbg("%s -> %!STATUS!, substituted", name, st);
+                fn = replacement;
+        }
 }
 
 } // namespace
@@ -89,45 +114,37 @@ _Must_inspect_result_ NTSTATUS USB_BUSIFFN QueryBusTimeEx(
  */
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED NTSTATUS usbip::query_interface(_Inout_ [[maybe_unused]] filter_ext &fltr, _Inout_ _USB_BUS_INTERFACE_USBDI_V3 &r)
+PAGED void usbip::query_interface(_Inout_ INTERFACE &iface, _In_ USHORT size)
 {
-	PAGED_CODE();
+        PAGED_CODE();
 
-	const auto end = offsetof(_USB_BUS_INTERFACE_USBDI_V3, QueryBusTime) + sizeof(r.QueryBusTime);
-	const auto ex_end = offsetof(_USB_BUS_INTERFACE_USBDI_V3, QueryBusTimeEx) + sizeof(r.QueryBusTimeEx);
+        constexpr auto end = offset_plus_size(_USB_BUS_INTERFACE_USBDI_V3, QueryBusTime);
+        constexpr auto ex_end = offset_plus_size(_USB_BUS_INTERFACE_USBDI_V3, QueryBusTimeEx);
 
-	if (r.Size < end) {
-		return STATUS_INVALID_PARAMETER;
-	}
+        if (size < end) {
+                Trace(TRACE_LEVEL_WARNING, "buffer size %hu < %Iu", size, end);
+                return;
+        }
 
-	switch (ULONG dummy; r.Version) {
-	case USB_BUSIF_USBDI_VERSION_3:
-		if (r.Size < ex_end) {
-			return STATUS_INVALID_PARAMETER;
-		}
-		if (!r.QueryBusTimeEx) {
-			TraceDbg("QueryBusTimeEx is NULL, substituted");
-			r.QueryBusTimeEx = QueryBusTimeEx;
-		} else if (auto st = r.QueryBusTimeEx(r.BusContext, &dummy); !NT_SUCCESS(st)) {
-			TraceDbg("QueryBusTimeEx -> %!STATUS!, substituted", st);
-			r.QueryBusTimeEx = QueryBusTimeEx;
-		}
-		[[fallthrough]];
-	case USB_BUSIF_USBDI_VERSION_2:
-	case USB_BUSIF_USBDI_VERSION_1:
-	case USB_BUSIF_USBDI_VERSION_0:
-		if (!r.QueryBusTime) {
-			TraceDbg("QueryBusTime is NULL, substituted");
-			r.QueryBusTime = QueryBusTime;
-		} else if (auto st = r.QueryBusTime(r.BusContext, &dummy); !NT_SUCCESS(st)) {
-			TraceDbg("QueryBusTime -> %!STATUS!, substituted", st);
-			r.QueryBusTime = QueryBusTime;
-		}
-		break;
-	default:
-		Trace(TRACE_LEVEL_WARNING, "Unexpected USB_BUSIF_USBDI_VERSION_%lu", r.Version);
-		break;
-	}
+        auto cb = min(iface.Size, size);
+        if (cb < end) {
+                Trace(TRACE_LEVEL_WARNING, "Size %hu (buffer %hu) < %Iu", iface.Size, size, end);
+                return;
+        }
 
-	return STATUS_SUCCESS;
+        auto &r = reinterpret_cast<_USB_BUS_INTERFACE_USBDI_V3&>(iface);
+        substitute_if_failed(r.QueryBusTime, r.BusContext, QueryBusTime, "QueryBusTime");
+
+        if (r.Version > USB_BUSIF_USBDI_VERSION_3) {
+                Trace(TRACE_LEVEL_WARNING, "Unexpected USB_BUSIF_USBDI_VERSION_%hu", r.Version);
+        }
+
+        if (r.Version >= USB_BUSIF_USBDI_VERSION_3) {
+                if (cb >= ex_end) {
+                        substitute_if_failed(r.QueryBusTimeEx, r.BusContext, QueryBusTimeEx, "QueryBusTimeEx");
+                } else {
+                        Trace(TRACE_LEVEL_WARNING, "V%hu Size %hu (buffer %hu) < %Iu",
+                                                   r.Version, iface.Size, size, ex_end);
+                }
+        }
 }

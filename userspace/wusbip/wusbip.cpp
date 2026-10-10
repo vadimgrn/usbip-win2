@@ -12,8 +12,8 @@
 #include "log.h"
 #include "app.h"
 
-#include <libusbip/remote.h>
 #include <libusbip/persistent.h>
+#include <libusbip/volume_isolation.h>
 #include <libusbip/src/file_ver.h>
 
 #include <wx/event.h>
@@ -30,6 +30,8 @@
 #include <wx/iconbndl.h>
 #include <wx/bmpbndl.h>
 
+#include <algorithm>
+#include <cstddef>
 #include <format>
 #include <set>
 
@@ -102,24 +104,18 @@ constexpr auto is_port_residual(_In_ state st)
         }
 }
 
-template <typename F>
-struct scope_guard
-{
-        F fn;
-
-        explicit scope_guard(F f) : fn(std::move(f)) {}
-        ~scope_guard() { fn(); }
-
-        scope_guard(const scope_guard&) = delete;
-        scope_guard& operator=(const scope_guard&) = delete;
-};
-
 template<typename T>
 requires std::three_way_comparable<T>
 auto as_set(_In_ std::vector<T> v)
 {
         return std::set<T>(std::make_move_iterator(v.begin()),
                            std::make_move_iterator(v.end()));
+}
+
+bool should_isolate_volumes_in_session(_In_ const device_config &cfg) noexcept
+{
+        return cfg.iso_mode == isolation::session ||
+               (cfg.iso_mode == isolation::user && (cfg.user.empty() || is_current_user_sid(cfg.user)));
 }
 
 void log(_In_ const device_state &st)
@@ -144,18 +140,18 @@ void log(_In_ const wxTreeListCtrl &tree, _In_ wxTreeListItem dev, _In_ const wx
 
         auto s = wxString::Format(
                         L"%s:%s/%s, port '%s', devid '%s', speed '%s', vendor '%s', product '%s', "
-                        L"serial '%s', state '%s', auto '%s', mode '%s', notes '%s', source '%s'", 
+                        L"serial '%s', state '%s', auto '%s', mode '%s', notes '%s', source '%s'",
                         prefix, url,
                         tree.GetItemText(dev, COL_BUSID),
                         tree.GetItemText(dev, COL_PORT),
                         tree.GetItemText(dev, COL_DEVID),
                         tree.GetItemText(dev, COL_SPEED),
-                        tree.GetItemText(dev, COL_VENDOR), 
-                        tree.GetItemText(dev, COL_PRODUCT), 
-                        tree.GetItemText(dev, COL_SERIAL), 
-                        tree.GetItemText(dev, COL_STATE), 
-                        tree.GetItemText(dev, COL_PERSISTENT), 
-                        tree.GetItemText(dev, COL_RECEIVE_MODE), 
+                        tree.GetItemText(dev, COL_VENDOR),
+                        tree.GetItemText(dev, COL_PRODUCT),
+                        tree.GetItemText(dev, COL_SERIAL),
+                        tree.GetItemText(dev, COL_STATE),
+                        tree.GetItemText(dev, COL_PERSISTENT),
+                        tree.GetItemText(dev, COL_RECEIVE_MODE),
                         tree.GetItemText(dev, COL_NOTES),
                         tree.GetItemText(dev, COL_SOURCE_ID));
 
@@ -179,6 +175,11 @@ auto load_license()
         }
 
         auto txt = LockResource(hmem);
+        if (!txt) {
+                auto err = GetLastError();
+                return s = wxString::Format(_("LockResource error %lu\n%s"), err, wxSysErrorMsg(err));
+        }
+
         auto len = SizeofResource(nullptr, hres);
 
         return s = wxString::FromAscii(static_cast<const char*>(txt), len);
@@ -308,7 +309,7 @@ auto is_server(_In_ const wxTreeListCtrl &tree, _In_ wxTreeListItem item) // pre
  */
 auto is_empty(_In_ const wxTreeListCtrl &tree, _In_ wxTreeListItem dev) // predicate_f
 {
-        auto &s = tree.GetItemText(dev, COL_DEVID); 
+        auto &s = tree.GetItemText(dev, COL_DEVID);
         return s.empty();
 }
 
@@ -354,18 +355,26 @@ auto make_device_config(
                         tree.GetItemText(device, COL_RECEIVE_MODE));
 }
 
-auto get_persistent(_In_ const Handle &vhci = get_vhci())
+/*
+ * Opens separate handle to avoid blocking the GUI thread if an attach operation is in progress.
+ */
+std::set<device_config> get_persistent()
 {
-        std::set<device_config> result;
-
-        if (auto v = vhci::get_persistent(vhci.get())) {
-                result = as_set(*v);
-        } else {
+        auto dev = vhci::open();
+        if (!dev) {
                 auto err = GetLastError();
-                wxLogVerbose(_("Could not get persistent info\nError %lu\n%s"), err, get_last_error_msg(err));
+                wxLogVerbose(_("Could not open vhci device\nError %lu\n%s"), err, get_last_error_msg(err));
+                return {};
         }
 
-        return result;
+        auto v = vhci::get_persistent(dev.get());
+        if (!v) {
+                auto err = GetLastError();
+                wxLogVerbose(_("Could not get persistent info\nError %lu\n%s"), err, get_last_error_msg(err));
+                return {};
+        }
+
+        return as_set(std::move(*v));
 }
 
 auto get_saved()
@@ -441,13 +450,139 @@ auto get_servers(_In_ const std::vector<device_columns> &devices)
         return servers;
 }
 
+auto get_exportable_devices(_In_ wxWindow *parent, _In_ const wxString &host, _In_ const wxString &port)
+        -> std::optional<std::vector<usb_device>>
+{
+        std::optional<std::vector<usb_device>> devices;
+        DWORD err{};
+
+        auto f = [&devices, &err, host = host.utf8_string(), svc = port.utf8_string()] (std::stop_token stoken)
+        {
+                auto sock = connect(host, svc, stoken);
+                if (!sock) {
+                        err = GetLastError();
+                        return;
+                }
+
+                std::stop_callback stop_cb(stoken, [s = sock.get()] noexcept { cancel_io(s); });
+
+                devices = usbip::get_exportable_devices(sock.get());
+                if (!devices) {
+                        err = stoken.stop_requested() ? ERROR_CANCELLED : GetLastError();
+                }
+        };
+
+        auto msg = wxString::Format(L"%s:%s", host, port);
+        run_cancellable(parent, msg, _("Querying devices"), std::move(f));
+
+        switch (err) {
+        case ERROR_SUCCESS:
+                break;
+        case WSA_E_CANCELLED:
+        case ERROR_CANCELLED:
+                return {};
+        default:
+                wxLogError(_("Could not query devices from %s:%s\nError %lu\n%s"),
+                              host, port, err, get_last_error_msg(err));
+                return {};
+        }
+
+        return devices;
+}
+
+void update_server_history(_Inout_ wxComboBox &cb, _In_ const wxString &host)
+{
+        if (cb.FindString(host) != wxNOT_FOUND) {
+                // already exists
+        } else if (cb.Append(host); cb.GetCount() > 32) {
+                cb.Delete(0);
+        }
+}
+
+bool equal_persistent(_In_ const std::vector<device_config> &a, _In_ const std::vector<device_config> &b)
+{
+        if (a.size() != b.size()) {
+                return false;
+        }
+
+        auto sa = as_set(a);
+        auto sb = as_set(b);
+        if (sa.size() != a.size() || sb.size() != b.size() || sa.size() != sb.size()) {
+                return false;
+        }
+
+        auto full_eq = [] (const device_config &x, const device_config &y) {
+                return  x.location == y.location &&
+                        x.serial == y.serial &&
+                        x.recv_mode == y.recv_mode &&
+                        x.iso_mode == y.iso_mode &&
+                        x.user == y.user;
+        };
+
+        return std::equal(sa.begin(), sa.end(), sb.begin(), full_eq);
+}
+
+std::optional<device_state> read_device_state_overlapped(
+        _In_ HANDLE dev,
+        _Inout_ std::vector<std::byte> &buf,
+        _In_ HANDLE io_evt,
+        _In_ HANDLE stop_evt,
+        _In_ const std::stop_token &stoken)
+{
+        if (stoken.stop_requested()) {
+                SetLastError(ERROR_OPERATION_ABORTED);
+                return std::nullopt;
+        }
+
+        if (!ResetEvent(io_evt)) {
+                return std::nullopt;
+        }
+
+        DWORD actual{};
+        OVERLAPPED ov { .hEvent = io_evt };
+
+        if (!ReadFile(dev, buf.data(), static_cast<DWORD>(buf.size()), &actual, &ov)) {
+                if (GetLastError() != ERROR_IO_PENDING) {
+                        return std::nullopt;
+                }
+
+                HANDLE handles[] { stop_evt, io_evt };
+                switch (WaitForMultipleObjects(static_cast<DWORD>(std::size(handles)), handles, false, INFINITE)) {
+                case WAIT_OBJECT_0:
+                        vhci::cancel_io(dev, &ov);
+                        GetOverlappedResult(dev, &ov, &actual, true);
+                        SetLastError(ERROR_OPERATION_ABORTED);
+                        return std::nullopt;
+                case WAIT_OBJECT_0 + 1:
+                        if (!GetOverlappedResult(dev, &ov, &actual, false)) {
+                                return std::nullopt;
+                        }
+                        break;
+                default: {
+                        auto err = GetLastError();
+                        vhci::cancel_io(dev, &ov);
+                        GetOverlappedResult(dev, &ov, &actual, true);
+                        SetLastError(err);
+                        return std::nullopt;
+                }
+                }
+        }
+
+        if (!actual) {
+                SetLastError(ERROR_HANDLE_EOF);
+                return std::nullopt;
+        }
+
+        return vhci::get_device_state(buf.data(), actual);
+}
+
 } // namespace
 
 
 class DeviceStateEvent : public wxEvent
 {
 public:
-        DeviceStateEvent(_In_ device_state st) : 
+        DeviceStateEvent(_In_ device_state st) :
                 wxEvent(0, EVT_DEVICE_STATE),
                 m_state(std::move(st)) {}
 
@@ -465,13 +600,14 @@ wxDEFINE_EVENT(EVT_DEVICE_STATE, DeviceStateEvent);
 MainFrame* MainFrame::create(_In_ Handle read, _In_ int appearance)
 {
         auto frame = new MainFrame(std::move(read), appearance);
+        frame->start_volume_thread();
         frame->start_read_thread();
         return frame;
 }
 
-MainFrame::MainFrame(_In_ Handle read, _In_ int appearance) : 
+MainFrame::MainFrame(_In_ Handle read, _In_ int appearance) :
         Frame(nullptr),
-        m_log(new LogWindow(this, 
+        m_log(new LogWindow(this,
                 m_menu_log->FindItem(ID_TOGGLE_LOG_WINDOW),
                 m_menu_view->FindItem(wxID_ZOOM_IN),
                 m_menu_view->FindItem(wxID_ZOOM_OUT),
@@ -480,7 +616,7 @@ MainFrame::MainFrame(_In_ Handle read, _In_ int appearance) :
 {
         wxASSERT(m_read);
         check_view_appearance(appearance);
-        
+
         init();
         restore_state();
         post_refresh();
@@ -489,6 +625,7 @@ MainFrame::MainFrame(_In_ Handle read, _In_ int appearance) :
 MainFrame::~MainFrame()
 {
         break_and_join_read_loop();
+        enable_library_log(false);
         m_treeListCtrl->SetItemComparator(nullptr);
 }
 
@@ -497,6 +634,11 @@ void MainFrame::break_and_join_read_loop()
         if (m_read_thread.joinable()) {
                 m_read_thread.request_stop();
                 m_read_thread.join();
+        }
+        if (m_vol_thread.joinable()) {
+                m_vol_thread.request_stop();
+                m_vol_cv.notify_all();
+                m_vol_thread.join();
         }
 }
 
@@ -517,6 +659,8 @@ void MainFrame::check_view_appearance(_In_ int appearance)
  */
 void MainFrame::init()
 {
+        init_library_log();
+
         m_log->SetVerbose(true); // produce messages for wxLOG_Info
         m_log->SetLogLevel(DEFAULT_LOGLEVEL);
 
@@ -524,7 +668,7 @@ void MainFrame::init()
         SetTitle(app_name);
 
         SetIcons(wxIconBundle(L"USBip", nullptr)); // see wusbip.rc
-        
+
         if (auto cfg = wxConfig::Get()) {
                 cfg->SetStyle(wxCONFIG_USE_LOCAL_FILE);
         }
@@ -544,7 +688,7 @@ void MainFrame::init()
 /*
  * FIXME: set first column bold.
  * FIXME: wxTreeListCtrl::OnMouseWheel event does not work if it is set in wxFormBuilder
- * 
+ *
  * MEDIUM FOREST GREEN
  * FOREST GREEN
  * CADET BLUE
@@ -576,7 +720,7 @@ wxWithImages::Images MainFrame::get_tree_images()
         auto stock_bmp = wxArtProvider::GetBitmap(wxASCII_STR(wxART_GO_HOME), wxASCII_STR(wxART_LIST));
         auto size = stock_bmp.GetSize();
 
-        return wxWithImages::Images { 
+        return wxWithImages::Images {
                 wxBitmapBundle::FromSVGResource(wxASCII_STR(dark ? "computer_svg_dark" : "computer_svg"), size),
                 wxBitmapBundle::FromSVGResource(wxASCII_STR(dark ? "usb_svg_dark" : "usb_svg"), size)
         };
@@ -655,35 +799,197 @@ void MainFrame::iconize_to_tray()
 void MainFrame::start_read_thread()
 {
         wxASSERT(!m_read_thread.joinable());
-        m_read_thread = std::jthread([this] (std::stop_token stoken) { read_loop(stoken); });
+
+        auto f = [this] (std::stop_token stoken)
+        {
+                auto io_evt = create_cancel_event();
+                auto stop_evt = create_cancel_event();
+                if (!(io_evt && stop_evt)) {
+                        auto err = GetLastError();
+                        wxLogError(_("create_cancel_event error %lu\n%s"), err, get_last_error_msg(err));
+                        return;
+                }
+
+                std::stop_callback stop_cb(stoken, [evt = stop_evt.get()] noexcept { SetEvent(evt); });
+                std::vector<std::byte> buf(vhci::get_device_state_size());
+
+                while (!stoken.stop_requested()) {
+                        auto state = read_device_state_overlapped(m_read.get(), buf, io_evt.get(), stop_evt.get(), stoken);
+                        if (!state || stoken.stop_requested()) {
+                                break;
+                        }
+                        QueueEvent(new DeviceStateEvent(std::move(*state)));
+                }
+
+                if (auto err = GetLastError(); !(err == ERROR_OPERATION_ABORTED || stoken.stop_requested())) {
+                        wxLogError(_("vhci::read_device_state error %lu\n%s"), err, get_last_error_msg(err));
+                }
+        };
+
+        m_read_thread = std::jthread(std::move(f));
 }
 
-void MainFrame::read_loop(std::stop_token stoken)
+void MainFrame::start_volume_thread()
 {
-        scope_guard guard([this] {
-                std::lock_guard<std::mutex> lock(m_read_close_mtx);
-                m_read.close();
-        });
+        wxASSERT(!m_vol_thread.joinable());
 
-        std::stop_callback stop_cb(stoken, [this] {
-                std::lock_guard<std::mutex> lock(m_read_close_mtx);
-                if (m_read) {
-                        vhci::cancel_io(m_read.get());
-                }
-        });
+        auto f = [this] (std::stop_token stoken)
+        {
+                while (!stoken.stop_requested()) {
+                        int port{};
+                        ULONG source_id{};
+                        {
+                                std::unique_lock lck(m_vol_mtx);
+                                if (!m_vol_cv.wait(lck, stoken, [this] { return !m_vol_queue.empty(); })) {
+                                        break;
+                                }
+                                auto item = m_vol_queue.front();
+                                m_vol_queue.pop_front();
+                                port = item.first;
+                                source_id = item.second;
 
-        while (!stoken.stop_requested()) {
-                auto state = vhci::read_device_state(m_read.get());
-                if (!state || stoken.stop_requested()) {
-                        break;
+                                if (auto it = m_isolated_volumes.find(port);
+                                    it != m_isolated_volumes.end() && it->second.first == source_id) {
+                                        continue;
+                                }
+                                if (!m_vol_in_progress.try_emplace(port, source_id).second) {
+                                        continue;
+                                }
+                        }
+
+                        auto erase_in_progress = [this, port, source_id] () {
+                                std::scoped_lock lck(m_vol_mtx);
+                                auto it = m_vol_in_progress.find(port);
+                                if (it != m_vol_in_progress.end() && it->second == source_id) {
+                                        m_vol_in_progress.erase(it);
+                                        return true;
+                                }
+                                return false;
+                        };
+
+                        auto vhci = vhci::open();
+                        if (!vhci) {
+                                erase_in_progress();
+                                continue;
+                        }
+
+                        auto vols = isolate_port_volumes(vhci.get(), port, 4000, stoken);
+                        if (stoken.stop_requested()) {
+                                erase_in_progress();
+                                break;
+                        }
+
+                        if (!vols) {
+                                auto err = GetLastError();
+                                if ((err == ERROR_ACCESS_DENIED || err == ERROR_INVALID_PARAMETER) &&
+                                    erase_in_progress()) {
+                                        vhci::detach(vhci.get(), port);
+                                        CallAfter([port, err] {
+                                                wxLogError(_("Storage volume isolation failed on port %d\nError %lu\n%s"),
+                                                           port, err, get_last_error_msg(err));
+                                        });
+                                } else {
+                                        erase_in_progress();
+                                }
+                                continue;
+                        }
+
+                        DWORD dacl_err = ERROR_SUCCESS;
+                        for (const auto &v: *vols) {
+                                if (v.dacl_error) {
+                                        dacl_err = v.dacl_error;
+                                        break;
+                                }
+                        }
+
+                        if (dacl_err) {
+                                if (erase_in_progress()) {
+                                        vhci::detach(vhci.get(), port);
+                                        CallAfter([port, dacl_err] {
+                                                wxLogError(_("Storage volume DACL hardening failed on port %d\nError %lu\n%s"),
+                                                           port, dacl_err, get_last_error_msg(dacl_err));
+                                        });
+                                }
+                                continue;
+                        }
+
+                        bool still_active{};
+                        {
+                                std::scoped_lock lck(m_vol_mtx);
+                                if (auto it = m_vol_in_progress.find(port);
+                                    it != m_vol_in_progress.end() && it->second == source_id) {
+                                        m_vol_in_progress.erase(it);
+                                        m_isolated_volumes[port] = { source_id, std::move(*vols) };
+                                        still_active = true;
+                                }
+                        }
+                        if (!still_active) {
+                                cleanup_isolated_volumes(*vols);
+                        }
                 }
-                auto evt = new DeviceStateEvent(std::move(*state));
-                QueueEvent(evt); // see on_device_state()
+        };
+
+        m_vol_thread = std::jthread(std::move(f));
+}
+
+void MainFrame::enqueue_volume_isolation(_In_ int port, _In_ ULONG source_id)
+{
+        if (port <= 0) {
+                return;
         }
 
-        if (auto err = GetLastError(); err != ERROR_OPERATION_ABORTED && !stoken.stop_requested()) {
-                wxLogError(_("vhci::read_device_state error %lu\n%s"), err, get_last_error_msg(err));
+        {
+                std::scoped_lock lck(m_vol_mtx);
+                if (auto it = m_isolated_volumes.find(port); it != m_isolated_volumes.end()) {
+                        if (!it->second.first) {
+                                it->second.first = source_id;
+                                return;
+                        }
+                        if (it->second.first == source_id) {
+                                return;
+                        }
+                }
+                if (auto it = m_vol_in_progress.find(port); it != m_vol_in_progress.end()) {
+                        if (!it->second) {
+                                it->second = source_id;
+                                return;
+                        }
+                        if (it->second == source_id) {
+                                return;
+                        }
+                }
+                if (std::ranges::contains(m_vol_queue, std::pair{port, source_id})) {
+                        return;
+                }
+                m_vol_queue.emplace_back(port, source_id);
         }
+        m_vol_cv.notify_one();
+}
+
+void MainFrame::cleanup_cached_volumes(_In_ int port, _In_ ULONG source_id)
+{
+        if (port <= 0) {
+                return;
+        }
+
+        std::vector<isolated_volume> vols;
+        {
+                std::scoped_lock lck(m_vol_mtx);
+                std::erase_if(m_vol_queue, [port, source_id] (const auto &item) {
+                        return item.first == port && (!source_id || !item.second || item.second == source_id);
+                });
+                if (auto it = m_vol_in_progress.find(port);
+                    it != m_vol_in_progress.end() && (!source_id || !it->second || it->second == source_id)) {
+                        m_vol_in_progress.erase(it);
+                }
+                if (auto it = m_isolated_volumes.find(port);
+                    it != m_isolated_volumes.end() && (!source_id || !it->second.first || it->second.first == source_id)) {
+                        vols = std::move(it->second.second);
+                        m_isolated_volumes.erase(it);
+                }
+        }
+
+        cleanup_isolated_volumes(vols);
 }
 
 /*
@@ -702,6 +1008,21 @@ void MainFrame::on_device_state(_In_ DeviceStateEvent &event)
 
         auto &st = event.get();
         log(st);
+
+        if (st.state == state::plugged || st.state == state::connecting || st.state == state::connected) {
+                m_device_isolation[st.device.config.location] = {
+                        st.device.config.iso_mode,
+                        st.device.config.user
+                };
+        }
+
+        if (st.state == state::plugged && st.device.port > 0 &&
+            st.device.config.iso_mode != isolation::none &&
+            should_isolate_volumes_in_session(st.device.config)) {
+                enqueue_volume_isolation(st.device.port, st.source_id);
+        } else if ((st.state == state::disconnected || st.state == state::unplugged) && st.device.port > 0) {
+                cleanup_cached_volumes(st.device.port, st.source_id);
+        }
 
         if (m_taskbar_icon && m_taskbar_icon->IsIconInstalled()) {
                 if (std::chrono::steady_clock::now() - m_start_time > std::chrono::seconds(2)) {
@@ -746,8 +1067,11 @@ void MainFrame::on_device_state(_In_ DeviceStateEvent &event)
 
         if (added) { // COL_SERIAL, COL_RECEIVE_MODE are actual
                 auto saved = as_set(get_saved());
-                auto persistent = get_persistent(vhci::open());
-                constexpr auto cols = columns::saved_read_only | columns::saved_notes | columns::pers_persistent;
+                auto persistent = get_persistent();
+                auto cols = columns::saved_notes | columns::pers_persistent;
+                if (is_empty(st.device)) {
+                        cols |= columns::saved_read_only;
+                }
                 flags = update_from_registry(dc, flags, cols, saved, persistent);
         }
 
@@ -784,6 +1108,10 @@ void MainFrame::on_copy_rows(wxCommandEvent&)
         for (auto &tree = *m_treeListCtrl;
              auto &dev: get_selected_devices(tree, is_server)) {
                 rows += to_string(tree, dev) + L'\n';
+        }
+
+        if (rows.empty()) {
+                return;
         }
 
         wxLogVerbose(L"%s", rows);
@@ -896,7 +1224,7 @@ void MainFrame::on_edit_gen_serial(wxCommandEvent&)
 bool MainFrame::is_checked(_In_ wxTreeListItem device, _In_ column_pos_t col)
 {
         auto &tree = *m_treeListCtrl;
-   
+
         wxASSERT(tree.GetItemParent(device).IsOk()); // server
         wxASSERT(!tree.GetFirstChild(device).IsOk());
 
@@ -1028,11 +1356,79 @@ DWORD MainFrame::attach(
                 .once = once
         };
 
+        if (auto it = m_device_isolation.find(args.config.location);
+            it != m_device_isolation.end() && it->second.mode != isolation::none) {
+                args.config.iso_mode = it->second.mode;
+                args.config.user = it->second.user;
+        } else if (auto persistent = get_persistent(); !persistent.empty()) {
+                if (auto pd = persistent.find(args.config); pd != persistent.end()) {
+                        args.config.iso_mode = pd->iso_mode;
+                        args.config.user = pd->user;
+                }
+        }
+
         DWORD err{};
-        auto f = [&err, args = std::move(args), vhci = get_vhci().get()] (std::stop_token)
-        { 
-                auto port = vhci::attach(vhci, args); 
+        auto f = [this, &err, args = std::move(args), vhci = get_vhci().get()] (std::stop_token stoken)
+        {
+                auto port = vhci::attach(vhci, args);
                 err = port > 0 ? ERROR_SUCCESS : GetLastError();
+
+                if (!err && args.config.iso_mode != isolation::none && should_isolate_volumes_in_session(args.config)) {
+                        bool claim{};
+                        {
+                                std::scoped_lock lck(m_vol_mtx);
+                                std::erase_if(m_vol_queue, [port] (const auto &item) { return item.first == port; });
+                                claim = !m_isolated_volumes.contains(port) && m_vol_in_progress.try_emplace(port, 0UL).second;
+                        }
+
+                        if (claim) {
+                                if (auto vols = isolate_port_volumes(vhci, port, 4000, stoken)) {
+                                        for (const auto &v: *vols) {
+                                                if (v.dacl_error) {
+                                                        err = v.dacl_error;
+                                                        break;
+                                                }
+                                        }
+                                        if (err) {
+                                                bool removed{};
+                                                {
+                                                        std::scoped_lock lck(m_vol_mtx);
+                                                        removed = m_vol_in_progress.erase(port) > 0;
+                                                }
+                                                if (removed) {
+                                                        vhci::detach(vhci, port);
+                                                }
+                                        } else {
+                                                bool still_active{};
+                                                {
+                                                        std::scoped_lock lck(m_vol_mtx);
+                                                        if (auto it = m_vol_in_progress.find(port); it != m_vol_in_progress.end()) {
+                                                                auto sid = it->second;
+                                                                m_vol_in_progress.erase(it);
+                                                                m_isolated_volumes[port] = { sid, std::move(*vols) };
+                                                                still_active = true;
+                                                        }
+                                                }
+                                                if (!still_active) {
+                                                        cleanup_isolated_volumes(*vols);
+                                                }
+                                        }
+                                } else {
+                                        auto iso_err = GetLastError();
+                                        bool removed{};
+                                        {
+                                                std::scoped_lock lck(m_vol_mtx);
+                                                removed = m_vol_in_progress.erase(port) > 0;
+                                        }
+                                        if (iso_err == ERROR_ACCESS_DENIED || iso_err == ERROR_INVALID_PARAMETER) {
+                                                err = iso_err;
+                                                if (removed) {
+                                                        vhci::detach(vhci, port);
+                                                }
+                                        }
+                                }
+                        }
+                }
         };
 
         auto msg = wxString::Format(L"%s/%s", url, busid);
@@ -1050,18 +1446,30 @@ void MainFrame::attach(_In_ bool once)
 {
         wxLogVerbose(L"%s, once %d", wxString::FromAscii(__func__), once);
 
+        struct attach_item
+        {
+                wxString url;
+                wxString busid;
+                wxString serial;
+                wxString recv_mode;
+        };
+
+        std::vector<attach_item> items;
+
         for (auto &tree = *m_treeListCtrl; auto &dev: get_selected_devices(tree, is_server)) {
-
                 auto server = tree.GetItemParent(dev);
-                auto &url = tree.GetItemText(server);
-                auto &busid = tree.GetItemText(dev);
-                auto &serial = tree.GetItemText(dev, COL_SERIAL);
-                auto &recv_mode = tree.GetItemText(dev, COL_RECEIVE_MODE);
+                items.emplace_back(
+                        tree.GetItemText(server),
+                        tree.GetItemText(dev),
+                        tree.GetItemText(dev, COL_SERIAL),
+                        tree.GetItemText(dev, COL_RECEIVE_MODE));
+        }
 
-                if (auto err = attach(url, busid, serial, recv_mode, once)) {
-                        if (err != ERROR_OPERATION_ABORTED) {
-                                wxLogError(_("Could not attach %s/%s\nError %lu\n%s"), 
-                                              url, busid, err, get_last_error_msg(err));
+        for (const auto &item: items) {
+                if (auto err = attach(item.url, item.busid, item.serial, item.recv_mode, once)) {
+                        if (!(err == ERROR_OPERATION_ABORTED || err == ERROR_CANCELLED)) {
+                                wxLogError(_("Could not attach %s/%s\nError %lu\n%s"),
+                                              item.url, item.busid, err, get_last_error_msg(err));
                         }
                         break;
                 }
@@ -1070,7 +1478,13 @@ void MainFrame::attach(_In_ bool once)
 
 void MainFrame::on_attach_stop(wxCommandEvent&)
 {
-        auto &vhci = get_vhci();
+        auto vhci = vhci::open();
+        if (!vhci) {
+                auto err = GetLastError();
+                wxLogError(_("Could not open vhci device\nError %lu\n%s"), err, get_last_error_msg(err));
+                return;
+        }
+
         int total = 0;
 
         for (auto &tree = *m_treeListCtrl; auto &dev: get_selected_devices(tree, is_server)) {
@@ -1099,7 +1513,12 @@ void MainFrame::on_attach_stop(wxCommandEvent&)
 
 void MainFrame::on_attach_stop_all(wxCommandEvent&)
 {
-        auto &vhci = get_vhci();
+        auto vhci = vhci::open();
+        if (!vhci) {
+                auto err = GetLastError();
+                wxLogError(_("Could not open vhci device\nError %lu\n%s"), err, get_last_error_msg(err));
+                return;
+        }
 
         if (auto cnt = vhci::stop_attach_attempts(vhci.get(), nullptr); cnt < 0) {
                 auto err = GetLastError();
@@ -1109,12 +1528,20 @@ void MainFrame::on_attach_stop_all(wxCommandEvent&)
         }
 }
 
+/*
+ * Opens separate handle to avoid blocking the GUI thread if an attach operation is in progress.
+ */
 DWORD MainFrame::detach(_In_ int port)
 {
         wxLogVerbose(_("Detach port %d"), port);
         wxBusyCursor wait;
 
-        if (auto &vhci = get_vhci(); !vhci::detach(vhci.get(), port)) {
+        auto dev = vhci::open();
+        if (!dev) {
+                return GetLastError();
+        }
+
+        if (!vhci::detach(dev.get(), port)) {
                 return GetLastError();
         }
 
@@ -1126,7 +1553,7 @@ void MainFrame::on_detach(wxCommandEvent&)
         for (auto &tree = *m_treeListCtrl; auto &dev: get_selected_devices(tree)) {
 
                 if (auto port = get_port(dev); !port) {
-                        // 
+                        //
                 } else if (auto err = detach(port)) {
                         if (err != ERROR_OPERATION_ABORTED) {
                                 wxLogError(_("Could not detach port %d\nError %lu\n%s"),
@@ -1137,7 +1564,7 @@ void MainFrame::on_detach(wxCommandEvent&)
         }
 }
 
-void MainFrame::on_detach_all(wxCommandEvent&) 
+void MainFrame::on_detach_all(wxCommandEvent&)
 {
         if (auto err = detach(vhci::port_all); err && err != ERROR_OPERATION_ABORTED) {
                 wxLogError(_("Could not detach all devices\nError %lu\n%s"),
@@ -1220,7 +1647,7 @@ void MainFrame::update_device(_In_ wxTreeListItem device, _In_ const device_colu
         if (!flags) {
                 return;
         }
-        
+
         for (int i = UPD_COL_FIRST; i <= UPD_COL_LAST; ++i) {
                 auto col = static_cast<column_pos_t>(i);
 
@@ -1233,7 +1660,7 @@ void MainFrame::update_device(_In_ wxTreeListItem device, _In_ const device_colu
 void MainFrame::on_help_about(wxCommandEvent&)
 {
         auto &v = win::get_file_version();
- 
+
         wxAboutDialogInfo d;
 
         d.SetVersion(wx_string(v.GetProductVersion()));
@@ -1249,34 +1676,6 @@ void MainFrame::on_help_about(wxCommandEvent&)
         wxAboutBox(d, this);
 }
 
-auto MainFrame::connect(
-        _In_ const wxString &hostname, _In_ const wxString &service, 
-        _In_ const std::string &hostname_u8, _In_ const std::string &service_u8)
-{
-        Socket sock;
-        DWORD err{};
-
-        auto f = [&sock, &err, host = hostname_u8, svc = service_u8] (std::stop_token st)
-        {
-                sock = usbip::connect(host.c_str(), svc.c_str(), st);
-                err = sock ? ERROR_SUCCESS : GetLastError();
-        };
-
-        auto msg = wxString::Format(L"%s:%s", hostname, service);
-        run_cancellable(this, msg, _("Connecting"), std::move(f));
-
-        switch (err) {
-        case ERROR_SUCCESS:
-        case WSA_E_CANCELLED:
-        case ERROR_CANCELLED:
-                break;
-        default:
-                wxLogError(_("Could not connect to %s:%s\nError %lu\n%s"), hostname, service, err, get_last_error_msg(err));
-        }
-
-        return sock;
-}
-
 void MainFrame::add_exported_devices(wxCommandEvent&)
 {
         auto &cb = *m_comboBoxServer;
@@ -1290,25 +1689,21 @@ void MainFrame::add_exported_devices(wxCommandEvent&)
         auto port = wxString::Format(L"%d", m_spinCtrlPort->GetValue());
         wxLogVerbose(L"%s, host='%s', port='%s'", wxString::FromAscii(__func__), host, port);
 
-        auto u8_host = host.utf8_string();
-        auto u8_port = port.utf8_string();
-
-        auto sock = connect(host, port, u8_host, u8_port);
-        if (!sock) {
-                return;
+        if (auto devices = get_exportable_devices(this, host, port)) {
+                add_devices(host.utf8_string(), port.utf8_string(), *devices);
+                update_server_history(cb, host);
         }
+}
 
+void MainFrame::add_devices(
+        _In_ const std::string &u8_host,
+        _In_ const std::string &u8_port,
+        _In_ const std::vector<usb_device> &devices)
+{
         auto persistent = get_persistent();
         auto saved = as_set(get_saved());
 
-        auto devices = get_exportable_devices(sock.get());
-        if (!devices) {
-                auto err = GetLastError();
-                wxLogError(_("get_exportable_devices error %lu\n%s"), err, get_last_error_msg(err));
-                return;
-        }
-
-        for (const auto &device: *devices) {
+        for (auto &device: devices) {
 
                 device_state state {
                         .device = make_imported_device(u8_host, u8_port, device),
@@ -1322,22 +1717,16 @@ void MainFrame::add_exported_devices(wxCommandEvent&)
                 wxASSERT(flags & mkflag(COL_RECEIVE_MODE));
                 wxASSERT(dc[COL_RECEIVE_MODE] == to_string(receive_mode::zero_copy));
 
-                auto [item, added] = find_or_add_device(dc); 
+                auto [item, added] = find_or_add_device(dc);
 
                 if (added) {
                         constexpr auto cols = columns::saved_read_write | columns::pers_all;
                         flags = update_from_registry(dc, flags, cols, saved, persistent);
                 } else {
-                        flags &= ~mkflags({COL_STATE, COL_RECEIVE_MODE}); // clear
+                        flags &= ~mkflags({COL_STATE, COL_RECEIVE_MODE, COL_SOURCE_ID}); // clear
                 }
 
                 update_device(item, dc, flags);
-        }
-
-        if (cb.FindString(host) != wxNOT_FOUND) {
-                // already exists
-        } else if (cb.Append(host); cb.GetCount() > 32) {
-                cb.Delete(0);
         }
 }
 
@@ -1378,7 +1767,7 @@ wxDataViewColumn* MainFrame::find_column(_In_ const wxString &title) const noexc
 wxDataViewColumn* MainFrame::find_column(_In_ int item_id) const noexcept
 {
         if (auto item = m_menu_columns->FindItem(item_id)) {
-                auto title = item->GetItemLabel(); 
+                auto title = item->GetItemLabel();
                 return find_column(title);
         }
 
@@ -1404,11 +1793,11 @@ void MainFrame::on_view_column(wxCommandEvent &event)
 void MainFrame::on_item_activated(wxTreeListEvent &event)
 {
         auto &tree = *m_treeListCtrl;
-        
+
         if (auto item = event.GetItem(); is_server(tree, item)) {
                 //
         } else if (auto &state = tree.GetItemText(item, COL_STATE); state == to_string(state::unplugged)) {
-                on_attach(event); 
+                on_attach(event);
         } else if (state == to_string(state::plugged)) {
                 on_detach(event);
         }
@@ -1466,7 +1855,7 @@ void MainFrame::on_flip_receive_mode(wxCommandEvent&)
         }
 }
 
-void MainFrame::save(_In_ const wxTreeListItems &devices)
+void MainFrame::save(_In_ const wxTreeListItems &devices, _In_ bool merge_persistent)
 {
         auto &cfg = *wxConfig::Get();
         auto path = cfg.GetPath();
@@ -1475,7 +1864,38 @@ void MainFrame::save(_In_ const wxTreeListItems &devices)
         cfg.SetPath(g_key_devices);
 
         std::vector<device_config> persistent;
+        std::set<device_location> saved_locations;
         auto &tree = *m_treeListCtrl;
+
+        auto vhci = vhci::open();
+        DWORD vhci_err = vhci ? ERROR_SUCCESS : GetLastError();
+
+        std::optional<std::vector<device_config>> existing;
+        if (vhci) {
+                existing = vhci::get_persistent(vhci.get());
+                if (!existing) {
+                        vhci_err = GetLastError();
+                }
+        }
+        auto imported = vhci ? vhci::get_imported_devices(vhci.get()) : std::nullopt;
+
+        auto find_imported = [&imported] (const device_location &loc) -> const imported_device*
+        {
+                if (!imported) {
+                        return nullptr;
+                }
+                for (const auto &d: *imported) {
+                        if (d.config.location == loc) {
+                                return &d;
+                        }
+                }
+                return nullptr;
+        };
+
+        std::set<device_config> existing_set;
+        if (existing) {
+                existing_set = as_set(*existing);
+        }
 
         for (int cnt = 0; auto &dev: devices) {
 
@@ -1497,8 +1917,35 @@ void MainFrame::save(_In_ const wxTreeListItems &devices)
                         }
                 }
 
+                auto dc = make_device_config(tree, server, dev);
+                if (merge_persistent) {
+                        saved_locations.insert(dc.location);
+                }
+
                 if (is_checked(dev, COL_PERSISTENT)) {
-                        persistent.emplace_back(make_device_config(tree, server, dev));
+                        if (auto imp = find_imported(dc.location)) {
+                                if (imp->config.iso_mode == isolation::session) {
+                                        wxLogWarning(_("Port %d (%s/%s) is session-isolated and cannot be saved as persistent."),
+                                                     imp->port, url, tree.GetItemText(dev));
+                                        cfg.SetPath(L"..");
+                                        continue;
+                                }
+                                dc.iso_mode = imp->config.iso_mode;
+                                dc.user = imp->config.user;
+                        } else if (auto it = existing_set.find(dc); it != existing_set.end()) {
+                                dc.iso_mode = it->iso_mode;
+                                dc.user = it->user;
+                        } else if (auto it_iso = m_device_isolation.find(dc.location); it_iso != m_device_isolation.end()) {
+                                if (it_iso->second.mode == isolation::session) {
+                                        wxLogWarning(_("Device %s/%s was session-isolated and cannot be saved as persistent."),
+                                                     url, tree.GetItemText(dev));
+                                        cfg.SetPath(L"..");
+                                        continue;
+                                }
+                                dc.iso_mode = it_iso->second.mode;
+                                dc.user = it_iso->second.user;
+                        }
+                        persistent.push_back(std::move(dc));
                 }
 
                 cfg.SetPath(L"..");
@@ -1509,16 +1956,37 @@ void MainFrame::save(_In_ const wxTreeListItems &devices)
 
         set_status_text(wxString::Format(_("%zu device(s) saved"), devices.size()), std::chrono::seconds(30));
 
-        if (auto &vhci = get_vhci(); !vhci::set_persistent(vhci.get(), persistent)) {
-                auto err = GetLastError();
-                wxLogError(_("Could not save persistent info\nError %lu\n%s"), err, get_last_error_msg(err));
+        if (!vhci || !existing) {
+                wxLogError(_("Could not save persistent info\nError %lu\n%s"), vhci_err, get_last_error_msg(vhci_err));
+                return;
+        }
+
+        if (merge_persistent) {
+                std::vector<device_config> merged;
+                merged.reserve(existing->size() + persistent.size());
+                for (const auto &d: *existing) {
+                        if (!saved_locations.contains(d.location)) {
+                                merged.push_back(d);
+                        }
+                }
+                for (auto &d: persistent) {
+                        merged.push_back(std::move(d));
+                }
+                persistent = std::move(merged);
+        }
+
+        if (!equal_persistent(persistent, *existing)) {
+                if (!vhci::set_persistent(vhci.get(), persistent)) {
+                        auto err = GetLastError();
+                        wxLogError(_("Could not save persistent info\nError %lu\n%s"), err, get_last_error_msg(err));
+                }
         }
 }
 
 void MainFrame::on_save(wxCommandEvent&)
 {
         auto devices = get_devices(*m_treeListCtrl);
-        save(devices);
+        save(devices, false);
 }
 
 void MainFrame::on_save_selected(wxCommandEvent&)
@@ -1526,7 +1994,7 @@ void MainFrame::on_save_selected(wxCommandEvent&)
         if (auto devices = get_selected_devices(*m_treeListCtrl); devices.empty()) {
                 wxMessageBox(_("There are no selected devices"), _("Save selected"), wxICON_WARNING);
         } else {
-                save(devices);
+                save(devices, true);
         }
 }
 
@@ -1555,8 +2023,12 @@ void MainFrame::on_load(wxCommandEvent&)
                 constexpr auto state_flag = mkflag(COL_STATE);
                 static_assert(!(get_saved_flags() & state_flag));
 
-                dc[COL_STATE] = to_string(state::unplugged);
-                flags = update_from_registry(dc, flags | state_flag, columns::pers_all, persistent);
+                if (added || m_treeListCtrl->GetItemText(dev, COL_STATE).empty()) {
+                        dc[COL_STATE] = to_string(state::unplugged);
+                        flags |= state_flag;
+                }
+
+                flags = update_from_registry(dc, flags, columns::pers_all, persistent);
 
                 update_device(dev, dc, flags);
                 ++cnt;
@@ -1572,25 +2044,29 @@ void MainFrame::on_reload(wxCommandEvent &event)
         auto &tree = *m_treeListCtrl;
         tree.DeleteAllItems();
 
-        auto &vhci = get_vhci();
-
-        auto devices = vhci::get_imported_devices(vhci.get());
+        auto vhci = vhci::open();
+        auto devices = vhci ? vhci::get_imported_devices(vhci.get()) : std::nullopt;
         if (!devices) {
                 auto err = GetLastError();
                 wxLogError(_("Could not get imported devices\nError %lu\n%s"), err, get_last_error_msg(err));
                 return;
         }
 
-        auto persistent = get_persistent(vhci);
+        auto persistent = get_persistent();
         auto saved = as_set(get_saved());
 
         for (auto &dev: *devices) {
+                m_device_isolation[dev.config.location] = {
+                        dev.config.iso_mode,
+                        dev.config.user
+                };
+
                 auto [item, added] = find_or_add_device(dev.config.location);
                 wxASSERT(added);
-                
+
                 device_state st {
-                        .device = std::move(dev), 
-                        .state = state::plugged 
+                        .device = std::move(dev),
+                        .state = state::plugged
                 };
 
                 auto [dc, flags] = make_device_columns(st); // COL_SERIAL, COL_RECEIVE_MODE are actual
@@ -1612,10 +2088,11 @@ std::unique_ptr<wxMenu> MainFrame::create_menu(_In_ const menu_item_descr *items
         auto menu = std::make_unique<wxMenu>();
 
         for (int i = 0; i < cnt; ++i) {
-                if (auto [id, src, handler] = items[i]; clone_menu_item(*menu, id, *src)) {
-                        if (handler) {
-                                menu->Bind(wxEVT_COMMAND_MENU_SELECTED, handler, this, id);
-                        }
+                auto [id, src, handler] = items[i];
+                if (id == wxID_SEPARATOR) {
+                        menu->AppendSeparator();
+                } else if (src && clone_menu_item(*menu, id, *src) && handler) {
+                        menu->Bind(wxEVT_COMMAND_MENU_SELECTED, handler, this, id);
                 }
         }
 
@@ -1665,6 +2142,7 @@ void MainFrame::on_view_reset(wxCommandEvent&)
 
         wxPersistenceManager::Get().DisableSaving();
         wxConfig::Get()->DeleteGroup(L"Persistent_Options"); // FIXME: private key, defined in src\msw\regconf.cpp
+        wxGetApp().delete_appearance();
 
         wchar_t** argv = wxGetApp().argv;
 
@@ -1690,9 +2168,11 @@ void MainFrame::on_frame_mouse_wheel(wxMouseEvent &event)
 
 void MainFrame::on_tree_mouse_wheel(_In_ wxMouseEvent &event)
 {
-        if (event.GetModifiers() == wxMOD_CONTROL) { // only Ctrl is depressed
-                auto dir = event.GetWheelRotation();
+        if (auto dir = event.GetWheelRotation();
+            dir && event.GetModifiers() == wxMOD_CONTROL && event.GetWheelAxis() == wxMOUSE_WHEEL_VERTICAL) {
                 change_font_size(m_treeListCtrl, dir);
+        } else {
+                event.Skip();
         }
 }
 

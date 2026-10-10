@@ -179,7 +179,8 @@ auto validate(_In_ const iso_packet_descriptor &sd, _In_ ULONG64 dd_offset, _In_
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 auto fill_isoc_data(
-        _Inout_ _URB_ISOCH_TRANSFER &r, _In_opt_ UCHAR *buffer, _In_ ULONG actual_length, _In_ const iso_packet_descriptor *src)
+        _Inout_ _URB_ISOCH_TRANSFER &r, _In_opt_ UCHAR *buffer, _In_ ULONG buf_len,
+        _In_ ULONG actual_length, _In_ const iso_packet_descriptor *src)
 {
 	bool dir_in = buffer;
 
@@ -187,18 +188,19 @@ auto fill_isoc_data(
                 auto &sd = src[i];
 
                 auto &dd = r.IsoPacket[i];
-                NT_ASSERT(!dd.Length);
                 dd.Status = sd.status ? to_windows_status_isoch(sd.status) : USBD_STATUS_SUCCESS;
+
+                if (dir_in) {
+                        dd.Length = sd.actual_length;
+                }
 
                 if (!(dir_in && sd.actual_length)) { // dd->Length is not used for OUT transfers
                         continue;
                 }
 
-                if (!validate(sd, dd.Offset, r.TransferBufferLength)) [[unlikely]] {
+                if (!validate(sd, dd.Offset, buf_len)) [[unlikely]] {
                         return STATUS_INVALID_PARAMETER;
                 }
-
-                dd.Length = sd.actual_length;
 
                 if (actual_length < sd.actual_length) [[unlikely]] {
                         Trace(TRACE_LEVEL_ERROR, "actual_length %lu < [].actual_length %lu", actual_length, sd.actual_length);
@@ -216,8 +218,8 @@ auto fill_isoc_data(
         }
 
         if (dir_in && actual_length) {
-                Trace(TRACE_LEVEL_ERROR,"SUM([].actual_length) != actual_length, delta is %Iu", actual_length);
-                return STATUS_INVALID_PARAMETER; 
+                Trace(TRACE_LEVEL_ERROR, "SUM([].actual_length) != actual_length, delta is %lu", actual_length);
+                return STATUS_INVALID_PARAMETER;
         }
 
         return STATUS_SUCCESS;
@@ -229,7 +231,8 @@ auto fill_isoc_data(
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 auto fill_isoc_data(
-        _Inout_ _URB_ISOCH_TRANSFER &r, _In_opt_ UCHAR *buffer, _In_ size_t actual_length, _In_ ring_buffer_data *data)
+        _Inout_ _URB_ISOCH_TRANSFER &r, _In_opt_ UCHAR *buffer, _In_ ULONG buf_len,
+        _In_ size_t actual_length, _In_ ring_buffer_data *data)
 {
         bool dir_in = buffer;
         auto iso_len = r.NumberOfPackets*sizeof(iso_packet_descriptor);
@@ -253,19 +256,32 @@ auto fill_isoc_data(
                 byteswap(&sd, 1);
 
                 auto &dd = r.IsoPacket[i];
-                NT_ASSERT(!dd.Length);
                 dd.Status = sd.status ? to_windows_status_isoch(sd.status) : USBD_STATUS_SUCCESS;
+
+                if (dir_in) {
+                        dd.Length = sd.actual_length;
+                }
 
                 if (!(dir_in && sd.actual_length)) { // dd->Length is not used for OUT transfers
                         continue;
                 }
 
-                if (!validate(sd, dd.Offset, r.TransferBufferLength)) [[unlikely]] {
+                if (!validate(sd, dd.Offset, buf_len)) [[unlikely]] {
                         return STATUS_INVALID_PARAMETER;
                 }
 
-                dd.Length = sd.actual_length;
+                if (actual_length < sd.actual_length) [[unlikely]] {
+                        Trace(TRACE_LEVEL_ERROR, "actual_length %Iu < [].actual_length %u", actual_length, sd.actual_length);
+                        return STATUS_INVALID_PARAMETER;
+                }
+
+                actual_length -= sd.actual_length;
                 rb.read(buffer + dd.Offset, sd.actual_length);
+        }
+
+        if (dir_in && actual_length) {
+                Trace(TRACE_LEVEL_ERROR, "SUM([].actual_length) != actual_length, delta is %Iu", actual_length);
+                return STATUS_INVALID_PARAMETER;
         }
 
         if (rb.skip(iso_len); rb.size() != iso.size()) {
@@ -301,77 +317,143 @@ auto isoch_transfer(_In_ wsk_context &ctx, _In_ bool wsk_events, _In_ const head
                 return STATUS_INVALID_PARAMETER;
         }
 
-        if (!(ret.actual_length >= 0 && static_cast<ULONG>(ret.actual_length) <= r.TransferBufferLength)) { // compacted
-                Trace(TRACE_LEVEL_ERROR,"0 >= actual_length(%d) <= TransferBufferLength(%lu)",
-                                         ret.actual_length, r.TransferBufferLength);
-                return STATUS_INVALID_PARAMETER;
-        }
-
         UCHAR *buffer{};
+        ULONG buf_len = r.TransferBufferLength;
 
-        if (is_transfer_dir_out(ctx.hdr)) { // TransferFlags can have wrong direction
-                buffer = nullptr;
-        } else {
-                ULONG length;
+        if (!is_transfer_dir_out(ctx.hdr)) { // TransferFlags can have wrong direction
+                ULONG length{};
                 auto st = UdecxUrbRetrieveBuffer(ctx.request, &buffer, &length);
-                if (NT_ERROR(st)) {
+                if (!NT_SUCCESS(st)) {
                         Trace(TRACE_LEVEL_ERROR, "UdecxUrbRetrieveBuffer %!STATUS!", st);
                         return st;
                 }
+
+                buf_len = min(length, r.TransferBufferLength);
+                if (auto mdl = r.TransferBufferMDL) {
+                        buf_len = min(buf_len, static_cast<ULONG>(libdrv::size(mdl)));
+                }
+        }
+
+        if (!(ret.actual_length >= 0 && static_cast<ULONG>(ret.actual_length) <= buf_len)) { // compacted
+                Trace(TRACE_LEVEL_ERROR, "actual_length(%d) out of range [0..%lu]",
+                                          ret.actual_length, buf_len);
+                return STATUS_INVALID_PARAMETER;
         }
 
         if (wsk_events) {
-                return fill_isoc_data(r, buffer, ret.actual_length, ctx.dev->recv_buf);
+                return fill_isoc_data(r, buffer, buf_len, ret.actual_length, ctx.dev->recv_buf);
         }
 
         NT_ASSERT(r.NumberOfPackets == number_of_packets(ctx));
         byteswap(ctx.isoc, cnt);
 
-        return fill_isoc_data(r, buffer, ret.actual_length, ctx.isoc);
+        return fill_isoc_data(r, buffer, buf_len, ret.actual_length, ctx.isoc);
 }
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-void post_control_transfer(_In_ const device_ctx &dev, _In_ const _URB_CONTROL_TRANSFER &r, _In_ void *TransferBuffer)
+constexpr auto is_maybe_storage_class(_In_ UCHAR cls)
+{
+        return cls == USB_DEVICE_CLASS_STORAGE ||
+               cls == USB_DEVICE_CLASS_VENDOR_SPECIFIC;
+}
+
+/*
+ * Inspects every interface descriptor in a full configuration descriptor and
+ * latches flag_config_seen (plus flag_maybe_storage if any interface
+ * uses Mass Storage or Vendor-Specific class).
+ * Vendor-Specific (0xFF) is treated conservatively to avoid false positives on
+ * proprietary USB card readers (e.g. Realtek RtsUer).
+ */
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void update_storage_flags(_Inout_ UCHAR &storage_flags, _In_ USB_CONFIGURATION_DESCRIPTOR &cd)
+{
+        UCHAR flags = vhci::imported_device_hardware::flag_config_seen;
+        bool has_iface{};
+
+        for (USB_INTERFACE_DESCRIPTOR *cur{};
+             (cur = find_next<USB_INTERFACE_DESCRIPTOR>(&cd, cur)); ) {
+                has_iface = true;
+                if (is_maybe_storage_class(cur->bInterfaceClass)) {
+                        flags |= vhci::imported_device_hardware::flag_maybe_storage;
+                        break;
+                }
+        }
+
+        if (has_iface) {
+                storage_flags |= flags;
+        }
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void post_process(_In_ const device_ctx &dev, _Inout_ USB_DEVICE_DESCRIPTOR &d)
+{
+        NT_ASSERT(is_valid(d));
+        log(d);
+
+        auto &attr = dev.attributes();
+
+        if (is_maybe_storage_class(d.bDeviceClass)) {
+                attr.hw.storage_flags |= vhci::imported_device_hardware::flag_maybe_storage;
+        }
+
+        if (*attr.config.serial) {
+                if (!d.iSerialNumber) {
+                        d.iSerialNumber = MAXUCHAR; // max possible
+                }
+                attr.hw.iserial = d.iSerialNumber;
+        }
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void post_process(_In_ const device_ctx &dev, _Inout_ USB_CONFIGURATION_DESCRIPTOR &d)
+{
+        NT_ASSERT(is_valid(d));
+        log(d);
+
+        update_storage_flags(dev.attributes().hw.storage_flags, d);
+
+        if (dev.speed() < USB_SPEED_HIGH) {
+                patch_ls_fs_config(&d);
+        }
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void post_control_transfer(
+        _In_ const device_ctx &dev, _In_ const _URB_CONTROL_TRANSFER &r, _In_ void *TransferBuffer, _In_ ULONG buf_len)
 {
         NT_ASSERT(is_transfer_dir_in(r));
 
         auto dsc = static_cast<USB_COMMON_DESCRIPTOR*>(TransferBuffer);
-	auto dsc_len = static_cast<UINT16>(r.TransferBufferLength);
+        auto dsc_len = min(r.TransferBufferLength, buf_len);
 
-	auto ok = (r.TransferFlags & USBD_DEFAULT_PIPE_TRANSFER) &&
-		   get_setup_packet(r).bRequest == USB_REQUEST_GET_DESCRIPTOR &&
-		   dsc_len >= sizeof(*dsc);
+        auto ok = (r.TransferFlags & USBD_DEFAULT_PIPE_TRANSFER) &&
+                  get_setup_packet(r).bRequest == USB_REQUEST_GET_DESCRIPTOR &&
+                  dsc_len >= sizeof(*dsc);
 
-	if (!ok) {
-		return;
-	}
+        if (!ok) {
+                return;
+        }
 
-	TraceUrb("bLength %d, %!usb_descriptor_type!%!BIN!", 
-		  dsc->bLength, dsc->bDescriptorType, WppBinary(dsc, dsc_len));
+        TraceUrb("bLength %d, %!usb_descriptor_type!%!BIN!",
+                 dsc->bLength, dsc->bDescriptorType,
+                 WppBinary(dsc, static_cast<USHORT>(min(dsc_len, static_cast<ULONG>(MAXUSHORT)))));
 
-	switch (dsc->bDescriptorType) {
-	case USB_CONFIGURATION_DESCRIPTOR_TYPE:
-		if (auto &d = reinterpret_cast<USB_CONFIGURATION_DESCRIPTOR&>(*dsc);
-		    dsc_len > sizeof(d) && d.bLength == sizeof(d) && d.wTotalLength == dsc_len) {
-                        NT_ASSERT(is_valid(d));
-                        log(d);
-                        if (dev.speed() < USB_SPEED_HIGH) {
-                                patch_ls_fs_config(&d);
-                        }
-		}
-		break;
-	case USB_DEVICE_DESCRIPTOR_TYPE:
-		if (auto &d = reinterpret_cast<USB_DEVICE_DESCRIPTOR&>(*dsc); 
-		    dsc_len >= sizeof(d) && d.bLength == sizeof(d)) {
-                        NT_ASSERT(is_valid(d));
-                        log(d);
-                        if (*dev.ext().config().serial) {
-                                if (!d.iSerialNumber) {
-                                        d.iSerialNumber = MAXUCHAR; // max possible
-                                }
-                                dev.ext().hw().iserial = d.iSerialNumber;
-                        }
+        switch (dsc->bDescriptorType) {
+        case USB_DEVICE_DESCRIPTOR_TYPE:
+                if (auto &d = reinterpret_cast<USB_DEVICE_DESCRIPTOR&>(*dsc);
+                    dsc_len >= sizeof(d) && d.bLength == sizeof(d)) {
+                        post_process(dev, d);
+                }
+                break;
+        case USB_CONFIGURATION_DESCRIPTOR_TYPE:
+                if (auto &d = reinterpret_cast<USB_CONFIGURATION_DESCRIPTOR&>(*dsc);
+                        dsc_len > sizeof(d) && d.bLength == sizeof(d) && d.wTotalLength == dsc_len) {
+                        post_process(dev, d);
                 }
                 break;
         }
@@ -379,13 +461,14 @@ void post_control_transfer(_In_ const device_ctx &dev, _In_ const _URB_CONTROL_T
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-void post_process_transfer_buffer(_In_ const device_ctx &dev, _In_ const URB &urb, _In_ void *TransferBuffer)
+void post_process_transfer_buffer(
+        _In_ const device_ctx &dev, _In_ const URB &urb, _In_ void *TransferBuffer, _In_ ULONG buf_len)
 {
 	switch (urb.UrbHeader.Function) {
 	case URB_FUNCTION_CONTROL_TRANSFER_EX:
 	case URB_FUNCTION_CONTROL_TRANSFER: // structures are binary compatible, see urbtransfer.cpp
 		static_assert(sizeof(urb.UrbControlTransfer) == sizeof(urb.UrbControlTransferEx));
-		post_control_transfer(dev, urb.UrbControlTransfer, TransferBuffer);
+		post_control_transfer(dev, urb.UrbControlTransfer, TransferBuffer, buf_len);
 	}
 }
 
@@ -402,31 +485,46 @@ auto ret_submit_urb(_Inout_ wsk_context &ctx, _In_ const header_ret_submit &ret,
 		return isoch_transfer(ctx, wsk_events, ret, urb);
 	}
 
-        UCHAR *TransferBuffer{};
-        ULONG TransferBufferLength{};
+        if (ret.number_of_packets) {
+                Trace(TRACE_LEVEL_ERROR, "non-isoch URB with number_of_packets %d", ret.number_of_packets);
+                return STATUS_INVALID_PARAMETER;
+        }
 
-        auto st = UdecxUrbRetrieveBuffer(ctx.request, &TransferBuffer, &TransferBufferLength);
-        if (NT_ERROR(st)) {
+        UCHAR *TransferBuffer{};
+        ULONG buf_len{};
+
+        auto st = UdecxUrbRetrieveBuffer(ctx.request, &TransferBuffer, &buf_len);
+        if (!NT_SUCCESS(st)) {
                 return st == STATUS_INVALID_PARAMETER ? STATUS_SUCCESS : st; // OK if URB has no transfer buffer
         }
 
-        TransferBufferLength = AsUrbTransfer(urb).TransferBufferLength; // ignore Length from UdecxUrbRetrieveBuffer
+        auto &urb_xfer = AsUrbTransfer(urb);
+        if (auto mdl = urb_xfer.TransferBufferMDL) {
+                buf_len = min(buf_len, static_cast<ULONG>(libdrv::size(mdl)));
+        }
+
+        auto TransferBufferLength = urb_xfer.TransferBufferLength; // ignore Length from UdecxUrbRetrieveBuffer
 
         st = assign(TransferBufferLength, ret.actual_length); // DIR_OUT or !actual_length
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 return st;
         }
         UdecxUrbSetBytesCompleted(ctx.request, TransferBufferLength);
 
         if (TransferBufferLength && is_transfer_dir_in(ctx.hdr)) { // TransferFlags can have wrong direction
+                auto copy_len = min(TransferBufferLength, buf_len);
                 if (wsk_events) {
                         ring_buffer rb(dev.recv_buf);
-                        if (auto n = rb.read(TransferBuffer, TransferBufferLength); n != TransferBufferLength) {
-                                Trace(TRACE_LEVEL_ERROR, "read %Iu != TransferBufferLength %lu", n, TransferBufferLength);
+                        if (auto n = rb.read(TransferBuffer, copy_len); n != copy_len) {
+                                Trace(TRACE_LEVEL_ERROR, "read %Iu != copy_len %lu", n, copy_len);
+                                return STATUS_INVALID_BUFFER_SIZE;
+                        }
+                        if (auto gap = TransferBufferLength - copy_len; gap && rb.skip(gap) != gap) {
+                                Trace(TRACE_LEVEL_ERROR, "skip %lu failed", gap);
                                 return STATUS_INVALID_BUFFER_SIZE;
                         }
                 }
-                post_process_transfer_buffer(dev, urb, TransferBuffer);
+                post_process_transfer_buffer(dev, urb, TransferBuffer, copy_len);
         }
 
         return STATUS_SUCCESS;

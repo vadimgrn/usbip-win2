@@ -4,6 +4,8 @@
 
 #pragma once
 
+struct _SECURITY_CLIENT_CONTEXT;
+
 #include <libdrv/codeseg.h>
 #include <libdrv/dbgcommon.h>
 #include <libdrv/ch9.h>
@@ -37,9 +39,15 @@ namespace usbip
  */
 struct vhci_ctx
 {
-        int usb2_ports; // constant
+        unsigned int reattach_max_attempts; // constants
+        unsigned int reattach_first_delay;
+        unsigned int reattach_max_delay;
 
+        int max_user_ports; // constant, per-user non-admin port limit
+
+        int usb2_ports; // constant
         int devices_cnt; // constant, usb2_ports + usb3 ports
+
         UDECXUSBDEVICE *devices; // do not access directly, functions must be used
         WDFSPINLOCK devices_lock;
 
@@ -50,13 +58,10 @@ struct vhci_ctx
 
         WDFIOTARGET target_self;
 
-        unsigned int reattach_max_attempts; // constants
-        unsigned int reattach_first_delay;
-        unsigned int reattach_max_delay;
-
         WDFCOLLECTION reattach_req; // WDFREQUEST
         WDFSPINLOCK reattach_req_lock;
 
+        LONG source_id_counter; // monotonic generator for non-zero device_attributes::source_id
         LONG removing; // use set_flag/get_flag
 };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(vhci_ctx, get_vhci_ctx)
@@ -74,18 +79,42 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 bool is_valid_port(_In_ const vhci_ctx &ctx, _In_ int port);
 
 struct device_ctx;
+struct device_isolation_ctx;
 struct ring_buffer_data;
 
+/*
+ * source_id:
+ * - Unique non-zero per-attach instance ID allocated from vhci_ctx::source_id_counter.
+ *   Emitted in vhci::device_state::source_id so userspace can distinguish overlapping
+ *   attach/reconnect attempts for the same device/port, and passed in self-sent async
+ *   detach requests (plugout_hardware_ex::source_id) to ignore stale detaches after
+ *   a port is reused by a newer device.
+ *
+ * SIDs for volume DACL hardening (libdrv::set_volume_dacl) and per-user port quotas:
+ * - caller_user_sid: User Account SID (TokenUser, S-1-5-21-...).
+ *   In isolation::user mode this equals config.iso.owner.sid.
+ *   In isolation::session mode config.iso.owner.sid must remain empty
+ *   (owner.has_sid() == false), so the attaching caller's User SID is stored here.
+ *   Also recorded for user-mode isolation::none attaches for per-user port quota accounting.
+ * - caller_logon_sid: Logon Session SID (TokenGroups SE_GROUP_LOGON_ID, S-1-5-5-X-Y)
+ *   of the attaching user-mode caller (in isolation::user, set only when the
+ *   caller matches caller_user_sid).
+ */
 struct device_attributes
 {
-        // from ioctl::plugin_hardware, .Buffer-s are allocated in PagedPool
+        // from ioctl::plugin_hardware, .Buffer-s are allocated in NonPagedPoolNx
         UNICODE_STRING node_name;
         UNICODE_STRING service_name;
         UNICODE_STRING busid;
         ULONG location_hash; // hash(node_name,service_name,busid)
+        ULONG source_id;
         //
-        vhci::imported_device_config config; // for ioctl::get_imported_devices
         vhci::imported_device_hardware hw;
+        vhci::imported_device_config config; // for ioctl::get_imported_devices
+
+        sid_blob caller_user_sid;
+        sid_blob caller_logon_sid;
+        bool is_admin_caller;
 };
 
 /*
@@ -104,16 +133,7 @@ struct device_ctx_ext
 {
         device_ctx *ctx;
         wsk::SOCKET *sock;
-
         device_attributes attr;
-
-        auto* node_name(this auto&& self) { return &self.attr.node_name; }
-        auto* service_name(this auto&& self) { return &self.attr.service_name; }
-        auto* busid(this auto&& self) { return &self.attr.busid; }
-
-        auto location_hash() const { return attr.location_hash; }
-        auto&& config(this auto&& self) { return self.attr.config; }
-        auto&& hw(this auto&& self) { return self.attr.hw; }
 };
 
 /*
@@ -137,12 +157,18 @@ struct device_ctx
         auto sock() const { return ext().sock; }
         auto& attributes() const { return ext().attr; }
 
-        auto speed() const { return ext().hw().speed; }
-        auto devid() const { return ext().hw().devid; }
-        auto wsk_events() const { return ext().config().wsk_events; }
+        auto speed() const { return attributes().hw.speed; }
+        auto wsk_events() const { return attributes().config.wsk_events; }
+        auto&& owner(this auto&& self) { return self.attributes().config.iso.owner; }
 
+        bool is_session_isolated() const;
+        bool is_user_isolated() const;
+        bool is_isolated() const { return iso != nullptr; }
 
         WDFDEVICE vhci; // parent, virtual (emulated) host controller interface
+        device_isolation_ctx *iso; // non-null iff isolated (WDF context on UDECXUSBDEVICE)
+
+        UINT64 filter_token; // non-zero per-device secret for ude_filter -> ude requests (MSB set)
 
         UDECXUSBENDPOINT ep0; // default control pipe
         WDFSPINLOCK endpoint_list_lock; // for endpoint_ctx::entry
@@ -167,6 +193,7 @@ struct device_ctx
         seqnum_t seqnum; // @see next_seqnum
 
         SLIST_HEADER pending_sends;
+        EX_RUNDOWN_REF sends_rundown;
         LONG sending;
 
         LONG unplugged; // initiated detach that may still be ongoing, use set_flag/get_flag
@@ -260,6 +287,8 @@ struct fileobject_ctx
         LIST_ENTRY entry; // head is vhci_ctx::fileobjects
         WDFCOLLECTION events; // WDFMEMORY(device_state_ex) that are waiting for IRP_MJ_READ
         bool process_events; // if IRP_MJ_READ was issued, see vhci_ctx::events_subscribers
+        vhci::device_owner owner; // Terminal Server session and user SID of the subscriber, set on the first IRP_MJ_READ
+        bool is_admin; // whether subscriber has administrative privileges
 };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(fileobject_ctx, get_fileobject_ctx)
 
@@ -287,11 +316,11 @@ constexpr UINT32 make_devid(UINT16 busnum, UINT16 devnum)
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED NTSTATUS create_device_ctx_ext(_Inout_ WDFMEMORY &ctx_ext, _In_ WDFOBJECT parent, _In_ const vhci::ioctl::plugin_hardware &r);
+PAGED NTSTATUS create_device_ctx_ext(_Inout_ WDFMEMORY &ctx_ext, _In_ WDFDEVICE vhci, _In_ const vhci::ioctl::plugin_hardware &r);
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED NTSTATUS init_device_attributes(_Inout_ device_attributes &attr, _In_ const vhci::imported_device_location &loc);
+PAGED NTSTATUS init_device_attributes(_Out_ device_attributes &attr, _In_ const vhci::imported_device_location &loc);
 
 /*
  * Not PAGED: called by destroy_device_ctx_ext at DISPATCH_LEVEL.

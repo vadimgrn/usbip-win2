@@ -10,6 +10,7 @@
 #include "vhci.h"
 #include "driver.h"
 #include "persistent.h"
+#include "volume_isolation.h"
 #include "ring_buffer.h"
 #include "device_ioctl.h"
 #include "request_list.h"
@@ -19,6 +20,9 @@
 
 #include <libdrv/lists.h>
 #include <libdrv/dbgcommon.h>
+
+#include <ude_filter/request.h>
+#include <bcrypt.h>
 
 namespace
 {
@@ -109,10 +113,8 @@ inline void device_reset(
 _Function_class_(EVT_WDF_OBJECT_CONTEXT_CLEANUP)
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-PAGED void NTAPI endpoint_cleanup(_In_ WDFOBJECT object)
+void NTAPI endpoint_cleanup(_In_ WDFOBJECT object)
 {
-        PAGED_CODE();
-
         auto endpoint = static_cast<UDECXUSBENDPOINT>(object);
         auto &endp = *get_endpoint_ctx(endpoint);
         auto &d = endp.descriptor;
@@ -252,8 +254,11 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 void cancel_queued_request(_In_ WDFQUEUE queue, _In_ WDFREQUEST request)
 {
-        if (auto endp = get_endpoint(queue); auto err = device::init_request_ctx(request, endp)) {
-                UdecxUrbCompleteWithNtStatus(request, err); // low-resource fallback, cannot use the DPC without request_ctx
+        auto endp = get_endpoint(queue);
+        auto st = device::init_request_ctx(request, endp);
+
+        if (!NT_SUCCESS(st)) {
+                UdecxUrbCompleteWithNtStatus(request, st); // low-resource fallback, cannot use the DPC without request_ctx
         } else {
                 device::enqueue_for_completion(request, STATUS_CANCELLED);
         }
@@ -298,7 +303,7 @@ PAGED auto create_endpoint_queue(
         auto &dev = *get_device_ctx(endp.device); 
 
         auto st = WdfIoQueueCreate(dev.vhci, &cfg, &attr, &queue);
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "WdfIoQueueCreate %!STATUS!", st);
                 return st;
         }
@@ -308,81 +313,109 @@ PAGED auto create_endpoint_queue(
         return STATUS_SUCCESS;
 }
 
-_Function_class_(EVT_UDECX_USB_DEVICE_ENDPOINT_ADD)
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED NTSTATUS endpoint_add(_In_ UDECXUSBDEVICE device, _In_ UDECX_USB_ENDPOINT_INIT_AND_METADATA *data)
+PAGED auto create_endpoint(
+        _Out_ UDECXUSBENDPOINT &result, _In_ UDECXUSBDEVICE device,
+        _Inout_ PUDECXUSBENDPOINT_INIT &init, _In_ const USB_ENDPOINT_DESCRIPTOR &epd)
 {
         PAGED_CODE();
-        
+        result = WDF_NO_HANDLE;
+
         auto &dev = *get_device_ctx(device);
         if (get_flag(dev.unplugged)) {
                 TraceDbg("dev %04x, unplugged", ptr04x(device));
                 return STATUS_DEVICE_NOT_CONNECTED;
         }
 
-        auto ep0 = !data->EndpointDescriptor;
-        auto &epd = ep0 ? EP0 : *data->EndpointDescriptor;
-
-        UdecxUsbEndpointInitSetEndpointAddress(data->UdecxUsbEndpointInit, epd.bEndpointAddress);
-
-        if (auto len = data->EndpointDescriptorBufferLength; !(ep0 || len == epd.bLength)) {
-                Trace(TRACE_LEVEL_ERROR, "EndpointDescriptorBufferLength(%lu) != bLength(%d)", len, epd.bLength);
-                return STATUS_INVALID_BUFFER_SIZE;
-        }
+        UdecxUsbEndpointInitSetEndpointAddress(init, epd.bEndpointAddress);
 
         UDECX_USB_ENDPOINT_CALLBACKS cb;
         UDECX_USB_ENDPOINT_CALLBACKS_INIT(&cb, endpoint_reset);
         cb.EvtUsbEndpointStart = endpoint_start; // does not work without it
         cb.EvtUsbEndpointPurge = endpoint_purge;
 
-        UdecxUsbEndpointInitSetCallbacks(data->UdecxUsbEndpointInit, &cb);
+        UdecxUsbEndpointInitSetCallbacks(init, &cb);
 
         WDF_OBJECT_ATTRIBUTES attr;
         WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, endpoint_ctx);
         attr.EvtCleanupCallback = endpoint_cleanup;
         attr.ParentObject = device;
 
-        UDECXUSBENDPOINT endpoint;
-        auto st = UdecxUsbEndpointCreate(&data->UdecxUsbEndpointInit, &attr, &endpoint);
-        if (NT_ERROR(st)) {
+        UDECXUSBENDPOINT ep;
+        auto st = UdecxUsbEndpointCreate(&init, &attr, &ep);
+        if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "UdecxUsbEndpointCreate %!STATUS!", st);
                 return st;
         }
+        wdf::object_delete ep_ptr(ep);
 
-        auto &endp = *get_endpoint_ctx(endpoint);
-
+        auto &endp = *get_endpoint_ctx(ep);
         endp.device = device;
         InitializeListHead(&endp.entry);
 
-        if (ep0) { // default control pipe always added first
-                static_cast<USB_ENDPOINT_DESCRIPTOR&>(endp.descriptor) = epd;
-                dev.ep0 = endpoint;
-                dev.ep0_added = true;
-        } else {
-                RtlCopyMemory(endp.descriptor_raw, &epd, data->EndpointDescriptorBufferLength);
-                insert_endpoint_list(endp);
-        }
+        NT_ASSERT(epd.bLength >= sizeof(epd));
+        RtlCopyMemory(endp.descriptor_raw, &epd, epd.bLength);
 
         auto dispatch = usb_endpoint_type(epd) == UsbdPipeTypeControl ?
                         WdfIoQueueDispatchSequential : WdfIoQueueDispatchParallel;
 
-        st = create_endpoint_queue(endp.queue, endpoint, dispatch);
-        if (NT_ERROR(st)) {
+        st = create_endpoint_queue(endp.queue, ep, dispatch);
+        if (!NT_SUCCESS(st)) {
                 return st;
         }
 
-        {
-                auto &d = endp.descriptor;
-                TraceDbg("dev %04x, endp %04x{Length %d, Address %#04x{%s %s[%d]}, Attributes %#x, MaxPacketSize %#x, "
-                         "Interval %d, Audio{Refresh %#x, SynchAddress %#x}}, queue %04x%!BIN!",
-                        ptr04x(device), ptr04x(endpoint), d.bLength, d.bEndpointAddress, 
-                        usbd_pipe_type_str(usb_endpoint_type(d)), usb_endpoint_dir_out(d) ? "Out" : "In", 
-                        usb_endpoint_num(d), d.bmAttributes, d.wMaxPacketSize, d.bInterval, d.bRefresh,
-                        d.bSynchAddress, ptr04x(endp.queue), WppBinary(&d, d.bLength));
+        auto &d = endp.descriptor;
+
+        TraceDbg("dev %04x, endp %04x{Length %d, Address %#04x{%s %s[%d]}, Attributes %#x, MaxPacketSize %#x, "
+                 "Interval %d, Audio{Refresh %#x, SynchAddress %#x}}, queue %04x%!BIN!",
+                ptr04x(device), ptr04x(ep), d.bLength, d.bEndpointAddress,
+                usbd_pipe_type_str(usb_endpoint_type(d)), usb_endpoint_dir_out(d) ? "Out" : "In",
+                usb_endpoint_num(d), d.bmAttributes, d.wMaxPacketSize, d.bInterval, d.bRefresh,
+                d.bSynchAddress, ptr04x(endp.queue), WppBinary(&d, d.bLength));
+
+        result = ep_ptr.release<UDECXUSBENDPOINT>();
+        return STATUS_SUCCESS;
+}
+
+_Function_class_(EVT_UDECX_USB_DEVICE_ENDPOINT_ADD)
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED NTSTATUS endpoint_add(_In_ UDECXUSBDEVICE device, _In_ UDECX_USB_ENDPOINT_INIT_AND_METADATA *data)
+{
+        PAGED_CODE();
+        auto &dev = *get_device_ctx(device);
+
+        if (get_flag(dev.unplugged)) {
+                TraceDbg("dev %04x, unplugged", ptr04x(device));
+                return STATUS_DEVICE_NOT_CONNECTED;
         }
 
-        return STATUS_SUCCESS;
+        if (dev.is_isolated() && !session::is_filter_verified(dev)) {
+                Trace(TRACE_LEVEL_ERROR, "dev %04x, port %d, isolated device missing ude_filter verification; detaching",
+                                          ptr04x(device), dev.port);
+
+                device::async_detach_and_delete(device, false);
+                return STATUS_ACCESS_DENIED;
+        }
+
+        auto epd = data->EndpointDescriptor;
+        auto len = data->EndpointDescriptorBufferLength;
+
+        if (!(epd && len >= sizeof(*epd) && len == epd->bLength)) {
+                Trace(TRACE_LEVEL_ERROR, "EndpointDescriptor %p, EndpointDescriptorBufferLength %lu", epd, len);
+                return STATUS_INVALID_BUFFER_SIZE;
+        }
+
+        UDECXUSBENDPOINT ep;
+        auto st = create_endpoint(ep, device, data->UdecxUsbEndpointInit, *epd);
+
+        if (NT_SUCCESS(st)) {
+                auto ctx = get_endpoint_ctx(ep);
+                insert_endpoint_list(*ctx);
+        }
+
+        return st;
 }
 
 _Function_class_(EVT_UDECX_USB_DEVICE_DEFAULT_ENDPOINT_ADD)
@@ -391,8 +424,17 @@ _IRQL_requires_(PASSIVE_LEVEL)
 PAGED NTSTATUS default_endpoint_add(_In_ UDECXUSBDEVICE dev, _In_ _UDECXUSBENDPOINT_INIT *init)
 {
         PAGED_CODE();
-        UDECX_USB_ENDPOINT_INIT_AND_METADATA data{ .UdecxUsbEndpointInit = init };
-        return endpoint_add(dev, &data);
+
+        UDECXUSBENDPOINT ep;
+        auto st = create_endpoint(ep, dev, init, EP0);
+
+        if (NT_SUCCESS(st)) {
+                auto &d = *get_device_ctx(dev);
+                d.ep0 = ep;
+                d.ep0_added = true;
+        }
+
+        return st;
 }
 
 /*
@@ -479,7 +521,7 @@ PAGED auto prepare_init(_In_ _UDECXUSBDEVICE_INIT *init, _In_ usb_device_speed s
 
         UDECX_USB_DEVICE_SPEED udex_speed; 
         auto st = to_udex_speed(udex_speed, speed);
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "invalid usb_device_speed %d", speed);
                 return st;
         }
@@ -521,7 +563,7 @@ PAGED auto create_spin_lock(_Out_ WDFSPINLOCK *handle, _In_ WDFOBJECT parent)
         attr.ParentObject = parent;
 
         auto st = WdfSpinLockCreate(&attr, handle);
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "WdfSpinLockCreate %!STATUS!", st);
         }
         return st;
@@ -533,9 +575,20 @@ PAGED auto init_device(_In_ UDECXUSBDEVICE device, _Inout_ device_ctx &dev)
 {
         PAGED_CODE();
 
+        auto st = BCryptGenRandom(nullptr, reinterpret_cast<UCHAR*>(&dev.filter_token),
+                                  sizeof(dev.filter_token), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+
+        if (!NT_SUCCESS(st)) {
+                Trace(TRACE_LEVEL_ERROR, "BCryptGenRandom %!STATUS!", st);
+                return st;
+        }
+
+        dev.filter_token |= filter::token_high_bit;
+
         InitializeListHead(&dev.requests);
         InitializeListHead(&dev.request_completions);
         InitializeSListHead(&dev.pending_sends);
+        ExInitializeRundownProtection(&dev.sends_rundown);
 
         WDFSPINLOCK *v[] = {
                 &dev.endpoint_list_lock,
@@ -543,8 +596,8 @@ PAGED auto init_device(_In_ UDECXUSBDEVICE device, _Inout_ device_ctx &dev)
         };
 
         for (auto i: v) {
-                auto st = create_spin_lock(i, device);
-                if (NT_ERROR(st)) {
+                st = create_spin_lock(i, device);
+                if (!NT_SUCCESS(st)) {
                         return st;
                 }
         }
@@ -554,18 +607,33 @@ PAGED auto init_device(_In_ UDECXUSBDEVICE device, _Inout_ device_ctx &dev)
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-auto create_detach_request_inbuf(_In_ WDF_OBJECT_ATTRIBUTES &attr, _In_ int port)
+auto create_detach_request_inbuf(
+        _In_ WDF_OBJECT_ATTRIBUTES &attr, _In_ int port,
+        _In_ ULONG source_id, _In_opt_ const vhci::device_owner *owner,
+        _In_ bool session_logoff, _In_ bool isolated_only)
 {
-        WDFMEMORY mem{}; 
-        vhci::ioctl::plugout_hardware *req{};
-        auto st = WdfMemoryCreate(&attr, NonPagedPoolNx, 0, sizeof(*req), &mem, reinterpret_cast<PVOID*>(&req));
+        WDFMEMORY mem{};
+        vhci::ioctl::plugout_hardware_ex *req{};
 
-        if (NT_ERROR(st)) {
+        auto st = WdfMemoryCreate(&attr, NonPagedPoolNx, 0, sizeof(*req),
+                                  &mem, reinterpret_cast<PVOID*>(&req));
+
+        if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "WdfMemoryCreate %!STATUS!", st);
-        } else {
-                RtlZeroMemory(req, sizeof(*req));
-                req->size = sizeof(*req);
-                req->port = port;
+                NT_ASSERT(!mem);
+                return mem;
+        }
+
+        *req = {};
+        req->size = sizeof(*req);
+        req->port = port;
+        req->source_id = source_id;
+        req->session_logoff = session_logoff;
+        req->isolated_only = isolated_only;
+
+        if (owner) {
+                req->owner = *owner;
+                req->has_owner = true;
         }
 
         return mem;
@@ -598,7 +666,7 @@ PAGED void plugout_and_delete(
         device_state_changed(vhci, attr, port, vhci::state::unplugging);
 
         auto st = UdecxUsbDevicePlugOutAndDelete(device);
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "dev %04x, UdecxUsbDevicePlugOutAndDelete %!STATUS!", ptr04x(device), st);
                 return;
         }
@@ -614,7 +682,10 @@ PAGED void plugout_and_delete(
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-void async_detach_and_delete(_In_ WDFDEVICE vhci, _In_ int port, _In_ bool reattach)
+void async_detach_and_delete(
+        _In_ WDFDEVICE vhci, _In_ int port, _In_ ULONG source_id, _In_ bool reattach,
+        _In_opt_ const vhci::device_owner *owner = nullptr,
+        _In_ bool session_logoff = false, _In_ bool isolated_only = false)
 {
         auto &ctx = *get_vhci_ctx(vhci);
 
@@ -628,10 +699,10 @@ void async_detach_and_delete(_In_ WDFDEVICE vhci, _In_ int port, _In_ bool reatt
         }
         auto request = req_ptr.get<WDFREQUEST>();
 
-        TraceDbg("req %04x, port %d, reattach %!bool!", ptr04x(request), port, reattach);
+        TraceDbg("req %04x, port %d, source_id %lx, reattach %!bool!", ptr04x(request), port, source_id, reattach);
 
         attr.ParentObject = request;
-        auto inbuf = create_detach_request_inbuf(attr, port);
+        auto inbuf = create_detach_request_inbuf(attr, port, source_id, owner, session_logoff, isolated_only);
         if (!inbuf) {
                 return;
         }
@@ -639,7 +710,7 @@ void async_detach_and_delete(_In_ WDFDEVICE vhci, _In_ int port, _In_ bool reatt
         auto code = reattach ? vhci::ioctl::PLUGOUT_HARDWARE_AND_REATTACH : vhci::ioctl::PLUGOUT_HARDWARE;
 
         auto st = WdfIoTargetFormatRequestForIoctl(ctx.target_self, request, code, inbuf, nullptr, WDF_NO_HANDLE, nullptr);
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "WdfIoTargetFormatRequestForIoctl %!STATUS!", st);
                 return;
         }
@@ -678,7 +749,8 @@ PAGED NTSTATUS usbip::device::create(_Out_ UDECXUSBDEVICE &device, _In_ WDFDEVIC
 
         device_init_ptr init(vhci);
 
-        if (auto err = init ? prepare_init(init.ptr, ext.hw().speed) : STATUS_INSUFFICIENT_RESOURCES) {
+        auto err = init ? prepare_init(init.ptr, ext.attr.hw.speed) : STATUS_INSUFFICIENT_RESOURCES;
+        if (!NT_SUCCESS(err)) {
                 Trace(TRACE_LEVEL_ERROR, "UDECXUSBDEVICE_INIT %!STATUS!", err);
                 return err;
         }
@@ -689,7 +761,7 @@ PAGED NTSTATUS usbip::device::create(_Out_ UDECXUSBDEVICE &device, _In_ WDFDEVIC
         attr.ParentObject = vhci;
 
         auto st = UdecxUsbDeviceCreate(&init.ptr, &attr, &device); 
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "UdecxUsbDeviceCreate %!STATUS!", st);
                 return st;
         }
@@ -703,6 +775,9 @@ PAGED NTSTATUS usbip::device::create(_Out_ UDECXUSBDEVICE &device, _In_ WDFDEVIC
         ext.ctx = &ctx;
 
         st = init_device(device, ctx);
+        if (NT_SUCCESS(st) && (ctx.is_session_isolated() || ctx.is_user_isolated())) {
+                st = session::init_device_isolation(device);
+        }
 
         if (NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_INFORMATION, "dev %04x", ptr04x(device));
@@ -721,14 +796,16 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 void usbip::device::async_detach_and_delete(_In_ UDECXUSBDEVICE device, _In_ bool reattach)
 {
         auto &dev = *get_device_ctx(device);
-        ::async_detach_and_delete(dev.vhci, dev.port, reattach);
+        ::async_detach_and_delete(dev.vhci, dev.port, dev.attributes().source_id, reattach);
 }
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-void usbip::async_detach_and_delete_all(_In_ WDFDEVICE vhci)
+void usbip::async_detach_and_delete_all(
+        _In_ WDFDEVICE vhci, _In_opt_ const vhci::device_owner *owner,
+        _In_ bool session_logoff, _In_ bool isolated_only)
 {
-        ::async_detach_and_delete(vhci, -1, false);
+        ::async_detach_and_delete(vhci, vhci::ioctl::PORT_ALL, 0, false, owner, session_logoff, isolated_only);
 }
 
 /*
@@ -774,6 +851,9 @@ PAGED wdm::object_reference usbip::device::detach(
                 thread = f(device, socket_closed);
         }
 
+        cancel_all_sent_requests(dev);
+        ExWaitForRundownProtectionRelease(&dev.sends_rundown);
+
         if (socket_closed) {
                 Trace(TRACE_LEVEL_INFORMATION, "dev %04x, connection closed", ptr04x(device));
                 device_state_changed(dev, vhci::state::disconnected);
@@ -787,6 +867,8 @@ PAGED wdm::object_reference usbip::device::detach(
         wdf::ObjectRef ref(dev.ctx_ext); // prevent its destruction after UdecxUsbDevicePlugOutAndDelete
         auto &ext = get_device_ctx_ext(dev.ctx_ext);
 
+        session::clear_pdo_properties(dev);
+
         if (plugout_and_delete) {
                 auto force_delete = !dev.ep0_added;
                 ::plugout_and_delete(vhci, device, ext.attr, port, force_delete);
@@ -795,7 +877,7 @@ PAGED wdm::object_reference usbip::device::detach(
         if (reattach) {
                 auto ctx = get_vhci_ctx(vhci);
                 auto delayed = plugout_and_delete;
-                start_attach_attempts(vhci, *ctx, ext.attr, delayed);
+                start_attach_attempts(vhci, *ctx, ext.attr, delayed); // keep the same owner across reattach
         }
 
         return thread;

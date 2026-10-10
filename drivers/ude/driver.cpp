@@ -59,13 +59,13 @@ CS_INIT auto init()
 	PAGED_CODE();
 
         auto st = init_wsk_context_list();
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
 		Trace(TRACE_LEVEL_CRITICAL, "ExInitializeLookasideListEx %!STATUS!", st);
 		return st;
 	}
 
         st = wsk::initialize();
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_CRITICAL, "WskRegister %!STATUS!", st);
                 delete_wsk_context_list();
         }
@@ -83,7 +83,7 @@ CS_INIT EXTERN_C NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *DriverObject, _In_ UNI
 	ExInitializeDriverRuntime(0); // @see ExAllocatePool2
 
         auto st = driver_create(DriverObject, RegistryPath);
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 return st;
         }
 
@@ -91,8 +91,7 @@ CS_INIT EXTERN_C NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *DriverObject, _In_ UNI
 	Trace(TRACE_LEVEL_INFORMATION, "RegistryPath '%!USTR!'", RegistryPath);
 
         st = init();
-        if (NT_ERROR(st)) {
-                WPP_CLEANUP(DriverObject);
+        if (!NT_SUCCESS(st)) {
                 return st;
         }
 
