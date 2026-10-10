@@ -2,6 +2,8 @@
  * Copyright (c) 2022-2026 Vadym Hrynchyshyn <vadimgrn@gmail.com>
  */
 
+#include <ntifs.h>
+
 #include "context.h"
 #include "trace.h"
 #include "context.tmh"
@@ -27,23 +29,24 @@ PAGED auto save_device_location(_Inout_ device_attributes &attr, _In_ const vhci
         PAGED_CODE();
 
         struct {
+                const char *name;
                 UNICODE_STRING *dst;
                 const char *src;
                 USHORT maxlen;
         } const v[] = {
-                { &attr.node_name, r.host, sizeof(r.host) },
-                { &attr.service_name, r.service, sizeof(r.service) },
-                { &attr.busid, r.busid, sizeof(r.busid) },
+                { "host", &attr.node_name, r.host, sizeof(r.host) },
+                { "service", &attr.service_name, r.service, sizeof(r.service) },
+                { "busid", &attr.busid, r.busid, sizeof(r.busid) },
         };
 
-        for (auto& [dst, src, maxlen]: v) {
+        for (auto& [name, dst, src, maxlen]: v) {
                 if (!*src) {
                         continue; // RtlInitUnicodeString(&dst, nullptr); // the same as zeroed memory
                 }
 
-                auto st = utf8_to_unicode(*dst, src, maxlen, PagedPool, unique_ptr::pooltag);
+                auto st = utf8_to_unicode(*dst, src, maxlen, NonPagedPoolNx, unique_ptr::pooltag);
                 if (!NT_SUCCESS(st)) {
-                        Trace(TRACE_LEVEL_ERROR, "utf8_to_unicode('%s') %!STATUS!", src, st);
+                        Trace(TRACE_LEVEL_ERROR, "utf8_to_unicode(%s) %!STATUS!", name, st);
                         return st;
                 }
         }
@@ -63,7 +66,8 @@ void destroy_device_ctx_ext(_In_ WDFOBJECT object)
         auto mem = static_cast<WDFMEMORY>(object);
         auto &ext = get_device_ctx_ext(mem);
 
-        Trace(TRACE_LEVEL_INFORMATION, "%!USTR!:%!USTR!/%!USTR!", ext.node_name(), ext.service_name(), ext.busid());
+        Trace(TRACE_LEVEL_INFORMATION, "%!USTR!:%!USTR!/%!USTR!",
+                                        &ext.attr.node_name, &ext.attr.service_name, &ext.attr.busid);
 
         free(ext.sock);
         free(ext.attr);
@@ -71,23 +75,23 @@ void destroy_device_ctx_ext(_In_ WDFOBJECT object)
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED auto alloc_device_ctx_ext(_Inout_ WDFMEMORY &result, _In_ WDFOBJECT parent)
+PAGED auto alloc_device_ctx_ext(_Out_ WDFMEMORY &result, _In_ WDFOBJECT parent)
 {
         PAGED_CODE();
-        NT_ASSERT(!result);
 
         WDF_OBJECT_ATTRIBUTES attr;
         WDF_OBJECT_ATTRIBUTES_INIT(&attr);
         attr.ParentObject = parent;
         attr.EvtDestroyCallback = destroy_device_ctx_ext;
 
-        device_ctx_ext *ext{};
+        device_ctx_ext *ext;
         auto st = WdfMemoryCreate(&attr, NonPagedPoolNx, 0, sizeof(*ext), &result, reinterpret_cast<PVOID*>(&ext));
 
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "WdfMemoryCreate %!STATUS!", st);
+                result = {};
         } else {
-                RtlZeroMemory(ext, sizeof(*ext));
+                *ext = {};
         }
 
         return st;
@@ -120,19 +124,18 @@ auto usbip::next_seqnum(_Inout_ device_ctx &dev, _In_ bool dir_in) -> seqnum_t
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED NTSTATUS usbip::create_device_ctx_ext(
-        _Inout_ WDFMEMORY &ctx_ext, _In_ WDFOBJECT parent, _In_ const vhci::ioctl::plugin_hardware &r)
+        _Inout_ WDFMEMORY &ctx_ext, _In_ WDFDEVICE vhci, _In_ const vhci::ioctl::plugin_hardware &r)
 {
         PAGED_CODE();
+        ctx_ext = {};
 
-        WDFMEMORY mem{};
-        ctx_ext = mem;
-
-        auto st = alloc_device_ctx_ext(mem, parent); 
+        WDFMEMORY mem;
+        auto st = alloc_device_ctx_ext(mem, vhci);
         if (!NT_SUCCESS(st)) {
                 return st;
         }
+        wdf::object_delete mem_ptr(mem);
 
-        wdf::object_delete del(mem);
         auto &ext = get_device_ctx_ext(mem);
 
         st = init_device_attributes(ext.attr, r.config.location);
@@ -140,16 +143,22 @@ PAGED NTSTATUS usbip::create_device_ctx_ext(
                 return st;
         }
 
-        auto &config = ext.config();
+        auto &counter = get_vhci_ctx(vhci)->source_id_counter;
+        ULONG id;
+        while (!(id = static_cast<ULONG>(InterlockedIncrement(&counter))));
+        ext.attr.source_id = id;
+
+        auto &config = ext.attr.config;
         config.wsk_events = r.config.wsk_events;
+        config.iso = r.config.iso;
 
         st = RtlStringCbCopyNA(config.serial, sizeof(config.serial), r.config.serial, sizeof(r.config.serial));
         if (!NT_SUCCESS(st)) {
-                Trace(TRACE_LEVEL_ERROR, "RtlStringCbCopyNA('%s') %!STATUS!", r.config.serial, st);
+                Trace(TRACE_LEVEL_ERROR, "RtlStringCbCopyNA(serial) %!STATUS!", st);
                 return st;
         }
 
-        ctx_ext = del.release<WDFMEMORY>();
+        ctx_ext = mem_ptr.release<WDFMEMORY>();
         return STATUS_SUCCESS;
 }
 
@@ -175,9 +184,10 @@ bool usbip::is_valid_port(_In_ const vhci_ctx &ctx, _In_ int port)
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED NTSTATUS usbip::init_device_attributes(
-        _Inout_ device_attributes &attr, _In_ const vhci::imported_device_location &loc)
+        _Out_ device_attributes &attr, _In_ const vhci::imported_device_location &loc)
 {
         PAGED_CODE();
+        attr = {};
 
         auto st = save_device_location(attr, loc);
         if (NT_SUCCESS(st)) {
@@ -205,4 +215,16 @@ void usbip::free(_Inout_ device_attributes &r)
         FreeUnicodeString(r.node_name, unique_ptr::pooltag); // @see RtlFreeUnicodeString
         FreeUnicodeString(r.service_name, unique_ptr::pooltag);
         FreeUnicodeString(r.busid, unique_ptr::pooltag);
+}
+
+bool usbip::device_ctx::is_session_isolated() const
+{
+        auto &data = attributes().config.iso;
+        return data.mode == vhci::isolation::session && data.owner.has_session();
+}
+
+bool usbip::device_ctx::is_user_isolated() const
+{
+        auto &data = attributes().config.iso;
+        return data.mode == vhci::isolation::user && data.owner.has_sid();
 }

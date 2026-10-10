@@ -23,6 +23,7 @@
 #include <CLI11/CLI11.hpp>
 #include <memory>
 #include <print>
+#include <sstream>
 
 namespace
 {
@@ -30,9 +31,6 @@ namespace
 using namespace usbip;
 
 const auto MAX_HUB_PORTS = 255; // @see drivers/usbip_ude/vhci.cpp, set_usb_ports_cnt
-
-constexpr auto &str_zero_copy = "zero-copy";
-constexpr auto &str_low_latency = "low-latency";
 
 auto get_ids_data()
 {
@@ -70,6 +68,44 @@ auto serial_validator(const std::string &serial)
         return s;
 }
 
+auto add_receive_mode_option(CLI::App &app, receive_mode &mode)
+{
+        constexpr auto zero_copy = to_string(receive_mode::zero_copy);
+        constexpr auto low_latency = to_string(receive_mode::low_latency);
+
+        auto receive = [&mode, low_latency] (const auto &choice) noexcept
+        {
+                mode = choice == low_latency ? receive_mode::low_latency : receive_mode::zero_copy;
+        };
+
+        return app.add_option_function<std::string>("-m,--receive-mode", receive, "How to receive data from the network")
+                ->check(CLI::IsMember({zero_copy, low_latency}))
+                ->default_str(zero_copy);
+}
+
+auto add_isolate_option(CLI::App &app, isolation &mode)
+{
+        constexpr auto iso_none = to_string(isolation::none);
+        constexpr auto iso_session = to_string(isolation::session);
+        constexpr auto iso_user = to_string(isolation::user);
+
+        auto isolate = [&mode, iso_session, iso_user] (const auto &choice) noexcept
+        {
+                if (choice == iso_session) {
+                        mode = isolation::session;
+                } else if (choice == iso_user) {
+                        mode = isolation::user;
+                } else {
+                        mode = isolation::none;
+                }
+        };
+
+        return app.add_option_function<std::string>("-i,--isolate", isolate,
+                "Device isolation mode (none: shared, session: current session, user: --user or current user)")
+                ->check(CLI::IsMember({iso_none, iso_session, iso_user}))
+                ->default_str(iso_none);
+}
+
 void add_cmd_attach(CLI::App &app)
 {
         auto r = std::make_shared<attach_args>();
@@ -86,29 +122,45 @@ void add_cmd_attach(CLI::App &app)
         rem->add_option("-b,--bus-id", r->busid, "Bus Id of the USB device on a server")
                 ->required();
 
-        rem->add_option("--serial", r->serial, "device serial number")->check(serial_validator);
-        rem->add_flag("-t,--terse", r->terse, "Show port number as a result");
+        auto stop = rem->add_flag("-x,--stop", r->stop, "Stop attach attempts to this device")
+                ->disable_flag_override();
 
-        auto stop = rem->add_flag("-x,--stop", r->stop, "Stop attach attempts to this device");
-        rem->add_flag("--once", r->once, "Do not start automatic attach attempts if cannot connect")->excludes(stop);
-
-        auto receive = [&mode = r->recv_mode, low_lat = str_low_latency] (const auto &choice)
-        {
-                mode = choice == low_lat ? receive_mode::low_latency : receive_mode::zero_copy;
-        };
-
-        rem->add_option_function<std::string>("--receive-mode", receive, "How to receive data from the network")
-                ->check(CLI::IsMember({str_zero_copy, str_low_latency}))
-                ->default_str(str_zero_copy)
+        rem->add_option("--serial", r->serial, "device serial number")
+                ->check(serial_validator)
                 ->excludes(stop);
 
+        rem->add_flag("-t,--terse", r->terse, "Show port number as a result")->excludes(stop);
+        rem->add_flag("--once", r->once, "Do not start automatic attach attempts if cannot connect")->excludes(stop);
+
+        add_receive_mode_option(*rem, r->recv_mode)->excludes(stop);
+
+        auto iso = add_isolate_option(*rem, r->iso_mode)->excludes(stop);
+
+        auto user = rem->add_option("-u,--user", r->user,
+                "Windows account ([DOMAIN\\]Username or SID) for user isolation, defaults to current user")
+                ->needs(iso)
+                ->excludes(stop);
+
+        rem->parse_complete_callback([r, user] {
+                if (*user) {
+                        if (r->iso_mode != isolation::user) {
+                                throw CLI::ValidationError(user->get_name(), "can only be used with '--isolate user'");
+                        }
+                        if (r->user.empty()) {
+                                throw CLI::ValidationError(user->get_name(), "user account cannot be empty");
+                        }
+                }
+        });
+
         auto stop_all = cmd->add_option_group("Stop")
-                ->add_flag("-X,--stop-all", r->stop_all, "Stop all active attach attempts");
+                ->add_flag("-X,--stop-all", r->stop_all, "Stop all active attach attempts")
+                ->disable_flag_override();
 
         stop->excludes(stop_all);
 
         cmd->add_option_group("Persistent", "Attach persistent USB device(s)")
-                ->add_flag("-s,--stashed,--persistent", r->persistent, "Attach persistent device(s) stashed by 'port --stash'");
+                ->add_flag("-s,--stashed,--persistent", r->persistent, "Attach persistent device(s) stashed by 'port --stash'")
+                ->disable_flag_override();
 }
 
 void add_cmd_detach(CLI::App &app)
@@ -142,7 +194,8 @@ void add_cmd_list(CLI::App &app)
                 ->required();
 
         cmd->add_option_group("Persistent", "List persistent USB devices")
-                ->add_flag("-s,--stashed,--persistent", r->persistent, "List persistent devices stashed by 'port --stash'");
+                ->add_flag("-s,--stashed,--persistent", r->persistent, "List persistent devices stashed by 'port --stash'")
+                ->disable_flag_override();
 }
 
 void add_cmd_port(CLI::App &app)
@@ -152,8 +205,12 @@ void add_cmd_port(CLI::App &app)
         auto cmd = app.add_subcommand("port", "Show/stash imported USB devices")
                 ->callback(pack(cmd_port, r));
 
-        cmd->add_flag("-s,--stash,--persistent", r->persistent,
+        auto stash = cmd->add_flag("-s,--stash,--persistent", r->persistent,
                       "Devices listed by the command will be attached every time the driver is loaded (aka persistent devices)");
+
+        cmd->add_flag("-v,--map-volumes", r->map_volumes,
+                      "Map session-local drive letters for isolated storage devices")
+                ->excludes(stash);
 
         cmd->add_option("number", r->ports, "Hub port number")
                 ->check(CLI::Range(1, MAX_HUB_PORTS))
@@ -170,12 +227,17 @@ auto& get_resource_module() noexcept
 
 void init(CLI::App &app)
 {
-        app.set_version_flag("-V,--version", get_version());
+        app.set_version_flag("-V,--version", get_version);
 
-        app.add_flag("-d,--debug",
-                [] (auto) { log::set_debug(true); }, "Debug output");
+        app.add_flag_callback("-d,--debug",
+                [] {
+                        log::set_debug(true);
+                        libusbip::set_debug_output(log::debug_msg);
+                }, "Debug output");
 
-        app.add_option("-t,--tcp-port", global_args.tcp_port, "TCP/IP port number of USB/IP server")
+        app.add_option_function<uint16_t>("-t,--tcp-port",
+                [] (uint16_t port) { global_args.tcp_port = std::to_string(port); },
+                "TCP/IP port number of USB/IP server")
                 ->check(CLI::Range(1024, USHRT_MAX))
                 ->default_str(global_args.tcp_port);
 
@@ -190,7 +252,6 @@ void init(CLI::App &app)
 auto run(int argc, wchar_t *argv[])
 {
         log::init();
-        libusbip::set_debug_output(log::debug_msg);
 
         if (!get_resource_module()) {
                 auto err = GetLastError();
@@ -209,8 +270,18 @@ auto run(int argc, wchar_t *argv[])
 
         try {
                 app.parse(argc, argv);
-        } catch (CLI::ParseError &e) {
-                return app.exit(e);
+        } catch (const CLI::ParseError &e) {
+                std::ostringstream out;
+                std::ostringstream err;
+                auto rc = app.exit(e, out, err);
+
+                if (auto s = out.view(); !s.empty()) {
+                        std::print(stdout, "{}", s);
+                }
+                if (auto s = err.view(); !s.empty()) {
+                        std::print(stderr, "{}", s);
+                }
+                return rc;
         }
 
         return EXIT_SUCCESS;
@@ -237,7 +308,9 @@ int wmain(int argc, wchar_t *argv[])
         try {
                 return run(argc, argv);
         } catch (const std::exception &e) {
-                std::println(stderr, "exception: {}", e.what());
+                try {
+                        std::println(stderr, "exception: {}", e.what());
+                } catch (...) {}
                 return EXIT_FAILURE;
         }
 }

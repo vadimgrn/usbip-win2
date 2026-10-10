@@ -3,23 +3,14 @@
  */
 
 #include "strings.h"
+#include "log.h"
 
+#include <libusbip/src/sid.h>
 #include <libusbip/src/usb_ids.h>
+
 #include <format>
 #include <utility>
 
-namespace
-{
-
-constexpr auto &str_zero_copy = "zero-copy";
-constexpr auto &str_low_latency = "low-latency";
-
-} // namespace
-
-const char* usbip::to_string(receive_mode mode) noexcept
-{
-        return mode == receive_mode::low_latency ? str_low_latency : str_zero_copy;
-}
 
 const char* usbip::get_speed_str(USB_DEVICE_SPEED speed) noexcept
 {
@@ -60,4 +51,31 @@ std::string usbip::get_class(const UsbIds &ids, uint8_t class_, uint8_t subclass
                 s.empty() ? "?" : s,
                 p.empty() ? "?" : p,
                 class_, subclass, protocol);
+}
+
+std::string usbip::get_isolation_str(_In_ const device_config &d)
+{
+        if (d.iso_mode != isolation::user || d.user.empty()) {
+                return to_string(d.iso_mode);
+        }
+
+        if (auto account = lookup_account_sid(d.user); !account.empty()) {
+                return account;
+        }
+
+        log::debug("lookup_account_sid('{}') error {}", d.user, GetLastError());
+        return d.user;
+}
+
+auto usbip::resolve_user_sid(_In_ const std::string &user) -> std::expected<std::string, DWORD>
+{
+        if (user.empty() || has_sid_prefix(user)) {
+                return user; // already a string SID ("S-1-..."), skip lookup_account_name
+        }
+
+        if (auto sid = lookup_account_name(user); !sid.empty()) {
+                return sid; // resolved "[DOMAIN\]Username" -> "S-1-..."
+        }
+
+        return std::unexpected(GetLastError());
 }

@@ -8,9 +8,11 @@
 
 #include "driver.h"
 #include "context.h"
+#include "ioctl.h"
 #include "vhci.h"
 
 #include <libdrv/strconv.h>
+#include <libdrv/security.h>
 #include <resources/messages.h>
 
 #include <ntstrsafe.h>
@@ -23,11 +25,16 @@ using namespace libdrv;
 
 /*
  * Context space for WDFREQUEST which is used for attach attempts.
+ *
+ * iso.owner.sid is populated only for isolation::user (owner.has_sid() distinguishes
+ * isolation::user from isolation::session), so caller_user_sid is stored
+ * separately to scope session-isolated retry cancellation per user (e.g. runas)
+ * while still allowing session logoff cleanup (cancel_scope::session_logoff) to match.
+ * canceled is set under reattach_req_lock when removed/canceled so WdfRequestReuse()
+ * clearing WDF's internal cancellation state cannot resurrect a stopped retry.
  */
 struct attach_ctx
 {
-        ULONG location_hash; // hash(host,port,busid)
-
         WDFDEVICE vhci;
         WDFTIMER timer;
 
@@ -36,6 +43,12 @@ struct attach_ctx
 
         unsigned int retry_cnt;
         unsigned int delay;
+
+        ULONG location_hash; // hash(host,port,busid)
+        LONG canceled; // use set_flag/get_flag
+
+        vhci::isolation_data iso; // isolation mode and owner of the device being (re)attached
+        sid_blob caller_user_sid; // attaching user SID; iso.owner.sid is empty in isolation::session
 };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(attach_ctx, get_attach_ctx);
 
@@ -49,12 +62,32 @@ auto reattach_req_count(_Inout_ vhci_ctx &vhci)
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
+auto reattach_req_count_user(_Inout_ vhci_ctx &vhci, _In_ const sid_blob &user_sid)
+{
+        ULONG cnt = 0;
+        auto col = vhci.reattach_req;
+
+        wdf::spinlock lck(vhci.reattach_req_lock);
+
+        for (auto n = WdfCollectionGetCount(col), i = 0UL; i < n; ++i) {
+                auto req = WdfCollectionGetItem(col, i);
+                auto &r = *get_attach_ctx(req);
+                if (is_valid(r.caller_user_sid) && r.caller_user_sid == user_sid) {
+                        ++cnt;
+                }
+        }
+
+        return cnt;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
 auto reattach_req_add(_Inout_ vhci_ctx &vhci, _In_ WDFOBJECT request)
 {
         wdf::spinlock lck(vhci.reattach_req_lock);
 
         auto st = WdfCollectionAdd(vhci.reattach_req, request);
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "%04x, WdfCollectionAdd %!STATUS!", ptr04x(request), st);
                 return false;
         }
@@ -82,12 +115,74 @@ void reattach_req_remove(_Inout_ vhci_ctx &vhci, _In_ WDFOBJECT request)
         }
 }
 
-/**
- * @param location_hash remove unconditionally if zero
+/*
+ * Matches an attach_ctx entry against a cancellation filter and scope.
+ * - all: matches unconditionally.
+ * - session_logoff: matches ONLY isolation::session with matching session_id.
+ * - user_access: non-admin user cancellation; matches isolation::none OR owned session/user.
+ * - exact_mode: restart/update deduplication; matches only entries with the same isolation mode and owner.
  */
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-auto reattach_req_remove(_Inout_ vhci_ctx &vhci, _In_ ULONG location_hash)
+auto is_match(
+        _In_ const attach_ctx &r, _In_ const vhci::isolation_data &filter, _In_ cancel_scope scope)
+{
+        auto matches_session = [&r, &filter]
+        {
+                if (!(r.iso.owner.has_session() && filter.owner.has_session() &&
+                      r.iso.owner.session_id == filter.owner.session_id)) {
+                        return false;
+                }
+
+                return filter.owner.has_sid() && is_valid(r.caller_user_sid) ?
+                       filter.owner.sid == r.caller_user_sid : true;
+        };
+
+        switch (scope) {
+        case cancel_scope::all:
+                return true;
+        case cancel_scope::session_logoff:
+                return r.iso.mode == vhci::isolation::session &&
+                       r.iso.owner.has_session() && filter.owner.has_session() &&
+                       r.iso.owner.session_id == filter.owner.session_id;
+        case cancel_scope::user_access:
+                switch (r.iso.mode) {
+                case vhci::isolation::none:
+                        return true;
+                case vhci::isolation::session:
+                        return matches_session();
+                case vhci::isolation::user:
+                        return filter.owner.has_sid() && filter.owner.sid == r.iso.owner.sid;
+                }
+                return false;
+        case cancel_scope::exact_mode:
+                if (r.iso.mode != filter.mode) {
+                        return false;
+                }
+                switch (filter.mode) {
+                case vhci::isolation::none:
+                        return true;
+                case vhci::isolation::session:
+                        return matches_session();
+                case vhci::isolation::user:
+                        return filter.owner.has_sid() && filter.owner.sid == r.iso.owner.sid;
+                }
+                return false;
+        }
+
+        return false;
+}
+
+/**
+ * @param location_hash remove unconditionally if zero
+ * @param filter remove unconditionally if nullptr
+ */
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+auto reattach_req_remove(
+        _Inout_ vhci_ctx &vhci, _In_ ULONG location_hash,
+        _In_opt_ const vhci::isolation_data *filter = nullptr,
+        _In_ cancel_scope scope = cancel_scope::all)
 {
         wdf::ObjectRef ref;
         auto col = vhci.reattach_req;
@@ -97,8 +192,14 @@ auto reattach_req_remove(_Inout_ vhci_ctx &vhci, _In_ ULONG location_hash)
         for (auto n = WdfCollectionGetCount(col), i = 0UL; i < n; ++i) {
 
                 auto req = WdfCollectionGetItem(col, i);
-                
-                if (!location_hash || location_hash == get_attach_ctx(req)->location_hash) {
+                auto &r = *get_attach_ctx(req);
+
+                if (filter && !is_match(r, *filter, scope)) {
+                        continue;
+                }
+
+                if (!location_hash || location_hash == r.location_hash) {
+                        set_flag(r.canceled);
                         ref.reset(req);
                         WdfCollectionRemoveItem(col, i);
                         break;
@@ -118,7 +219,7 @@ PAGED auto get_persistent_devices(_In_ WDFKEY key)
         WDFCOLLECTION h;
         auto st = WdfCollectionCreate(WDF_NO_OBJECT_ATTRIBUTES, &h);
 
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "WdfCollectionCreate %!STATUS!", st);
                 return col;
         } else {
@@ -151,7 +252,9 @@ PAGED auto get_persistent_devices(_Inout_ ULONG &cnt, _In_ ULONG max_cnt)
         PAGED_CODE();
         object_delete col;
 
-        if (registry key; NT_SUCCESS(open(key, DriverRegKeyPersistentState))) {
+        registry key;
+        auto st = open(key, DriverRegKeyPersistentState);
+        if (NT_SUCCESS(st)) {
                 col = get_persistent_devices(key.get());
         }
 
@@ -174,6 +277,16 @@ PAGED auto validate(_In_ const device_attributes &r)
         if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "bad serial '%s'", r.config.serial);
                 return st;
+        }
+
+        if (auto &iso = r.config.iso; iso.mode == vhci::isolation::user) {
+                if (!is_user_sid(iso.owner.sid)) {
+                        Trace(TRACE_LEVEL_ERROR, "valid user SID is required for user isolation");
+                        return STATUS_INVALID_SID;
+                }
+        } else if (iso.owner.has_sid()) {
+                Trace(TRACE_LEVEL_ERROR, "SID specified without user isolation");
+                return STATUS_INVALID_PARAMETER;
         }
 
         return STATUS_SUCCESS;
@@ -222,6 +335,44 @@ PAGED auto parse_recv_mode(_Inout_ bool &wsk_events, _In_ const UNICODE_STRING &
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
+PAGED auto parse_isolation_mode(_Inout_ vhci::isolation &mode, _In_ const UNICODE_STRING &val)
+{
+        PAGED_CODE();
+
+        if (equal(val, L"none", true)) {
+                mode = vhci::isolation::none;
+                return STATUS_SUCCESS;
+        }
+
+        if (equal(val, L"user", true)) {
+                mode = vhci::isolation::user;
+                return STATUS_SUCCESS;
+        }
+
+        if (equal(val, L"session", true)) {
+                Trace(TRACE_LEVEL_ERROR, "session isolation is not supported for persistent devices");
+                return STATUS_INVALID_PARAMETER;
+        }
+
+        Trace(TRACE_LEVEL_ERROR, "invalid or unsupported isolation '%!USTR!'", &val);
+        return STATUS_INVALID_PARAMETER;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED auto parse_sid(_Out_ sid_blob &sid, _In_ const UNICODE_STRING &val)
+{
+        PAGED_CODE();
+
+        auto st = sid_from_hex(sid, val);
+        if (!NT_SUCCESS(st)) {
+                Trace(TRACE_LEVEL_ERROR, "'%!USTR!', %!STATUS!", &val, st);
+        }
+        return st;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
 PAGED auto parse_token(_Inout_ device_attributes &r, _In_ const UNICODE_STRING &token)
 {
         PAGED_CODE();
@@ -244,13 +395,17 @@ PAGED auto parse_token(_Inout_ device_attributes &r, _In_ const UNICODE_STRING &
                 return parse_serial(r.config.serial, val);
         } else if (equal(key, L"recv_mode", true)) {
                 return parse_recv_mode(r.config.wsk_events, val);
+        } else if (equal(key, L"isolate", true)) {
+                return parse_isolation_mode(r.config.iso.mode, val);
+        } else if (equal(key, L"user_sid", true)) {
+                return parse_sid(r.config.iso.owner.sid, val);
         }
 
         return STATUS_SUCCESS; // unknown keys are ignored for forward compatibility
 }
 
 /*
- * @param device_str host=<val>;port=<val>;busid=<val>[;serial=<val>][;recv_mode=<val>]
+ * @param device_str host=<val>;port=<val>;busid=<val>[;serial=<val>][;recv_mode=<val>][;isolate=<val>][;user_sid=<val>]
  * @see validate, hash_location
  */
 _IRQL_requires_same_
@@ -290,13 +445,13 @@ PAGED auto parse_device_str(_Out_ device_attributes &r, _In_ const UNICODE_STRIN
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED bool create_inbuf(
-        _Inout_ WDFMEMORY &result, _Inout_ vhci::ioctl::plugin_hardware* &req, _Inout_ WDF_OBJECT_ATTRIBUTES &attr)
+        _Inout_ WDFMEMORY &result, _Inout_ vhci::ioctl::plugin_hardware_ex* &req, _Inout_ WDF_OBJECT_ATTRIBUTES &attr)
 {
         PAGED_CODE();
         NT_ASSERT(!result);
 
         auto st = WdfMemoryCreate(&attr, NonPagedPoolNx, 0, sizeof(*req), &result, reinterpret_cast<PVOID*>(&req));
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "WdfMemoryCreate %!STATUS!", st);
                 req = nullptr;
         }
@@ -312,10 +467,8 @@ PAGED bool create_outbuf(
         PAGED_CODE();
         NT_ASSERT(!result);
 
-        const auto len = offsetof(vhci::ioctl::plugin_hardware, port) + sizeof(req->port);
-
-        auto st = WdfMemoryCreatePreallocated(&attr, req, len, &result);
-        if (NT_ERROR(st)) {
+        auto st = WdfMemoryCreatePreallocated(&attr, req, req->output_size(), &result);
+        if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "WdfMemoryCreatePreallocated %!STATUS!", st);
         }
 
@@ -339,9 +492,10 @@ void on_plugin_hardware(
         auto retry = failed && retry_cnt < vhci.reattach_max_attempts &&
                      can_reattach(req.vhci, req.location_hash, st);
 
-        if (auto ok = retry && !get_flag(vhci.removing); !ok) {
+        if (auto ok = retry && !get_flag(vhci.removing) && !get_flag(req.canceled); !ok) {
                 auto s = !failed ? " " : // "" prints as "<NULL>"
-                         !retry ? ", cannot retry" : 
+                         !retry ? ", cannot retry" :
+                         get_flag(req.canceled) ? ", canceled" :
                          ", vhci is being removing";
 
                 TraceDbg("req %04x, %!STATUS!%s", ptr04x(request), st, s);
@@ -352,16 +506,24 @@ void on_plugin_hardware(
         WDF_REQUEST_REUSE_PARAMS_INIT(&params, WDF_REQUEST_REUSE_NO_FLAGS, STATUS_SUCCESS);
 
         st = WdfRequestReuse(request, &params);
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "WdfRequestReuse(%04x) %!STATUS!", ptr04x(request), st);
                 return;
         }
 
-        auto delay = req.delay;
-        req.delay = get_next_delay(delay, vhci.reattach_max_delay);
+        {
+                wdf::spinlock lck(vhci.reattach_req_lock);
+                if (get_flag(req.canceled) || get_flag(vhci.removing)) {
+                        TraceDbg("req %04x, canceled before timer arm", ptr04x(request));
+                        return;
+                }
 
-        TraceDbg("req %04x, %!STATUS!, retry #%u in %u secs.", ptr04x(request), st, retry_cnt, delay);
-        NT_VERIFY(!WdfTimerStart(req.timer, WDF_REL_TIMEOUT_IN_SEC(delay))); // @see on_attach_timer
+                auto delay = req.delay;
+                req.delay = get_next_delay(delay, vhci.reattach_max_delay);
+
+                TraceDbg("req %04x, %!STATUS!, retry #%u in %u secs.", ptr04x(request), st, retry_cnt, delay);
+                NT_VERIFY(!WdfTimerStart(req.timer, WDF_REL_TIMEOUT_IN_SEC(delay))); // @see on_attach_timer
+        }
 
         ptr.release();
 }
@@ -382,7 +544,7 @@ void send_plugin_hardware(
         auto st = WdfIoTargetFormatRequestForIoctl(target, request, vhci::ioctl::PLUGIN_HARDWARE_ONCE,
                                                    inbuf, nullptr, outbuf, nullptr);
 
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "WdfIoTargetFormatRequestForIoctl %!STATUS!", st);
                 return;
         }
@@ -414,6 +576,8 @@ void on_attach_timer(_In_ WDFTIMER timer)
 
         if (get_flag(vhci.removing)) [[unlikely]] {
                 TraceDbg("req %04x, vhci is being removing", ptr04x(req.get()));
+        } else if (get_flag(r.canceled)) {
+                TraceDbg("req %04x, canceled", ptr04x(req.get()));
         } else {
                 send_plugin_hardware(vhci.target_self, r.inbuf, r.outbuf, req);
         }
@@ -431,7 +595,7 @@ PAGED bool create_timer(_Inout_ WDFTIMER &result, _Inout_ WDF_OBJECT_ATTRIBUTES 
         cfg.TolerableDelay = TolerableDelayUnlimited;
 
         auto st = WdfTimerCreate(&cfg, &attr, &result);
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "WdfTimerCreate %!STATUS!", st);
         }
 
@@ -450,30 +614,24 @@ PAGED auto init_attach_ctx(_Inout_ vhci_ctx &vhci, _Inout_ attach_ctx &r, _In_ c
         r.delay = vhci.reattach_first_delay;
 
         size_t len;
-        auto &req = *static_cast<vhci::ioctl::plugin_hardware*>(WdfMemoryGetBuffer(r.inbuf, &len));
+        auto &req = *static_cast<vhci::ioctl::plugin_hardware_ex*>(WdfMemoryGetBuffer(r.inbuf, &len));
         NT_ASSERT(len == sizeof(req));
 
-        RtlZeroMemory(&req, sizeof(req));
+        req = {};
         req.size = sizeof(req);
-
-        auto &config = attr.config;
-        req.config.wsk_events = config.wsk_events;
-
-        auto st = RtlStringCbCopyNA(req.config.serial, sizeof(req.config.serial), config.serial, sizeof(config.serial));
-        if (!NT_SUCCESS(st)) {
-                Trace(TRACE_LEVEL_ERROR, "RtlStringCbCopyNA('%s') %!STATUS!", config.serial, st);
-                return false;
-        }
+        req.config = attr.config;
+        req.caller_user_sid = attr.caller_user_sid;
+        req.caller_logon_sid = attr.caller_logon_sid;
+        req.is_admin_caller = attr.is_admin_caller;
 
         return NT_SUCCESS(fill_location(req.config.location, attr));
 }
 
 _Function_class_(EVT_WDF_OBJECT_CONTEXT_CLEANUP)
 _IRQL_requires_same_
-_IRQL_requires_(PASSIVE_LEVEL)
-PAGED void cleanup_attach_request(_In_ WDFOBJECT obj)
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void cleanup_attach_request(_In_ WDFOBJECT obj)
 {
-        PAGED_CODE();
         TraceDbg("%04x", ptr04x(obj));
 
         auto r = get_attach_ctx(obj);
@@ -498,13 +656,18 @@ PAGED auto create_attach_request(_In_ WDFDEVICE vhci, _In_ vhci_ctx &ctx, _In_ c
                 return req;
         }
 
-        Trace(TRACE_LEVEL_INFORMATION, "%04x, %!USTR!:%!USTR!/%!USTR!, hash %lx",
-                ptr04x(req.get()), &dev.node_name, &dev.service_name, &dev.busid, dev.location_hash);
+        auto &owner = dev.config.iso.owner;
+
+        Trace(TRACE_LEVEL_INFORMATION, "%04x, %!USTR!:%!USTR!/%!USTR!, hash %lx, session %lu",
+                                        ptr04x(req.get()), &dev.node_name, &dev.service_name,
+                                        &dev.busid, dev.location_hash, owner.session_id);
 
         auto &r = *get_attach_ctx(req.get());
         r.vhci = vhci;
+        r.iso = dev.config.iso; // preserve isolation mode and owner across (re)attach
+        r.caller_user_sid = dev.caller_user_sid;
 
-        vhci::ioctl::plugin_hardware *buf{};
+        vhci::ioctl::plugin_hardware_ex *buf{};
 
         WDF_OBJECT_ATTRIBUTES_INIT(&attr);
         attr.ParentObject = req.get();
@@ -672,6 +835,13 @@ PAGED void usbip::start_attach_attempts(
 
         if (get_flag(ctx.removing)) {
                 TraceDbg("vhci is being removing");
+        } else if (delayed && !ctx.reattach_max_attempts) {
+                TraceDbg("reattach disabled (reattach_max_attempts == 0)");
+        } else if (!attr.is_admin_caller && !libdrv::is_valid(attr.caller_user_sid)) {
+                Trace(TRACE_LEVEL_ERROR, "non-admin reattach missing caller SID");
+        } else if (!attr.is_admin_caller &&
+                   reattach_req_count_user(ctx, attr.caller_user_sid) >= 4*static_cast<ULONG>(ctx.max_user_ports)) {
+                Trace(TRACE_LEVEL_WARNING, "too many active user attach requests");
         } else if (auto cnt = reattach_req_count(ctx); cnt >= 4*static_cast<ULONG>(ctx.devices_cnt)) {
                 Trace(TRACE_LEVEL_WARNING, "too many active attach requests, %lu", cnt);
         } else if (auto req = create_attach_request(vhci, ctx, attr); !req) {
@@ -693,34 +863,51 @@ PAGED void usbip::start_attach_attempts(
  * You cannot access request's context space here even when an extra reference is acquired.
  * The request can be in undefined state (completing/completed), a BSOD can occur.
  *
- * The timer callback will be fired. If it calls WdfRequestSend, STATUS_CANCELLED
- * will be immediately returned due to previously called WdfRequestCancelSentRequest.
- * WdfRequestReuse does not clear cancellation flag.
+ * The timer callback will be fired. Because WdfRequestReuse() clears WDF's internal
+ * cancellation flag, attach_ctx::canceled is also set under reattach_req_lock in
+ * reattach_req_remove() and checked by on_plugin_hardware() and on_attach_timer().
  *
  * If timer in system queue, its callback will delete cancelled request sooner or later.
  * The latter is a problem, these requests will be piling up and can cause Denial Of Service.
  */
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-int usbip::stop_attach_attempts(_Inout_ vhci_ctx &vhci, _In_ ULONG location_hash)
+int usbip::stop_attach_attempts(
+        _Inout_ vhci_ctx &vhci, _In_ ULONG location_hash,
+        _In_opt_ const vhci::isolation_data *filter, _In_ cancel_scope scope)
 {
         int cnt = 0;
 
-        while (auto req = reattach_req_remove(vhci, location_hash)) {
+        while (auto req = reattach_req_remove(vhci, location_hash, filter, scope)) {
 
                 ++cnt;
                 auto delivered = WdfRequestCancelSentRequest(req.get<WDFREQUEST>());
 
-                TraceDbg("hash %lx -> req %04x, cancel request was delivered %!BOOLEAN!",
-                          location_hash, ptr04x(req.get()), delivered);
+                TraceDbg("hash %lx, session %lu -> req %04x, cancel request was delivered %!BOOLEAN!",
+                          location_hash, filter ? filter->owner.session_id : session::invalid,
+                          ptr04x(req.get()), delivered);
         }
 
         return cnt;
 }
 
 _IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+int usbip::stop_attach_attempts(
+        _Inout_ vhci_ctx &vhci, _In_ ULONG location_hash,
+        _In_opt_ const vhci::device_owner *owner, _In_ cancel_scope scope)
+{
+        if (!owner) {
+                return stop_attach_attempts(vhci, location_hash, static_cast<const vhci::isolation_data*>(nullptr), scope);
+        }
+
+        vhci::isolation_data filter { .owner = *owner };
+        return stop_attach_attempts(vhci, location_hash, &filter, scope);
+}
+
+_IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED void usbip::plugin_persistent_devices(_In_ WDFDEVICE vhci)
+PAGED void usbip::plugin_persistent_devices(_In_ WDFDEVICE vhci, _In_ persistent_filter filter)
 {
         PAGED_CODE();
         auto &ctx = *get_vhci_ctx(vhci);
@@ -740,9 +927,21 @@ PAGED void usbip::plugin_persistent_devices(_In_ WDFDEVICE vhci)
 
                 if (!NT_SUCCESS(st)) {
                         Trace(TRACE_LEVEL_ERROR, "parse_device_str(%!USTR!) %!STATUS!", &device_str, st);
-                } else {
-                        start_attach_attempts(vhci, ctx, attr);
+                        continue;
                 }
+
+                auto isolated = attr.config.iso.mode != vhci::isolation::none;
+                if ((filter == persistent_filter::non_isolated_only && isolated) ||
+                    (filter == persistent_filter::isolated_only && !isolated)) {
+                        continue;
+                }
+
+                if (attr.config.iso.mode == vhci::isolation::user) {
+                        attr.caller_user_sid = attr.config.iso.owner.sid;
+                }
+
+                attr.is_admin_caller = true;
+                start_attach_attempts(vhci, ctx, attr);
         }
 }
 
@@ -823,6 +1022,80 @@ PAGED NTSTATUS usbip::validate_persistent_devices(
         return validate_trailing_nulls(p, end, count);
 }
 
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED NTSTATUS usbip::filter_persistent_devices(
+        _In_reads_bytes_opt_(in_bytes) const wchar_t *in_buf, _In_ size_t in_bytes,
+        _In_ const sid_blob &caller_sid,
+        _Out_writes_bytes_to_(out_bytes, *written) wchar_t *out_buf, _In_ size_t out_bytes,
+        _Out_ size_t *written)
+{
+        PAGED_CODE();
+        *written = 0;
+
+        auto st = validate_persistent_devices_buffer(in_buf, in_bytes);
+        if (!(NT_SUCCESS(st) && in_bytes)) {
+                return st;
+        }
+
+        auto p = in_buf;
+        auto end = p + in_bytes/sizeof(*in_buf);
+
+        auto dst = out_buf;
+        size_t offset = 0;
+        ULONG kept = 0;
+        bool overflow = false;
+
+        while (p < end && *p) {
+
+                UNICODE_STRING device_str;
+                st = next_string(device_str, p, end);
+                if (!NT_SUCCESS(st)) {
+                        return st;
+                }
+
+                device_attributes attr;
+                st = parse_device_str(attr, device_str);
+                if (!NT_SUCCESS(st)) {
+                        continue;
+                }
+
+                auto &iso = attr.config.iso;
+                auto visible = iso.mode == vhci::isolation::none ||
+                               (iso.mode == vhci::isolation::user && iso.owner.sid == caller_sid);
+
+                if (!visible) {
+                        continue;
+                }
+
+                auto str_bytes = static_cast<size_t>(device_str.Length) + sizeof(wchar_t);
+                if (!overflow && out_buf && out_bytes >= offset + str_bytes + sizeof(wchar_t)) {
+                        RtlCopyMemory(dst, device_str.Buffer, device_str.Length);
+                        auto cch = device_str.Length / sizeof(wchar_t);
+                        dst[cch] = L'\0';
+                        dst += cch + 1;
+                } else {
+                        overflow = true;
+                }
+
+                offset += str_bytes;
+                ++kept;
+        }
+
+        if (!kept) {
+                return STATUS_SUCCESS;
+        }
+
+        offset += sizeof(wchar_t);
+        if (overflow) {
+                return STATUS_BUFFER_OVERFLOW;
+        }
+
+        *dst = L'\0';
+        *written = offset;
+        return STATUS_SUCCESS;
+}
+
 /*
  * WdfDriverOpenParametersRegistryKey should not be used for write,
  * use WdfDriverOpenPersistentStateRegistryKey instead.
@@ -837,7 +1110,7 @@ PAGED NTSTATUS usbip::open(_Inout_ registry &key, _In_ DRIVER_REGKEY_TYPE type, 
         auto f = get_function(type);
         auto st = f ? f(WdfGetDriver(), access, WDF_NO_OBJECT_ATTRIBUTES, &h) : STATUS_INVALID_PARAMETER;
 
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "%!DRIVER_REGKEY_TYPE!, access %#lx, %!STATUS!", type, access, st);
         }
 
@@ -854,7 +1127,7 @@ object_delete usbip::create_request(_In_ WDFIOTARGET target, _In_ WDF_OBJECT_ATT
         WDFREQUEST req;
         auto st = WdfRequestCreate(&attr, target, &req);
 
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "WdfRequestCreate %!STATUS!", st);
         } else {
                 ptr.reset(req);
@@ -885,7 +1158,12 @@ bool usbip::can_reattach(_In_ WDFDEVICE vhci, _In_ ULONG location_hash, _In_ NTS
                 return !vhci::has_device(vhci, location_hash);
         }
 
-        return status != STATUS_CANCELLED;
+        return status != STATUS_CANCELLED &&
+               status != STATUS_QUOTA_EXCEEDED &&
+               status != STATUS_ACCESS_DENIED &&
+               status != STATUS_INVALID_PARAMETER &&
+               status != STATUS_INVALID_SID &&
+               status != STATUS_DEVICE_CONFIGURATION_ERROR;
 }
 
  /*

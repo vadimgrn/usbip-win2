@@ -93,66 +93,6 @@ void interfaces_str(
 	}
 }
 
-_IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
-ULONG clone_size(_In_ const _URB_SELECT_CONFIGURATION &src)
-{
-        if (src.Hdr.Length < offsetof(_URB_SELECT_CONFIGURATION, Interface)) {
-                return 0;
-        }
-
-        auto cd = src.ConfigurationDescriptor;
-        ULONG cd_len = cd ? cd->wTotalLength : 0;
-
-        if (cd && !(is_valid(*cd) && cd_len >= sizeof(*cd))) {
-                return 0;
-        }
-
-        ULONG aligned_hdr_len = ALIGN_UP_BY(src.Hdr.Length, alignof(_URB_SELECT_CONFIGURATION));
-        ULONG total = 0;
-
-        auto st = RtlULongAdd(aligned_hdr_len, cd_len, &total);
-        if (!NT_SUCCESS(st)) {
-                return 0;
-        }
-
-        return total;
-}
-
-_IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
-void copy_cloned(
-        _Out_writes_bytes_(size) _URB_SELECT_CONFIGURATION &dst,
-        [[maybe_unused]] _In_ ULONG size,
-        _In_ const _URB_SELECT_CONFIGURATION &src)
-{
-        NT_ASSERT(size == clone_size(src));
-
-        const auto hdr_len = src.Hdr.Length;
-        NT_ASSERT(hdr_len <= size);
-
-        RtlCopyMemory(&dst, &src, hdr_len);
-
-        ULONG aligned_hdr_len = ALIGN_UP_BY(hdr_len, alignof(_URB_SELECT_CONFIGURATION));
-        if (aligned_hdr_len > hdr_len) { // zero alignment gap
-                RtlZeroMemory(reinterpret_cast<char*>(&dst) + hdr_len, aligned_hdr_len - hdr_len);
-        }
-
-        auto cd = src.ConfigurationDescriptor;
-        ULONG cd_len = cd ? cd->wTotalLength : 0;
-        if (!cd_len) {
-                dst.ConfigurationDescriptor = nullptr;
-                return;
-        }
-
-        NT_ASSERT(aligned_hdr_len + cd_len <= size);
-
-        dst.ConfigurationDescriptor =
-                reinterpret_cast<USB_CONFIGURATION_DESCRIPTOR*>(reinterpret_cast<char*>(&dst) + aligned_hdr_len);
-
-        RtlCopyMemory(dst.ConfigurationDescriptor, cd, cd_len);
-}
-
 } // namespace
 
 
@@ -221,38 +161,63 @@ const char* libdrv::select_interface_str(
 	return st != STATUS_INVALID_PARAMETER ? result : "select_interface_str error";
 }
 
-/*
- * Use ExFreePoolWithTag to free the allocated memory.
- * Do not deallocate _URB_SELECT_CONFIGURATION.ConfigurationDescriptor
- */
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-NTSTATUS libdrv::clone(
-        _Out_ _URB_SELECT_CONFIGURATION *&dst,
-        _In_ const _URB_SELECT_CONFIGURATION &src,
-        _In_ POOL_TYPE pool_type, _In_ ULONG pooltag)
+ULONG libdrv::clone_size(_In_ const _URB_SELECT_CONFIGURATION &src)
 {
-        dst = nullptr;
-
-        auto size = clone_size(src);
-        if (!size) {
-                return STATUS_INVALID_PARAMETER;
+        if (src.Hdr.Length < offsetof(_URB_SELECT_CONFIGURATION, Interface)) {
+                return 0;
         }
 
-        static_assert(PagedPool == 1);
-
-        if (KeGetCurrentIrql() >= DISPATCH_LEVEL && (pool_type & PagedPool)) [[unlikely]] {
-                NT_ASSERT(!"cannot allocate from paged pool at high IRQL");
-                return STATUS_INVALID_PARAMETER;
+        auto cd = src.ConfigurationDescriptor;
+        if (cd && !is_valid(*cd)) {
+                return 0;
         }
 
-        dst = static_cast<_URB_SELECT_CONFIGURATION*>(ExAllocatePoolUninitialized(pool_type, size, pooltag));
-        if (!dst) {
-                return STATUS_INSUFFICIENT_RESOURCES;
+        ULONG aligned_hdr_len = ALIGN_UP_BY(src.Hdr.Length, alignof(_URB_SELECT_CONFIGURATION));
+        ULONG cd_len = cd ? cd->wTotalLength : 0;
+        ULONG total = 0;
+
+        auto st = RtlULongAdd(aligned_hdr_len, cd_len, &total);
+        if (!NT_SUCCESS(st)) {
+                return 0;
         }
 
-        copy_cloned(*dst, size, src);
-        return STATUS_SUCCESS;
+        return total;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void libdrv::copy_cloned(
+        _Out_writes_bytes_(size) _URB_SELECT_CONFIGURATION &dst,
+        [[maybe_unused]] _In_ ULONG size,
+        _In_ const _URB_SELECT_CONFIGURATION &src)
+{
+        NT_ASSERT(size >= clone_size(src));
+
+        const auto hdr_len = src.Hdr.Length;
+        NT_ASSERT(hdr_len <= size);
+
+        RtlCopyMemory(&dst, &src, hdr_len);
+
+        ULONG aligned_hdr_len = ALIGN_UP_BY(hdr_len, alignof(_URB_SELECT_CONFIGURATION));
+        if (aligned_hdr_len > hdr_len) { // zero alignment gap
+                RtlZeroMemory(reinterpret_cast<char*>(&dst) + hdr_len, aligned_hdr_len - hdr_len);
+        }
+
+        auto cd = src.ConfigurationDescriptor;
+        ULONG cd_len = cd ? cd->wTotalLength : 0;
+        if (!cd_len) {
+                dst.ConfigurationDescriptor = nullptr;
+                return;
+        }
+
+        NT_ASSERT(aligned_hdr_len + cd_len <= size);
+
+        dst.ConfigurationDescriptor =
+                reinterpret_cast<USB_CONFIGURATION_DESCRIPTOR*>(reinterpret_cast<char*>(&dst) + aligned_hdr_len);
+
+        RtlCopyMemory(dst.ConfigurationDescriptor, cd, cd_len);
 }
 
 /*

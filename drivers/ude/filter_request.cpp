@@ -57,8 +57,20 @@ void update_pipe_properties(_In_ device_ctx &dev, _In_ const USBD_INTERFACE_INFO
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 auto clear_endpoint_stall(
-        _In_ device_ctx &dev, _Inout_ USB_DEFAULT_PIPE_SETUP_PACKET &pkt, _Inout_ _URB_PIPE_REQUEST &r)
+        _In_ device_ctx &dev,
+        _Inout_ USB_DEFAULT_PIPE_SETUP_PACKET &pkt,
+        _In_reads_bytes_(payload_size) const char *payload,
+        _In_ ULONG payload_size)
 {
+        if (payload_size < sizeof(_URB_PIPE_REQUEST)) {
+                return STATUS_INVALID_PARAMETER;
+        }
+
+        auto &r = *reinterpret_cast<const _URB_PIPE_REQUEST*>(payload);
+        if (r.Hdr.Length < sizeof(r) || r.Hdr.Length > payload_size) {
+                return STATUS_INVALID_PARAMETER;
+        }
+
         if (auto endp_ref = find_endpoint(dev, r.PipeHandle)) {
                 auto endp = get_endpoint_ctx(endp_ref.get<UDECXUSBENDPOINT>());
                 auto addr = endp->descriptor.bEndpointAddress;
@@ -68,16 +80,35 @@ auto clear_endpoint_stall(
         }
 
         Trace(TRACE_LEVEL_ERROR, "PipeHandle %04x not found", ptr04x(r.PipeHandle));
-
-        r.Hdr.Status = USBD_STATUS_INVALID_PIPE_HANDLE;
         return STATUS_INVALID_HANDLE;
 }
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 auto select_configuration(
-        _In_ device_ctx &dev, _Inout_ USB_DEFAULT_PIPE_SETUP_PACKET &pkt, _In_ const _URB_SELECT_CONFIGURATION &r)
+        _In_ device_ctx &dev,
+        _Inout_ USB_DEFAULT_PIPE_SETUP_PACKET &pkt,
+        _In_reads_bytes_(payload_size) const char *payload,
+        _In_ ULONG payload_size)
 {
+        if (payload_size < offsetof(_URB_SELECT_CONFIGURATION, Interface)) {
+                return STATUS_INVALID_PARAMETER;
+        }
+
+        auto &r = *reinterpret_cast<const _URB_SELECT_CONFIGURATION*>(payload);
+        if (r.Hdr.Length < offsetof(_URB_SELECT_CONFIGURATION, Interface) || r.Hdr.Length > payload_size) {
+                return STATUS_INVALID_PARAMETER;
+        }
+
+        auto cd = r.ConfigurationDescriptor; // null if unconfigured
+        if (cd) {
+                auto base = reinterpret_cast<const char*>(cd);
+                auto end = payload + payload_size;
+                if (base < payload + r.Hdr.Length || base > end || static_cast<size_t>(end - base) < sizeof(*cd)) {
+                        return STATUS_INVALID_PARAMETER;
+                }
+        }
+
         {
                 char buf[SELECT_CONFIGURATION_STR_BUFSZ];
                 TraceDbg("%s", select_configuration_str(buf, sizeof(buf), &r));
@@ -85,11 +116,13 @@ auto select_configuration(
 
         UCHAR cfg{}; // FIXME: can't pass -1 if unconfigured
 
-        if (auto cd = r.ConfigurationDescriptor) { // null if unconfigured
+        if (cd) {
                 cfg = cd->bConfigurationValue;
 
+                auto cfg_end = payload + r.Hdr.Length;
                 auto intf = &r.Interface;
-                for (int i = 0; i < cd->bNumInterfaces; ++i, intf = next(intf)) {
+
+                for (int i = 0; i < cd->bNumInterfaces && is_valid(intf, cfg_end); ++i, intf = next(intf)) {
                         update_pipe_properties(dev, *intf);
                 }
         }
@@ -101,8 +134,24 @@ auto select_configuration(
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 auto select_interface(
-        _In_ device_ctx &dev, _Inout_ USB_DEFAULT_PIPE_SETUP_PACKET &pkt, _In_ const _URB_SELECT_INTERFACE &r)
+        _In_ device_ctx &dev,
+        _Inout_ USB_DEFAULT_PIPE_SETUP_PACKET &pkt,
+        _In_reads_bytes_(payload_size) const char *payload,
+        _In_ ULONG payload_size)
 {
+        if (payload_size < offsetof(_URB_SELECT_INTERFACE, Interface)) {
+                return STATUS_INVALID_PARAMETER;
+        }
+
+        auto &r = *reinterpret_cast<const _URB_SELECT_INTERFACE*>(payload);
+        auto end = payload + r.Hdr.Length;
+
+        if (r.Hdr.Length < offsetof(_URB_SELECT_INTERFACE, Interface) ||
+            r.Hdr.Length > payload_size ||
+            !is_valid(&r.Interface, end)) {
+                return STATUS_INVALID_PARAMETER;
+        }
+
         {
                 char buf[SELECT_INTERFACE_STR_BUFSZ];
                 TraceDbg("%s", select_interface_str(buf, sizeof(buf), r));
@@ -120,42 +169,55 @@ auto select_interface(
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-NTSTATUS usbip::filter::unpack_request(
-        _In_ device_ctx &dev, _Inout_ _URB_CONTROL_TRANSFER_EX &r, _In_ int function)
+NTSTATUS usbip::filter::unpack_request(_In_ device_ctx &dev, _Inout_ _URB_CONTROL_TRANSFER_EX &r)
 {
-        NT_ASSERT(!r.TransferBufferLength);
+        if (!is_request(dev.filter_token, r)) {
+                r.Hdr.Status = USBD_STATUS_INVALID_PARAMETER;
+                return STATUS_INVALID_PARAMETER;
+        }
 
-        NT_ASSERT((USBD_TRANSFER_DIRECTION_FLAG(r.TransferFlags) == USBD_TRANSFER_DIRECTION_IN));
+        r.Timeout = 0;
+
+        auto &env = *static_cast<const request_header*>(r.TransferBuffer);
+        if (env.token != dev.filter_token || env.reserved ||
+            !is_request_function(env.function) || env.payload_size < sizeof(_URB_HEADER)) {
+                r.Hdr.Status = USBD_STATUS_INVALID_PARAMETER;
+                return STATUS_INVALID_PARAMETER;
+        }
+
         r.TransferFlags ^= USBD_TRANSFER_DIRECTION_IN; // flip direction
 
-        auto func_name = urb_function_str(function);
+        auto func_name = urb_function_str(env.function);
         TraceDbg("%s", func_name);
 
+        auto payload = reinterpret_cast<const char*>(env.payload());
         NTSTATUS st;
 
-        switch (auto &pkt = get_setup_packet(r); function) {
+        switch (auto &pkt = get_setup_packet(r); env.function) {
         case URB_FUNCTION_SYNC_RESET_PIPE_AND_CLEAR_STALL:
         case URB_FUNCTION_SYNC_RESET_PIPE:
         case URB_FUNCTION_SYNC_CLEAR_STALL:
                 static_assert(is_request_function(URB_FUNCTION_SYNC_RESET_PIPE_AND_CLEAR_STALL));
                 static_assert(is_request_function(URB_FUNCTION_SYNC_RESET_PIPE));
                 static_assert(is_request_function(URB_FUNCTION_SYNC_CLEAR_STALL));
-                st = clear_endpoint_stall(dev, pkt, *reinterpret_cast<_URB_PIPE_REQUEST*>(r.TransferBuffer));
+                st = clear_endpoint_stall(dev, pkt, payload, env.payload_size);
                 break;
         case URB_FUNCTION_SELECT_INTERFACE:
                 static_assert(is_request_function(URB_FUNCTION_SELECT_INTERFACE));
-                st = select_interface(dev, pkt, *reinterpret_cast<_URB_SELECT_INTERFACE*>(r.TransferBuffer));
+                st = select_interface(dev, pkt, payload, env.payload_size);
                 break;
         case URB_FUNCTION_SELECT_CONFIGURATION:
                 static_assert(is_request_function(URB_FUNCTION_SELECT_CONFIGURATION));
-                st = select_configuration(dev, pkt, *reinterpret_cast<_URB_SELECT_CONFIGURATION*>(r.TransferBuffer));
+                st = select_configuration(dev, pkt, payload, env.payload_size);
                 break;
         default:
                 st = STATUS_INVALID_PARAMETER;
-                r.Hdr.Status = USBD_STATUS_INVALID_PARAMETER;
                 Trace(TRACE_LEVEL_ERROR, "Unexpected %s", func_name);
                 NT_ASSERT(!"Unexpected URB Function");
+        }
 
+        if (!NT_SUCCESS(st)) {
+                r.Hdr.Status = st == STATUS_INVALID_HANDLE ? USBD_STATUS_INVALID_PIPE_HANDLE : USBD_STATUS_INVALID_PARAMETER;
         }
 
         return st;

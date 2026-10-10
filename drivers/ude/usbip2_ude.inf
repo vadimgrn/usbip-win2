@@ -66,6 +66,9 @@ HKR, Parameters, NumberOfUsb20Ports, %REG_DWORD%, 30
 ; The number of USB 3.0 ports on the root hub of the emulated host controller
 HKR, Parameters, NumberOfUsb30Ports, %REG_DWORD%, 30
 
+; Maximum number of roothub ports a single non-admin user may occupy
+HKR, Parameters, MaxPortsPerUser, %REG_DWORD%, 8
+
 ; The time (in seconds) the connection needs to remain idle before TCP starts sending keepalive probes
 HKR, Parameters, TCP_KEEPIDLE, %REG_DWORD%, 30
 
