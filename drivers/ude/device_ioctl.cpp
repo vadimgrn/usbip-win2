@@ -23,6 +23,7 @@
 #include <libdrv/ch9.h>
 #include <libdrv/ch11.h>
 #include <libdrv/lists.h>
+#include <libdrv/rundown.h>
 #include <libdrv/usbdsc.h>
 #include <libdrv/wsk_cpp.h>
 #include <libdrv/usb_util.h>
@@ -48,10 +49,12 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS send_complete(_In_ DEVICE_OBJECT*, _In_ IRP *wsk_irp, _In_reads_opt_(_Inexpressible_("varies")) void *context)
 {
+        auto &dev = *static_cast<wsk_context*>(context)->dev;
+        libdrv::rundown_guard ctx_guard(dev.sends_rundown, libdrv::adopt_rundown);
+
         wsk_context_ptr ctx(static_cast<wsk_context*>(context), true);
 
         auto request = ctx->request; // can be WDF_NO_HANDLE
-        auto &dev = *ctx->dev;
         auto seqnum = request ? ctx.seqnum(true) : seqnum_t{};
 
         auto &wsk = wsk_irp->IoStatus;
@@ -82,7 +85,7 @@ NTSTATUS send_complete(_In_ DEVICE_OBJECT*, _In_ IRP *wsk_irp, _In_reads_opt_(_I
         } else if (NT_SUCCESS(wsk_status)) {
                 InterlockedIncrement64(&dev.sent_requests);
                 auto st = device::on_send_complete(dev, request, seqnum, wsk_status);
-                if (NT_ERROR(st)) {
+                if (!NT_SUCCESS(st)) {
                         auto device = get_handle(&dev);
                         device::send_cmd_unlink_and_complete(device, request, st);
                 }
@@ -101,7 +104,7 @@ auto prepare_wsk_buf(_Inout_ WSK_BUF &buf, _Inout_ wsk_context &ctx, _Inout_opt_
 
         if (transfer_buffer && is_transfer_dir_out(ctx.hdr)) { // TransferFlags can have wrong direction
                 auto st = make_transfer_buffer_mdl(ctx.mdl_buf, URB_BUF_LEN, IoReadAccess, *transfer_buffer);
-                if (NT_ERROR(st)) {
+                if (!NT_SUCCESS(st)) {
                         Trace(TRACE_LEVEL_ERROR, "make_transfer_buffer_mdl %!STATUS!", st);
                         return st;
                 }
@@ -155,6 +158,12 @@ void send_pending(_Inout_ device_ctx &dev)
 
                         TraceWSK("req %04x -> wsk irp %04x, %Iu bytes, %!STATUS!",
                                   ptr04x(req), ptr04x(irp), buf.Length, st);
+
+                        if (st == STATUS_NOT_SUPPORTED) { // socket was closed, WskSend was not invoked
+                                irp->IoStatus.Status = st;
+                                irp->IoStatus.Information = 0;
+                                send_complete(nullptr, irp, &ctx);
+                        }
                 }
 
                 InterlockedExchange(&dev.sending, false);
@@ -172,7 +181,7 @@ auto send(_In_opt_ UDECXUSBENDPOINT endpoint, _Inout_ wsk_context_ptr &ctx, _Ino
 
         auto st = prepare_wsk_buf(buf, *ctx, transfer_buffer);
 
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 return st;
         } else {
                 char str[DBG_USBIP_HDR_BUFSZ];
@@ -180,9 +189,15 @@ auto send(_In_opt_ UDECXUSBENDPOINT endpoint, _Inout_ wsk_context_ptr &ctx, _Ino
                         ptr04x(request), buf.Length, dbg_usbip_hdr(str, sizeof(str), &ctx->hdr, log_setup));
         }
 
+        libdrv::rundown_guard send_guard(dev.sends_rundown);
+        libdrv::rundown_guard ctx_guard(dev.sends_rundown);
+        if (!(send_guard && ctx_guard)) [[unlikely]] {
+                return STATUS_CANCELLED;
+        }
+
         if (request && endpoint) {
                 st = device::init_request_ctx(request, endpoint);
-                if (NT_ERROR(st)) [[unlikely]] {
+                if (!NT_SUCCESS(st)) [[unlikely]] {
                         return st;
                 }
                 device::add_request_to_sent_list(dev, request, ctx->hdr.seqnum);
@@ -192,6 +207,7 @@ auto send(_In_opt_ UDECXUSBENDPOINT endpoint, _Inout_ wsk_context_ptr &ctx, _Ino
         IoSetCompletionRoutine(ctx->wsk_irp.get(), send_complete, ctx.get(), true, true, true);
 
         InterlockedPushEntrySList(&dev.pending_sends, &ctx.release()->entry);
+        ctx_guard.release();
         send_pending(dev);
 
         return STATUS_PENDING;
@@ -278,10 +294,9 @@ auto control_transfer(
                 endp.PipeHandle = r.PipeHandle;
         }
 
-        if (filter::is_request(r)) {
-                auto func = filter::get_function(r, true);
-                auto st = filter::unpack_request(dev, r, func);
-                if (NT_ERROR(st)) {
+        if (filter::is_request(dev.filter_token, r)) {
+                auto st = filter::unpack_request(dev, r);
+                if (!NT_SUCCESS(st)) {
                         return st;
                 }
         }
@@ -310,10 +325,8 @@ auto control_transfer(
 
         if (auto idx = get_device_string_descr(pkt); !idx) {
                 // not a string descriptor request or get list of supported languages
-        } else if (idx != dev.ext().hw().iserial) {
-                // not a iSerialNumber
-        } else {
-                return fill_usb_device_serial(request, r, dev.ext().config(), buf_len);
+        } else if (auto &attr = dev.attributes(); idx == attr.hw.iserial) { // iSerialNumber
+                return fill_usb_device_serial(request, r, attr.config, buf_len);
         }
 
         wsk_context_ptr ctx(&dev, request);
@@ -324,7 +337,7 @@ auto control_transfer(
         setup_dir dir_out = is_transfer_dir_out(urb.UrbControlTransfer); // default control pipe is bidirectional
 
         auto st = set_cmd_submit_usbip_header(ctx->hdr, dev, endp.descriptor, r.TransferFlags, buf_len, dir_out);
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 return st;
         }
 
@@ -343,6 +356,13 @@ auto bulk_or_interrupt_transfer(
 {
         NT_ASSERT(usb_endpoint_type(endp.descriptor) == UsbdPipeTypeBulk || 
                   usb_endpoint_type(endp.descriptor) == UsbdPipeTypeInterrupt);
+
+        if (dev.is_isolated() && !get_flag(dev.filter_verified)) {
+                Trace(TRACE_LEVEL_ERROR, "dev %04x, port %d, isolated device missing ude_filter verification; detaching",
+                                          ptr04x(get_handle(&dev)), dev.port);
+                device::async_detach_and_delete(get_handle(&dev), false);
+                return STATUS_ACCESS_DENIED;
+        }
 
         auto &r = urb.UrbBulkOrInterruptTransfer;
 
@@ -365,7 +385,7 @@ auto bulk_or_interrupt_transfer(
         }
 
         auto st = set_cmd_submit_usbip_header(ctx->hdr, dev, endp.descriptor, r.TransferFlags, r.TransferBufferLength);
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 return st;
         }
 
@@ -414,6 +434,14 @@ auto isoch_transfer(
         _In_ WDFREQUEST request, _In_ URB &urb)
 {
         NT_ASSERT(usb_endpoint_type(endp.descriptor) == UsbdPipeTypeIsochronous);
+
+        if (dev.is_isolated() && !get_flag(dev.filter_verified)) {
+                Trace(TRACE_LEVEL_ERROR, "dev %04x, port %d, isolated device missing ude_filter verification; detaching",
+                                          ptr04x(get_handle(&dev)), dev.port);
+                device::async_detach_and_delete(get_handle(&dev), false);
+                return STATUS_ACCESS_DENIED;
+        }
+
         auto &r = urb.UrbIsochronousTransfer;
 
         if (endp.PipeHandle != r.PipeHandle) {
@@ -447,12 +475,12 @@ auto isoch_transfer(
         auto st = set_cmd_submit_usbip_header(ctx->hdr, dev, endp.descriptor,
                         r.TransferFlags | USBD_START_ISO_TRANSFER_ASAP, r.TransferBufferLength);
 
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 return st;
         }
 
         st = repack(ctx->isoc, r);
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 return st;
         }
 
@@ -514,7 +542,7 @@ auto send_ep0_out(
         const ULONG TransferFlags = USBD_DEFAULT_PIPE_TRANSFER | USBD_TRANSFER_DIRECTION_OUT;
 
         auto st = set_cmd_submit_usbip_header(ctx->hdr, dev, ep0.descriptor, TransferFlags, 0, setup_dir::out());
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 return st;
         }
 
@@ -701,7 +729,7 @@ void NTAPI usbip::device::internal_control(
         auto endpoint = get_endpoint(queue);
 
         auto st = init_request_ctx(request, endpoint);
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 UdecxUrbCompleteWithNtStatus(request, st); // low-resource fallback, cannot use the DPC without request_ctx
                 return;
         }

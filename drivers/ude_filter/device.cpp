@@ -2,16 +2,26 @@
  * Copyright (c) 2022-2026 Vadym Hrynchyshyn <vadimgrn@gmail.com>
  */
 
+#include <ntifs.h>
+#include <initguid.h>
+
 #include "device.h"
 #include "trace.h"
 #include "device.tmh"
 
 #include "driver.h"
+#include "request.h"
 
-#include <usbip/consts.h>
+#include <libdrv/handle_ptr.h>
+#include <libdrv/irp.h>
 #include <libdrv/timeout.h>
 #include <libdrv/strconv.h>
+#include <libdrv/dbgcommon.h>
+#include <libdrv/wdm_cpp.h>
+#include <usbip/offsetof_ex.h>
+#include <resources/messages.h>
 
+#include <devpkey.h>
 #include <ntstrsafe.h>
 
 using namespace usbip;
@@ -24,20 +34,25 @@ _IRQL_requires_(PASSIVE_LEVEL)
 _IRQL_requires_same_
 PAGED auto init(_Inout_ filter_ext &f, _In_opt_ filter_ext *parent)
 {
-	PAGED_CODE();
+        PAGED_CODE();
+        IoInitializeRemoveLock(&f.remove_lock, unique_ptr::pooltag, 0, 0);
 
-	IoInitializeRemoveLock(&f.remove_lock, unique_ptr::pooltag, 0, 0);
+        if (parent) {
+                auto st = IoAcquireRemoveLock(&parent->remove_lock, f.self);
+                if (!NT_SUCCESS(st)) {
+                        Trace(TRACE_LEVEL_ERROR, "IoAcquireRemoveLock %!STATUS!", st);
+                        return st;
+                }
+                f.parent = parent;
+                ExInitializeFastMutex(&f.device.iso_lock);
+                InitializeListHead(&f.device.hub_entry);
+                f.device.iso.mode = isolation_invalid;
+        } else {
+                ExInitializeFastMutex(&f.hub.children_lock);
+                InitializeListHead(&f.hub.children);
+        }
 
-	if (!parent) {
-		NT_ASSERT(f.is_hub);
-	} else if (auto lck = &parent->remove_lock; auto err = IoAcquireRemoveLock(lck, f.self)) {
-		Trace(TRACE_LEVEL_ERROR, "Acquire remove lock %!STATUS!", err);
-		return err;
-	} else {
-		f.device.parent_remove_lock = lck;
-	}
-
-	return STATUS_SUCCESS;
+        return STATUS_SUCCESS;
 }
 
 /*
@@ -47,34 +62,39 @@ _IRQL_requires_(PASSIVE_LEVEL)
 _IRQL_requires_same_
 PAGED void do_destroy(_Inout_ filter_ext &f)
 {
-	PAGED_CODE();
+        PAGED_CODE();
+        destroy_relations(f.previous);
 
-	if (f.is_hub) {
-                destroy_relations(f.hub.previous);
-	} else {
-		auto &dev = f.device;
-		NT_ASSERT(!dev.usbd_handle); // @see IRP_MN_REMOVE_DEVICE
-
-                if (auto lck = dev.parent_remove_lock) {
-			IoReleaseRemoveLock(lck, f.self);
-		}
-	}
+        if (!f.is_hub()) {
+                NT_ASSERT(!f.device.usbd_handle); // @see IRP_MN_REMOVE_DEVICE
+                if (f.is_device() && !IsListEmpty(&f.device.hub_entry)) {
+                        auto &hub = f.parent->hub;
+                        ExAcquireFastMutex(&hub.children_lock);
+                        RemoveEntryList(&f.device.hub_entry);
+                        InitializeListHead(&f.device.hub_entry);
+                        ExReleaseFastMutex(&hub.children_lock);
+                }
+                IoReleaseRemoveLock(&f.parent->remove_lock, f.self);
+        } else if (auto &obj = f.hub.vhci) {
+                ObDereferenceObject(obj); // see get_vhci_device
+                obj = nullptr;
+        }
 }
 
 /*
  * Do not check that HardwareID is "USB\ROOT_HUB30" because above usbip2_ude can be nothing else.
- * 
+ *
  * for (auto cur = IoGetAttachedDeviceReference(pdo); cur; ) { // @see IoGetDeviceAttachmentBaseRef
- * 	auto lower = IoGetLowerDeviceObject(cur);
- *	ObDereferenceObject(cur);
- *	cur = lower;
+ *         auto lower = IoGetLowerDeviceObject(cur);
+ *         ObDereferenceObject(cur);
+ *         cur = lower;
  * }
  */
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED bool is_above_vhci(_In_ DRIVER_OBJECT *driver)
 {
-	PAGED_CODE();
+        PAGED_CODE();
 
         if (!driver || empty(driver->DriverName)) {
                 return false;
@@ -82,62 +102,165 @@ PAGED bool is_above_vhci(_In_ DRIVER_OBJECT *driver)
 
         TraceDbg("'%!USTR!'", &driver->DriverName);
 
-	DECLARE_CONST_UNICODE_STRING(prefix, L"\\Driver\\");
+        DECLARE_CONST_UNICODE_STRING(prefix, L"\\Driver\\");
 
-	UNICODE_STRING fname;
-	RtlUnicodeStringInit(&fname, driver_filename);
+        UNICODE_STRING fname;
+        RtlUnicodeStringInit(&fname, driver_filename);
 
-	DECLARE_UNICODE_STRING_SIZE(driver_name, 64);
-	NT_VERIFY(NT_SUCCESS(RtlUnicodeStringCopy(&driver_name, &prefix)));
-	NT_VERIFY(NT_SUCCESS(RtlUnicodeStringCat(&driver_name, &fname)));
+        DECLARE_UNICODE_STRING_SIZE(driver_name, 64);
+        NT_VERIFY(NT_SUCCESS(RtlUnicodeStringCopy(&driver_name, &prefix)));
+        NT_VERIFY(NT_SUCCESS(RtlUnicodeStringCat(&driver_name, &fname)));
 
         return RtlEqualUnicodeString(&driver->DriverName, &driver_name, true);
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED auto get_device_property_string(
+        _In_ DEVICE_OBJECT *pdo,
+        _In_ const DEVPROPKEY &key,
+        _Out_writes_(cch) wchar_t *buf,
+        _In_ ULONG cch,
+        _Out_ UNICODE_STRING &str)
+{
+        PAGED_CODE();
+        NT_ASSERT(cch);
+
+        str = {};
+        *buf = L'\0';
+
+        ULONG req_sz;
+        DEVPROPTYPE type;
+        auto st = IoGetDevicePropertyData(pdo, &key, LOCALE_NEUTRAL, 0,
+                        (cch - 1)*sizeof(*buf), buf, &req_sz, &type);
+
+        if (!NT_SUCCESS(st)) {
+                return st;
+        }
+
+        NT_ASSERT(type == DEVPROP_TYPE_STRING);
+        buf[cch - 1] = L'\0';
+
+        return RtlUnicodeStringInit(&str, buf);
+}
+
+/*
+ * IoGetDeviceObjectPointer adds a reference to the FILE_OBJECT.
+ * We take an extra reference on DEVICE_OBJECT and immediately dereference
+ * the FILE_OBJECT. ObDereferenceObject on vhci must be called on destroy.
+ * @see do_destroy
+ */
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED auto get_vhci_device(_Inout_ filter_ext &fltr, _Out_ DEVICE_OBJECT* &vhci)
+{
+        PAGED_CODE();
+
+        NT_ASSERT(fltr.is_hub());
+        auto &hub = fltr.hub;
+
+        auto target = reinterpret_cast<PVOID*>(&hub.vhci);
+
+        if (auto d = static_cast<DEVICE_OBJECT*>(InterlockedCompareExchangePointer(target, nullptr, nullptr))) {
+                vhci = d;
+                return STATUS_SUCCESS;
+        }
+
+        vhci = nullptr;
+
+        wchar_t parent_buf[max_device_id_len]{};
+        UNICODE_STRING expected_parent;
+        auto st = get_device_property_string(fltr.pdo, DEVPKEY_Device_Parent,
+                                             parent_buf, ARRAYSIZE(parent_buf), expected_parent);
+        if (!NT_SUCCESS(st)) {
+                Trace(TRACE_LEVEL_ERROR, "IoGetDevicePropertyData(Device_Parent) %!STATUS!", st);
+                return st;
+        }
+
+        device_interfaces_ptr list;
+        st = get_device_interfaces(list, vhci::GUID_DEVINTERFACE_USBIP_VHCI);
+        if (!NT_SUCCESS(st)) {
+                Trace(TRACE_LEVEL_ERROR, "IoGetDeviceInterfaces %!STATUS!", st);
+                return st;
+        }
+
+        for (auto p = list.get(); *p; ) {
+
+                UNICODE_STRING link;
+                if (!NT_SUCCESS(RtlUnicodeStringInit(&link, p))) {
+                        break;
+                }
+                p += length_cch(link) + 1;
+
+                FILE_OBJECT *file;
+                DEVICE_OBJECT *dev;
+                st = IoGetDeviceObjectPointer(&link, FILE_READ_DATA, &file, &dev);
+                if (!NT_SUCCESS(st)) {
+                        Trace(TRACE_LEVEL_WARNING, "IoGetDeviceObjectPointer('%!USTR!') %!STATUS!", &link, st);
+                        continue;
+                }
+                wdm::object_reference file_ref(file, false);
+
+                wdm::object_reference vhci_pdo(IoGetDeviceAttachmentBaseRef(dev), false);
+
+                wchar_t inst_buf[max_device_id_len]{};
+                UNICODE_STRING inst_id;
+                st = get_device_property_string(vhci_pdo.get<DEVICE_OBJECT>(), DEVPKEY_Device_InstanceId,
+                                                inst_buf, ARRAYSIZE(inst_buf), inst_id);
+
+                if (!(NT_SUCCESS(st) && RtlEqualUnicodeString(&inst_id, &expected_parent, true))) {
+                        continue;
+                }
+
+                if (ObReferenceObject(dev);
+                    auto prev = static_cast<DEVICE_OBJECT*>(InterlockedCompareExchangePointer(target, dev, nullptr))) {
+                        ObDereferenceObject(dev);
+                        dev = prev;
+                }
+
+                vhci = dev;
+                return STATUS_SUCCESS; // file_ref drops file ref after hub.vhci owns a reference to dev
+        }
+
+        return STATUS_NOT_FOUND;
 }
 
 } // namespace
 
 
-constexpr size_t SizeOf_DEVICE_RELATIONS(ULONG cnt)
-{
-	return sizeof(DEVICE_RELATIONS) + (cnt > 1 ? (cnt - 1) * sizeof(PDEVICE_OBJECT) : 0);
-}
-static_assert(SizeOf_DEVICE_RELATIONS(0) == sizeof(DEVICE_RELATIONS));
-static_assert(SizeOf_DEVICE_RELATIONS(1) == sizeof(DEVICE_RELATIONS));
-static_assert(SizeOf_DEVICE_RELATIONS(2) == sizeof(DEVICE_RELATIONS) + sizeof(PDEVICE_OBJECT));
-
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED DEVICE_RELATIONS* usbip::clone_relations(_In_ const DEVICE_RELATIONS &src)
 {
-	PAGED_CODE();
+        PAGED_CODE();
 
-	constexpr auto max_extra = (MAXULONG - sizeof(DEVICE_RELATIONS)) / sizeof(PDEVICE_OBJECT);
-	if (src.Count > 1 && (src.Count - 1) > max_extra) {
-		Trace(TRACE_LEVEL_ERROR, "Relations count overflow: %lu", src.Count);
-		return nullptr;
-	}
+        constexpr auto max_extra = (MAXULONG - sizeof(DEVICE_RELATIONS)) / sizeof(PDEVICE_OBJECT);
+        if (src.Count > 1 && (src.Count - 1) > max_extra) {
+                Trace(TRACE_LEVEL_ERROR, "Relations count overflow: %lu", src.Count);
+                return nullptr;
+        }
 
-	auto sz = SizeOf_DEVICE_RELATIONS(src.Count);
-	unique_ptr ptr(uninitialized, PagedPool, sz);
+        auto sz = sizeof_anysize_struct(DEVICE_RELATIONS, Objects, src.Count);
+        unique_ptr ptr(uninitialized, PagedPool, sz);
 
-	if (ptr) {
-		RtlCopyMemory(ptr.get(), &src, sz);
+        if (ptr) {
+                RtlCopyMemory(ptr.get(), &src, sz);
 
-		for (ULONG i = 0; i < src.Count; ++i) {
-			NT_ASSERT(src.Objects[i]);
-			ObReferenceObject(src.Objects[i]);
-		}
-	} else {
-		Trace(TRACE_LEVEL_ERROR, "Can't allocate %Iu bytes", sz);
-	}
+                for (ULONG i = 0; i < src.Count; ++i) {
+                        NT_ASSERT(src.Objects[i]);
+                        ObReferenceObject(src.Objects[i]);
+                }
+        } else {
+                Trace(TRACE_LEVEL_ERROR, "Can't allocate %Iu bytes", sz);
+        }
 
-	return ptr.release<DEVICE_RELATIONS>();
+        return ptr.release<DEVICE_RELATIONS>();
 }
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED DEVICE_RELATIONS* usbip::clone_relations_retry(
-	_In_ const DEVICE_RELATIONS &src, _In_ ULONG max_attempts, _In_ LONGLONG delay_ms)
+        _In_ const DEVICE_RELATIONS &src, _In_ ULONG max_attempts, _In_ LONGLONG delay_ms)
 {
         PAGED_CODE();
 
@@ -164,16 +287,16 @@ _IRQL_requires_(PASSIVE_LEVEL)
 _IRQL_requires_same_
 PAGED void usbip::destroy_relations(_Inout_ DEVICE_RELATIONS* &relations)
 {
-	PAGED_CODE();
+        PAGED_CODE();
 
-	if (!relations) {
-		return;
-	}
+        if (!relations) {
+                return;
+        }
 
-	for (ULONG i = 0; i < relations->Count; ++i) {
-		NT_ASSERT(relations->Objects[i]);
-		ObDereferenceObject(relations->Objects[i]);
-	}
+        for (ULONG i = 0; i < relations->Count; ++i) {
+                NT_ASSERT(relations->Objects[i]);
+                ObDereferenceObject(relations->Objects[i]);
+        }
 
         unique_ptr{relations};
         relations = nullptr;
@@ -183,120 +306,347 @@ _IRQL_requires_(PASSIVE_LEVEL)
 _IRQL_requires_same_
 PAGED void usbip::destroy(_Inout_ filter_ext &f)
 {
-	PAGED_CODE();
-	Trace(TRACE_LEVEL_INFORMATION, "%04x", ptr04x(f.self));
+        PAGED_CODE();
+        Trace(TRACE_LEVEL_INFORMATION, "%04x", ptr04x(f.self));
 
-	if (auto &target = f.target) {
-		IoDetachDevice(target);
-		target = nullptr;
-	}
+        if (auto &target = f.target) {
+                IoDetachDevice(target);
+                target = nullptr;
+        }
 
-	do_destroy(f);
-	IoDeleteDevice(f.self);
+        do_destroy(f);
+        IoDeleteDevice(f.self);
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED attach_state usbip::get_attach_state(_In_ const DRIVER_OBJECT *drvobj, _In_ DEVICE_OBJECT *pdo)
+{
+        PAGED_CODE();
+
+        NT_ASSERT(drvobj);
+        NT_ASSERT(pdo);
+
+        auto top = IoGetAttachedDeviceReference(pdo);
+        if (top == pdo) {
+                ObDereferenceObject(top);
+                return attach_state::bare;
+        }
+
+        for (auto cur = top; cur; ) {
+
+                auto found = cur->DriverObject == drvobj;
+                auto lower = found ? nullptr : IoGetLowerDeviceObject(cur);
+
+                ObDereferenceObject(cur);
+
+                if (found) {
+                        return attach_state::attached;
+                }
+
+                cur = lower;
+        }
+
+        return attach_state::other_attached;
 }
 
 /*
- * We're propagating a few Flags bits, DeviceType and Characteristics from the device object next beneath us.
- * We need to make these copies because the I/O Manager bases some of its decisions on what it sees 
- * in the topmost device object. 
- * 
- * In particular, whether a read or write IRP gets a memory descriptor list (MDL) 
- * or a system copy buffer depends on what the top object's DO_DIRECT_IO and DO_BUFFERED_IO flags are.
- * 
+ * Checks whether a child/grandchild PDO created below a USB device (or composite
+ * function) should have an is_function() FiDO attached during BusRelations filtering:
+ * - \Driver\usbccgp: composite function PDOs (USB\VID_...&MI_xx)
+ * - \Driver\HidUsb: HID child/grandchild collection PDOs (HID\...)
+ * Attaching FiDOs to these PDOs propagates DEVPKEY_Device_SessionId, stack-wide
+ * device DACLs (set_device_dacl), and IRP_MJ_CREATE isolation down to individual
+ * interfaces/collections, while unrelated child PDOs (e.g. USBSTOR disk PDOs) are excluded.
+ */
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED bool usbip::is_filterable_child_driver(_In_opt_ const DRIVER_OBJECT *driver)
+{
+        PAGED_CODE();
+
+        if (!driver || empty(driver->DriverName)) {
+                return false;
+        }
+
+        const UNICODE_STRING names[] {
+                RTL_CONSTANT_STRING(L"\\Driver\\usbccgp"),
+                RTL_CONSTANT_STRING(L"\\Driver\\HidUsb"),
+        };
+
+        for (auto &name: names) {
+                if (RtlEqualUnicodeString(&driver->DriverName, &name, true)) {
+                        return true;
+                }
+        }
+
+        return false;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED NTSTATUS usbip::query_port_isolation(
+        _Inout_ filter_ext &hub, _In_ int port, _In_ DEVICE_OBJECT *pdo,
+        _Out_ vhci::isolation_data &data, _Out_ UINT64 &filter_token)
+{
+        PAGED_CODE();
+
+        NT_ASSERT(hub.is_hub());
+        data = { .mode = isolation_invalid };
+        filter_token = 0;
+
+        DEVICE_OBJECT *vhci;
+        auto st = get_vhci_device(hub, vhci);
+        if (!NT_SUCCESS(st)) {
+                return st;
+        }
+
+        vhci::ioctl::get_port_isolation req { .port = port, .pdo = pdo };
+        req.size = sizeof(req);
+
+        st = device_io_control(vhci, vhci::ioctl::INTERNAL_GET_PORT_ISOLATION,
+                               &req, sizeof(req), &req, sizeof(req), true);
+
+        if (!NT_SUCCESS(st)) {
+                //
+        } else if (req.size != sizeof(req)) {
+                st = USBIP_ERROR_ABI;
+        } else if (req.port != port || !(req.filter_token & filter::token_high_bit)) {
+                st = USBIP_ERROR_DRIVER_RESPONSE;
+        } else {
+                data = req.data;
+                filter_token = req.filter_token;
+        }
+
+        if (!NT_SUCCESS(st)) {
+                Trace(TRACE_LEVEL_ERROR, "port %d, %!STATUS!", port, st);
+        }
+
+        return st;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED NTSTATUS usbip::register_hub_filter(_Inout_ filter_ext &hub, _In_ bool attach)
+{
+        PAGED_CODE();
+        NT_ASSERT(hub.is_hub());
+
+        DEVICE_OBJECT *vhci;
+        auto st = get_vhci_device(hub, vhci);
+        if (!NT_SUCCESS(st)) {
+                Trace(TRACE_LEVEL_ERROR, "get_vhci_device %!STATUS!", st);
+                return st;
+        }
+
+        vhci::ioctl::get_port_isolation req { .port = 0, .pdo = attach ? hub.pdo : nullptr };
+        req.size = sizeof(req);
+
+        st = device_io_control(vhci, vhci::ioctl::INTERNAL_GET_PORT_ISOLATION,
+                               &req, sizeof(req), &req, sizeof(req), true);
+
+        if (NT_SUCCESS(st) && req.size != sizeof(req)) {
+                st = USBIP_ERROR_ABI;
+        }
+
+        if (!NT_SUCCESS(st)) {
+                Trace(TRACE_LEVEL_ERROR, "attach %!bool!, %!STATUS!", attach, st);
+        }
+
+        return st;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED bool usbip::get_hub_port_isolation(
+        _Inout_ filter_ext &hub, _In_ ULONG port, _Out_ vhci::isolation_data &iso)
+{
+        PAGED_CODE();
+        NT_ASSERT(hub.is_hub());
+
+        iso = { .mode = vhci::isolation::none };
+        if (!port) {
+                return false;
+        }
+
+        bool found = false;
+        ExAcquireFastMutex(&hub.hub.children_lock);
+
+        for (auto e = hub.hub.children.Flink; e != &hub.hub.children; e = e->Flink) {
+                auto child = CONTAINING_RECORD(e, filter_ext, device.hub_entry);
+                ULONG child_port{};
+                vhci::isolation_data child_iso;
+                get_device_isolation(*child, child_port, child_iso);
+
+                if (child_port == port) {
+                        iso = child_iso;
+                        found = true;
+                        break;
+                }
+        }
+
+        ExReleaseFastMutex(&hub.hub.children_lock);
+        return found;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED vhci::isolation_data usbip::get_isolation(_Inout_ filter_ext &fltr)
+{
+        PAGED_CODE();
+        NT_ASSERT(!fltr.is_hub());
+
+        ExAcquireFastMutex(&fltr.device.iso_lock);
+        auto iso = fltr.device.iso;
+        ExReleaseFastMutex(&fltr.device.iso_lock);
+
+        return iso;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED void usbip::get_device_isolation(
+        _Inout_ filter_ext &fltr, _Out_ ULONG &port, _Out_ vhci::isolation_data &iso)
+{
+        PAGED_CODE();
+        NT_ASSERT(!fltr.is_hub());
+
+        ExAcquireFastMutex(&fltr.device.iso_lock);
+        port = fltr.device.port;
+        iso = fltr.device.iso;
+        ExReleaseFastMutex(&fltr.device.iso_lock);
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED void usbip::set_device_isolation(
+        _Inout_ filter_ext &fltr, _In_ ULONG port, _In_ const vhci::isolation_data &iso)
+{
+        PAGED_CODE();
+        NT_ASSERT(!fltr.is_hub());
+
+        ExAcquireFastMutex(&fltr.device.iso_lock);
+        fltr.device.port = port;
+        fltr.device.iso = iso;
+        ExReleaseFastMutex(&fltr.device.iso_lock);
+}
+
+/*
+ * We propagate a few Flags bits, DeviceType, and Characteristics from the device object next beneath us.
+ * We need to make these copies because the I/O Manager bases some of its decisions (such as MDL vs.
+ * system buffer for read/write requests) on what it sees in the topmost device object.
+ *
  * We don't need to copy the SectorSize or AlignmentRequirement members of the lower device object,
  * IoAttachDeviceToDeviceStack will do that automatically.
  *
- * There's ordinarily no need for a filter device object (FiDO) to have its own name. 
- * If the function driver names its device object and creates a symbolic link, or if the function driver 
- * registers a device interface for its device object, an application will be able to open a handle 
- * for the device. Every IRP sent to the device gets sent first to the topmost FiDO driver, 
- * whether or not that FiDO has its own name.
+ * There's ordinarily no need for a filter device object (FiDO) to have its own name. If the function
+ * driver names its device object and creates a symbolic link, or registers a device interface for it,
+ * an application will be able to open a handle for the device. Every IRP sent to the device gets sent
+ * first to the topmost FiDO driver, whether or not that FiDO has its own name.
  *
- * A filter should mirror the lower device object's FILE_DEVICE_SECURE_OPEN bit, never strip or force it.
- * From the official "Propagating the FILE_DEVICE_SECURE_OPEN Flag" page, the canonical pattern is:
- * if (FlagOn(DeviceObject->Characteristics, FILE_DEVICE_SECURE_OPEN))
- *     SetFlag(myLegacyFilterDeviceObject->Characteristics, FILE_DEVICE_SECURE_OPEN);
- * i.e. copy it in if it's set below you — which is exactly what fido->Characteristics = target->Characteristics;
- * achieves (it's a full mirror rather than an OR, but the effect on this bit is the same: match the lower object).
+ * FILE_DEVICE_SECURE_OPEN:
+ * We explicitly enforce FILE_DEVICE_SECURE_OPEN on the FiDO. When set, the I/O Manager applies the
+ * device object's security descriptor to all open requests—including relative opens and opens with
+ * trailing path/file names across the device's namespace. Because ude_filter serves as the security gate
+ * for session and user isolation in create (IRP_MJ_CREATE), setting this characteristic ensures
+ * that the I/O Manager performs security checks across the entire namespace and dispatches every open
+ * request to this driver, preventing unprivileged callers from bypassing access checks via relative or
+ * namespace opens even if the underlying PDO or FDO did not set this flag.
  */
 _IRQL_requires_(PASSIVE_LEVEL)
 _IRQL_requires_same_
 PAGED NTSTATUS usbip::do_add_device(
-	_In_ DRIVER_OBJECT *drvobj, _In_ DEVICE_OBJECT *pdo, _In_opt_ filter_ext *parent)
+        _In_ DRIVER_OBJECT *drvobj,
+        _In_ DEVICE_OBJECT *pdo,
+        _In_opt_ filter_ext *parent,
+        _Out_opt_ filter_ext **out_fltr)
 {
-	PAGED_CODE();
+        PAGED_CODE();
 
-	filter_ext *fltr{};
-	DEVICE_OBJECT *fido{}; // Filter Device Object
+        filter_ext *fltr{};
+        DEVICE_OBJECT *fido{}; // Filter Device Object
 
-	if (auto err = IoCreateDevice(drvobj, sizeof(*fltr), nullptr,
-				      FILE_DEVICE_UNKNOWN, 0, false, &fido)) {
-		Trace(TRACE_LEVEL_ERROR, "IoCreateDevice %!STATUS!", err);
-		return err;
-	}
+        auto st = IoCreateDevice(drvobj, sizeof(*fltr), nullptr, FILE_DEVICE_UNKNOWN, 0, false, &fido);
+        if (!NT_SUCCESS(st)) {
+                Trace(TRACE_LEVEL_ERROR, "IoCreateDevice %!STATUS!", st);
+                return st;
+        }
+        fltr = get_filter_ext(fido); // zeroed by IoCreateDevice
 
-	fltr = get_filter_ext(fido); // zeroed by IoCreateDevice
+        fltr->self = fido;
+        fltr->pdo = pdo;
 
-	fltr->self = fido;
-	fltr->pdo = pdo;
-	fltr->is_hub = !parent;
+        st = init(*fltr, parent);
+        if (!NT_SUCCESS(st)) {
+                destroy(*fltr);
+                return st;
+        }
 
-	if (auto err = init(*fltr, parent)) {
-		destroy(*fltr);
-		return err;
-	}
+        auto &target = fltr->target; // FDO or another FiDO
 
-	auto &target = fltr->target; // FDO or another FiDO
+        target = IoAttachDeviceToDeviceStack(fido, pdo); // object to which fido was attached
+        if (!target) {
+                st = STATUS_NO_SUCH_DEVICE;
+                Trace(TRACE_LEVEL_ERROR, "IoAttachDeviceToDeviceStack %!STATUS!", st);
+                destroy(*fltr);
+                return st;
+        }
 
-	target = IoAttachDeviceToDeviceStack(fido, pdo); // object to which fido was attached
-	if (!target) {
-		auto err = STATUS_NO_SUCH_DEVICE;
-		Trace(TRACE_LEVEL_ERROR, "IoAttachDeviceToDeviceStack %!STATUS!", err);
-		destroy(*fltr);
-		return err;
-	}
+        fido->DeviceType = target->DeviceType;
+        fido->Characteristics = target->Characteristics | FILE_DEVICE_SECURE_OPEN;
+        fido->Flags |= target->Flags & (DO_BUFFERED_IO | DO_DIRECT_IO | DO_POWER_PAGABLE | DO_POWER_INRUSH);
 
-	fido->DeviceType = target->DeviceType;
-	fido->Characteristics = target->Characteristics; 
-	fido->Flags |= target->Flags & (DO_BUFFERED_IO | DO_DIRECT_IO | DO_POWER_PAGABLE | DO_POWER_INRUSH);
+        if (fltr->is_device()) {
+                auto &dev = fltr->device;
+                st = USBD_CreateHandle(fido, target, USBD_CLIENT_CONTRACT_VERSION_602, unique_ptr::pooltag, &dev.usbd_handle);
+                if (!NT_SUCCESS(st)) {
+                        Trace(TRACE_LEVEL_ERROR, "USBD_CreateHandle %!STATUS!", st);
+                        destroy(*fltr);
+                        return st;
+                }
+        }
 
-	if (!fltr->is_hub) {
-		auto &dev = fltr->device;
-		if (auto err = USBD_CreateHandle(fido, target, USBD_CLIENT_CONTRACT_VERSION_602, unique_ptr::pooltag, &dev.usbd_handle)) {
-			Trace(TRACE_LEVEL_ERROR, "USBD_CreateHandle %!STATUS!", err);
-			destroy(*fltr);
-			return err;
-		}
-	}
+        Trace(TRACE_LEVEL_INFORMATION, "FiDO %04x, pdo %04x (DeviceType %#lx), target %04x (DeviceType %#lx)",
+                ptr04x(fido), ptr04x(pdo), pdo->DeviceType, ptr04x(target), target->DeviceType);
 
-	Trace(TRACE_LEVEL_INFORMATION, "FiDO %04x, pdo %04x (DeviceType %#lx), target %04x (DeviceType %#lx)", 
-		ptr04x(fido), ptr04x(pdo), pdo->DeviceType, ptr04x(target), target->DeviceType);
+        if (fltr->is_device()) {
+                auto &hub = fltr->parent->hub;
+                ExAcquireFastMutex(&hub.children_lock);
+                InsertTailList(&hub.children, &fltr->device.hub_entry);
+                ExReleaseFastMutex(&hub.children_lock);
+        }
 
-	fido->Flags &= ~DO_DEVICE_INITIALIZING;
-	return STATUS_SUCCESS;
+        if (out_fltr) {
+                *out_fltr = fltr;
+        }
+
+        fido->Flags &= ~DO_DEVICE_INITIALIZING;
+        return STATUS_SUCCESS;
 }
 
 /*
- * If upper filter driver fails to load, all USB devices will not work.
- * To avoid this, the function always returns success.
- * If do_add_device returns an error, USBip software will not work, but other USB devices will be fine.
+ * Registered as an upper filter for all USB\ROOT_HUB30 devices, so non-usbip
+ * hubs must be skipped with STATUS_SUCCESS to keep physical USB devices working.
+ * For usbip2_ude's virtual root hub (is_above_vhci), return any do_add_device()
+ * failure to PnP (fail-closed) so the emulated hub cannot start without
+ * usbip2_filter's isolation and URB handling attached.
  */
 _Function_class_(DRIVER_ADD_DEVICE)
 _IRQL_requires_(PASSIVE_LEVEL)
 _IRQL_requires_same_
 PAGED NTSTATUS usbip::add_device(_In_ DRIVER_OBJECT *drvobj, _In_ DEVICE_OBJECT *hub_or_hci_pdo)
 {
-	PAGED_CODE();
-	Trace(TRACE_LEVEL_INFORMATION, "drv %04x, pdo %04x", ptr04x(drvobj), ptr04x(hub_or_hci_pdo));
+        PAGED_CODE();
+        Trace(TRACE_LEVEL_INFORMATION, "drv %04x, pdo %04x", ptr04x(drvobj), ptr04x(hub_or_hci_pdo));
 
-	if (!is_above_vhci(hub_or_hci_pdo->DriverObject)) {
-		TraceDbg("Skip this device");
-		return STATUS_SUCCESS;
-	}
+        if (!is_above_vhci(hub_or_hci_pdo->DriverObject)) {
+                TraceDbg("Skip this device");
+                return STATUS_SUCCESS;
+        }
 
-	if (auto err = do_add_device(drvobj, hub_or_hci_pdo, nullptr)) {
-		Trace(TRACE_LEVEL_CRITICAL, "Failed to add a device");
-	}
-
-	return STATUS_SUCCESS;
+        auto st = do_add_device(drvobj, hub_or_hci_pdo, nullptr);
+        if (!NT_SUCCESS(st)) {
+                Trace(TRACE_LEVEL_CRITICAL, "Failed to add a device");
+        }
+        return st;
 }

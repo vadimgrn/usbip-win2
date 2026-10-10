@@ -12,29 +12,20 @@ namespace usbip::filter
 
 using namespace libdrv;
 
-namespace impl
-{
+inline constexpr UINT64 token_high_bit = 1ULL << 63;
 
-/*
- * 9.4 Standard Device Requests
- * 9.4.1? Get Firmware Status
- * bRequest: GET_FW_STATUS
- * wValue: USB_GET_FIRMWARE_ALLOWED_OR_DISALLOWED_STATE, USB_GET_FIRMWARE_HASH
- * wIndex: Zero
- * wLength: Zero
- */
-inline constexpr USB_DEFAULT_PIPE_SETUP_PACKET setup_packet =
+struct alignas(void*) request_header
 {
-        .bmRequestType{.B = static_cast<UCHAR>(USB_DIR_IN | USB_TYPE_STANDARD | USB_RECIP_DEVICE)},
-        .bRequest = USB_REQUEST_GET_FIRMWARE_STATUS,
-        .wValue{.W = USB_GET_FIRMWARE_ALLOWED_OR_DISALLOWED_STATE},
-        .wIndex{.W = MAXUSHORT}, // real request should have zero
+        UINT64 token;
+        ULONG payload_size;
+        USHORT function;
+        USHORT reserved;
+
+        constexpr void* payload() noexcept { return this + 1; }
+        constexpr const void* payload() const noexcept { return this + 1; }
 };
-
-constexpr ULONG const_part = 0xFFFF'0000;
-static_assert(sizeof(const_part) == 2*sizeof(USHORT));
-
-} // namespace impl
+static_assert(sizeof(request_header) == 16);
+static_assert(sizeof(request_header) % alignof(URB) == 0);
 
 
 constexpr bool is_request_function(USHORT function)
@@ -53,31 +44,30 @@ constexpr bool is_request_function(USHORT function)
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-inline auto is_request(_In_ const _URB_CONTROL_TRANSFER_EX &r)
+inline bool is_request(_In_ UINT64 token, _In_ const _URB_CONTROL_TRANSFER_EX &r)
 {
-        return (r.Timeout & impl::const_part) == impl::const_part && 
-                r.TransferFlags == ULONG(USBD_DEFAULT_PIPE_TRANSFER | USBD_TRANSFER_DIRECTION_IN) &&
-                get_setup_packet(r) == impl::setup_packet;
-}
-
-_IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
-inline auto get_function(_Inout_ _URB_CONTROL_TRANSFER_EX &r, _In_ bool clear = false)
-{
-        static_assert(sizeof(r.Hdr.Function) == sizeof(USHORT));
-        static_assert(sizeof(impl::const_part) == sizeof(r.Timeout));
-
-        USHORT function = r.Timeout & USHORT(~0);
-        if (clear) {
-                r.Timeout = 0;
+        if (!(token & token_high_bit)) {
+                return false;
         }
 
-        NT_ASSERT(is_request_function(function));
-        return function;
+        auto &pkt = get_setup_packet(r);
+
+        return r.Hdr.Function == URB_FUNCTION_CONTROL_TRANSFER_EX &&
+               r.Hdr.Length == sizeof(r) &&
+               r.TransferBuffer &&
+               !r.TransferBufferLength &&
+               !r.TransferBufferMDL &&
+               r.TransferFlags == ULONG(USBD_DEFAULT_PIPE_TRANSFER | USBD_TRANSFER_DIRECTION_IN) &&
+               r.Timeout == static_cast<ULONG>(token >> 32) &&
+               pkt.bmRequestType.B == static_cast<UCHAR>(USB_DIR_IN | USB_TYPE_STANDARD | USB_RECIP_DEVICE) &&
+               pkt.bRequest == USB_REQUEST_GET_FIRMWARE_STATUS &&
+               pkt.wValue.W == static_cast<USHORT>(token) &&
+               pkt.wIndex.W == static_cast<USHORT>(token >> 16) &&
+               !pkt.wLength;
 }
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-void pack_request(_Out_ _URB_CONTROL_TRANSFER_EX &r, _In_ void *TransferBuffer, _In_ USHORT function);
+void pack_request(_Out_ _URB_CONTROL_TRANSFER_EX &r, _In_ request_header *hdr, _In_ UINT64 token);
 
 } // namespace usbip::filter

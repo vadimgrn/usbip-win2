@@ -6,10 +6,12 @@
 
 #include "dllspec.h"
 
-#include <windows.h>
+#include <sal.h>
 
 #include <vector>
 #include <optional>
+
+using HANDLE = void*; // windows.h
 
 namespace usbip
 {
@@ -21,6 +23,7 @@ namespace usbip::vhci
 
 /**
  * Persistent devices will be attached each time the driver is loaded.
+ * Requires administrator privileges; fails with ERROR_ACCESS_DENIED otherwise.
  * @param dev handle of the driver device
  * @param devices to stash
  * @return call GetLastError() if false is returned

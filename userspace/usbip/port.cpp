@@ -3,6 +3,7 @@
  */
 
 #include "usbip.h"
+#include "ctrl_c_guard.h"
 #include "strings.h"
 #include "log.h"
 
@@ -28,7 +29,8 @@ void print(_In_ const imported_device &d)
            -> usbip://{}:{}/{}
            -> remote bus/dev: {:03}/{:03}
            -> serial: {}
-           -> mode: {})";
+           -> mode: {}
+           -> isolation: {})";
 
         auto &loc = d.config.location;
 
@@ -37,7 +39,8 @@ void print(_In_ const imported_device &d)
                         loc.hostname, loc.service, loc.busid,
                         bus, dev,
                         d.config.serial,
-                        to_string(d.config.recv_mode));
+                        to_string(d.config.recv_mode),
+                        get_isolation_str(d.config));
 }
 
 } // namespace
@@ -65,25 +68,41 @@ bool usbip::cmd_port(const port_args &args)
                 persistent->reserve(devices->size());
         }
 
-        const auto &ports = args.ports;
-        auto found = false;
+        auto remaining = args.ports;
+        auto header_printed = false;
+        std::vector<int> map_ports;
 
         for (const auto &d: *devices) {
                 assert(d.port);
-                if (ports.empty() || ports.contains(d.port)) {
-                        if (!found) {
-                                found = true;
+                if (args.ports.empty() || remaining.erase(d.port)) {
+                        if (!header_printed) {
+                                header_printed = true;
                                 std::println("Imported USB devices\n"
                                              "====================");
                         }
                         print(d);
                         if (persistent) {
-                                persistent->push_back(d.config);
+                                if (d.config.iso_mode == isolation::session) {
+                                        if (args.ports.empty()) {
+                                                std::println(stderr,
+                                                        "warning: skipping port {}: session-isolated devices cannot be stashed as persistent",
+                                                        d.port);
+                                        } else {
+                                                log::error("port {} is session-isolated and cannot be stashed as persistent; use '--isolate user'",
+                                                           d.port);
+                                                return false;
+                                        }
+                                } else {
+                                        persistent->push_back(d.config);
+                                }
+                        }
+                        if (args.map_volumes && should_isolate_volumes_in_session(d.config)) {
+                                map_ports.push_back(d.port);
                         }
                 }
         }
 
-        if (!found && !ports.empty()) {
+        if (!remaining.empty()) {
                 log::error("requested port(s) not found");
                 return false;
         }
@@ -94,6 +113,22 @@ bool usbip::cmd_port(const port_args &args)
                         return false;
                 }
                 log::debug("{} persistent device(s) stashed", persistent->size());
+        }
+
+        if (args.map_volumes) {
+                ctrl_c_guard guard(dev.get());
+                bool ok = true;
+                for (int port: map_ports) {
+                        if (guard.token().stop_requested()) {
+                                ok = false;
+                                break;
+                        }
+                        if (!isolate_and_print_volumes(dev.get(), port, false, guard.token())) {
+                                vhci::detach(dev.get(), port);
+                                ok = false;
+                        }
+                }
+                return ok;
         }
 
         return true;
