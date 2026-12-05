@@ -45,4 +45,8 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 void enqueue_for_completion(_In_ WDFREQUEST request, _In_ NTSTATUS status);
 
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void cancel_all_sent_requests(_Inout_ device_ctx &dev, _In_ NTSTATUS status = STATUS_DEVICE_NOT_CONNECTED);
+
 } // namespace usbip::device

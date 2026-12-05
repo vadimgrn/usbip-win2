@@ -35,20 +35,6 @@ auto received(_In_ UDECXUSBDEVICE device, _Inout_ device_ctx &dev, _In_ const ch
 
         for (auto has_hdr = rb.peek(hdr); len || has_hdr; has_hdr = rb.peek(hdr)) {
 
-                if (!has_hdr && len > rb.available()) {
-                        if (len > static_cast<size_t>(-1) - rb.size()) [[unlikely]] {
-                                Trace(TRACE_LEVEL_ERROR, "dev %04x, receive indication size overflow", ptr04x(device));
-                                return false;
-                        }
-
-                        auto st = realloc(dev.recv_buf, rb.size() + len);
-                        if (NT_ERROR(st)) {
-                                return false;
-                        }
-                        rb = ring_buffer(dev.recv_buf);
-                        TraceDbg("dev %04x, ring buffer capacity %Iu", ptr04x(device), rb.capacity());
-                }
-
                 if (auto n = rb.write(data, len)) {
                         data += n;
                         len -= n;
@@ -73,11 +59,16 @@ auto received(_In_ UDECXUSBDEVICE device, _Inout_ device_ctx &dev, _In_ const ch
 
                 if (rb.capacity() < expected) [[unlikely]] {
                         auto st = realloc(dev.recv_buf, expected);
-                        if (NT_ERROR(st)) {
+                        if (!NT_SUCCESS(st)) {
                                 return false;
                         }
                         rb = ring_buffer(dev.recv_buf);
                         TraceDbg("dev %04x, ring buffer capacity %Iu", ptr04x(device), rb.capacity());
+
+                        if (auto n = rb.write(data, len)) {
+                                data += n;
+                                len -= n;
+                        }
                 }
 
                 if (rb.size() < expected) {
@@ -150,25 +141,32 @@ auto wsk_receive(
                 auto offset = buf.Offset; // only for the first MDL block
                 auto length = buf.Length;
 
-                for (auto mdl = buf.Mdl; mdl && length; mdl = mdl->Next, offset = 0) {
+                for (auto mdl = buf.Mdl; mdl && length; mdl = mdl->Next) {
+
+                        auto mdl_len = MmGetMdlByteCount(mdl);
+                        if (offset >= mdl_len) {
+                                offset -= mdl_len;
+                                continue;
+                        }
 
                         const ULONG priority = NormalPagePriority | MdlMappingNoExecute;
 
                         auto addr = (const char*)MmGetSystemAddressForMdlSafe(mdl, priority);
                         if (!addr) [[unlikely]] {
                                 Trace(TRACE_LEVEL_ERROR, "MmGetSystemAddressForMdlSafe error");
-                                return async_reattach(device, dev, STATUS_DATA_NOT_ACCEPTED);
+                                return async_reattach(device, dev, *BytesAccepted ? STATUS_SUCCESS : STATUS_DATA_NOT_ACCEPTED);
                         }
 
-                        SIZE_T len = MmGetMdlByteCount(mdl) - offset;
+                        SIZE_T len = mdl_len - offset;
                         len = min(len, length);
 
                         if (!received(device, dev, addr + offset, len)) [[unlikely]] {
-                                return async_reattach(device, dev, STATUS_DATA_NOT_ACCEPTED);
+                                return async_reattach(device, dev, *BytesAccepted ? STATUS_SUCCESS : STATUS_DATA_NOT_ACCEPTED);
                         }
 
                         *BytesAccepted += len;
                         length -= len;
+                        offset = 0;
                 }
         }
 
@@ -215,12 +213,12 @@ PAGED NTSTATUS usbip::events::start_receive_data(_In_ UDECXUSBDEVICE device)
         auto &dev = *get_device_ctx(device);
 
         auto st = realloc(dev.recv_buf, 1); // single page, for the beginning
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 return st;
         }
 
         st = wsk::event_callback_control(dev.sock(), wsk_event_mask, false);
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "event_callback_control %!STATUS!", st);
         }
         return st;
@@ -236,7 +234,7 @@ PAGED wdm::object_reference usbip::events::stop_receive_data(_In_ UDECXUSBDEVICE
         if (auto sock = dev.sock()) {
                 for (auto evt: wsk_events) {
                         auto st = wsk::event_callback_control(sock, WSK_EVENT_DISABLE | evt, true);
-                        if (NT_ERROR(st)) {
+                        if (!NT_SUCCESS(st)) {
                                 Trace(TRACE_LEVEL_ERROR, "event_callback_control(%#x) %!STATUS!", evt, st);
                         }
                 }

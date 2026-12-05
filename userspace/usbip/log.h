@@ -6,7 +6,6 @@
 
 #include <cstdio>
 #include <format>
-#include <io.h>
 #include <print>
 #include <string>
 #include <string_view>
@@ -28,24 +27,29 @@ inline bool is_debug() noexcept
         return g_debug;
 }
 
+/*
+ * GetStdHandle() returns NULL (not INVALID_HANDLE_VALUE) when the process has no associated standard handles.
+ */
 inline bool has_color_support() noexcept
 {
-        static const bool supported = [] {
-                auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stderr)));
-                if (handle == INVALID_HANDLE_VALUE) {
+        static const bool supported = []
+        {
+                auto handle = GetStdHandle(STD_ERROR_HANDLE);
+                if (!handle || handle == INVALID_HANDLE_VALUE) {
                         return false;
                 }
-                DWORD mode = 0;
-                if (!GetConsoleMode(handle, &mode)) {
+
+                if (DWORD mode; !GetConsoleMode(handle, &mode)) {
+                        return false;
+                } else if (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) {
+                        //
+                } else if (!SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING)) {
                         return false;
                 }
-                if ((mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) == 0) {
-                        if (!SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING)) {
-                                return false;
-                        }
-                }
+
                 return true;
-        }();
+        } ();
+
         return supported;
 }
 

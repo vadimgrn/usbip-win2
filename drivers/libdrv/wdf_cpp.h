@@ -34,10 +34,20 @@ public:
         _IRQL_requires_max_(DISPATCH_LEVEL)
         ~ObjectRef();
 
+        _IRQL_requires_same_
+        _IRQL_requires_max_(DISPATCH_LEVEL)
         ObjectRef(const ObjectRef &obj) : ObjectRef(obj.m_handle) {}
+
+        _IRQL_requires_same_
+        _IRQL_requires_max_(DISPATCH_LEVEL)
         ObjectRef& operator =(const ObjectRef &obj);
 
+        _IRQL_requires_same_
+        _IRQL_requires_max_(DISPATCH_LEVEL)
         ObjectRef(ObjectRef &&obj) : m_handle(obj.release()) {}
+
+        _IRQL_requires_same_
+        _IRQL_requires_max_(DISPATCH_LEVEL)
         ObjectRef& operator =(ObjectRef &&obj);
 
         constexpr explicit operator bool() const { return m_handle; }
@@ -52,6 +62,8 @@ public:
         template<typename T>
         constexpr auto get(this auto&& self) { return static_cast<T>(self.m_handle); }
 
+        _IRQL_requires_same_
+        _IRQL_requires_max_(DISPATCH_LEVEL)
         WDFOBJECT release();
 
         _IRQL_requires_same_
@@ -79,6 +91,7 @@ class waitlock
 public:
         constexpr waitlock() = default;
                 
+        _IRQL_requires_same_
         _IRQL_requires_max_(PASSIVE_LEVEL)
         PAGED explicit waitlock(_In_ WDFWAITLOCK lock) : m_lock(lock) 
         { 
@@ -86,6 +99,7 @@ public:
                 WdfWaitLockAcquire(m_lock, nullptr); 
         }
 
+        _IRQL_requires_same_
         _IRQL_requires_max_(DISPATCH_LEVEL)
         ~waitlock() { release(); }
 
@@ -95,12 +109,14 @@ public:
         constexpr bool is_acquired() const { return m_lock != WDF_NO_HANDLE; }
         constexpr explicit operator bool() const { return is_acquired(); }
 
+        _IRQL_requires_same_
         _When_(timeout == NULL, _IRQL_requires_max_(PASSIVE_LEVEL))
         _When_(timeout != NULL && *timeout == 0, _IRQL_requires_max_(DISPATCH_LEVEL))
         _When_(timeout != NULL && *timeout != 0, _IRQL_requires_max_(PASSIVE_LEVEL))
         _When_(timeout != NULL, _Must_inspect_result_)
         NTSTATUS acquire(_In_ WDFWAITLOCK lock, _In_opt_ LONGLONG *timeout = nullptr);
 
+        _IRQL_requires_same_
         _IRQL_requires_max_(DISPATCH_LEVEL)
         void release()
         {
@@ -134,24 +150,16 @@ public:
         _IRQL_requires_max_(DISPATCH_LEVEL)
         _IRQL_requires_min_(DISPATCH_LEVEL)
         _IRQL_restores_global_(m_lock, this)
-        ~spinlock() { release(); }
+        ~spinlock()
+        {
+                WdfSpinLockRelease(m_lock);
+        }
 
         spinlock(_In_ const spinlock&) = delete;
         spinlock& operator =(_In_ const spinlock&) = delete;
 
-        _IRQL_requires_max_(DISPATCH_LEVEL)
-        _IRQL_requires_min_(DISPATCH_LEVEL)
-        _IRQL_restores_global_(m_lock, this)
-        void release()
-        {
-                if (m_lock != WDF_NO_HANDLE) {
-                        WdfSpinLockRelease(m_lock);
-                        m_lock = WDF_NO_HANDLE;
-                }
-        }
-
 private:
-        WDFSPINLOCK m_lock = WDF_NO_HANDLE;
+        WDFSPINLOCK m_lock;
 };
 
 
@@ -179,7 +187,108 @@ inline void close_handle(_In_ WDFKEY key, _In_ wdfkey_traits)
         WdfRegistryClose(key);
 }
 
+
 using object_delete = usbip::generic_handle<wdfobject_traits>;
 using registry = usbip::generic_handle<wdfkey_traits>;
+
+
+template <typename T>
+struct type_size
+{
+        static constexpr size_t value = sizeof(T);
+};
+
+template <>
+struct type_size<void>
+{
+        static constexpr size_t value = 0;
+};
+
+
+namespace impl
+{
+
+enum class buffer_dir { out, in };
+
+/*
+ * @return buffer and length will be zeroed on error
+ */
+template <typename T>
+_Must_inspect_result_
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+auto retrieve_buffer(
+        _In_ WDFREQUEST request,
+        _Out_ T* &buffer,
+        _In_ buffer_dir dir,
+        _In_ size_t min_size,
+        _Out_opt_ size_t *length)
+{
+        void *buf;
+        size_t len;
+
+        auto st = dir == buffer_dir::out ?
+                WdfRequestRetrieveOutputBuffer(request, min_size, &buf, &len) :
+                WdfRequestRetrieveInputBuffer (request, min_size, &buf, &len);
+
+        if (!NT_SUCCESS(st)) {
+                buf = nullptr;
+                len = 0;
+        }
+
+        buffer = static_cast<T*>(buf);
+        if (length) {
+                *length = len;
+        }
+
+        return st;
+}
+
+} // namespace impl
+
+
+template <typename T>
+_Must_inspect_result_
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+inline auto retrieve_input_buffer(
+        _In_ WDFREQUEST request,
+        _Out_ const T* &buffer,
+        _In_ size_t min_size = type_size<T>::value,
+        _Out_opt_ size_t *length = nullptr)
+{
+        return retrieve_buffer(request, buffer, impl::buffer_dir::in, min_size, length);
+}
+
+template <typename T>
+_Must_inspect_result_
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+inline auto retrieve_output_buffer(
+        _In_ WDFREQUEST request,
+        _Out_ T* &buffer, // do not pass const T
+        _In_ size_t min_size = type_size<T>::value,
+        _Out_opt_ size_t *length = nullptr)
+{
+        return retrieve_buffer(request, buffer, impl::buffer_dir::out, min_size, length);
+}
+
+template <typename T>
+_Must_inspect_result_
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+inline auto retrieve_input_buffer(_In_ WDFREQUEST request, _Out_ const T* &buffer, _Out_ size_t *length)
+{
+        return retrieve_input_buffer(request, buffer, type_size<T>::value, length);
+}
+
+template <typename T>
+_Must_inspect_result_
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+inline auto retrieve_output_buffer(_In_ WDFREQUEST request, _Out_ T* &buffer, _Out_ size_t *length)
+{
+        return retrieve_output_buffer(request, buffer, type_size<T>::value, length);
+}
 
 } // namespace wdf

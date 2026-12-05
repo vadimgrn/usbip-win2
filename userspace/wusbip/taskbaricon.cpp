@@ -14,6 +14,7 @@ TaskBarIcon::TaskBarIcon()
 {
         Bind(wxEVT_TASKBAR_LEFT_DCLICK, &TaskBarIcon::on_left_dclick, this);
         Bind(wxEVT_TASKBAR_BALLOON_TIMEOUT, &TaskBarIcon::on_balloon_timeout, this);
+        Bind(wxEVT_TASKBAR_BALLOON_CLICK, &TaskBarIcon::on_balloon_timeout, this);
 }
 
 wxMenu* TaskBarIcon::GetPopupMenu()
@@ -77,6 +78,7 @@ void TaskBarIcon::on_open(wxCommandEvent&)
 
         [[maybe_unused]] auto ok = RemoveIcon();
         wxASSERT(ok);
+        m_cancel = false;
 }
 
 void TaskBarIcon::on_left_dclick(wxTaskBarIconEvent&)
@@ -90,8 +92,7 @@ void TaskBarIcon::show_balloon(_In_ const wxString &text, _In_ int flags)
         wxLogVerbose(_("Balloon '%s', cancel %d"), text, m_cancel);
 
         if (m_cancel) {
-                auto ok = ShowBalloon(wxEmptyString, wxEmptyString, 0, 0); 
-                wxASSERT(ok);
+                ShowBalloon(wxEmptyString, wxEmptyString, 0, 0);
         }
 
         // ShowBalloon can return false if notifications are disabled by the user or system

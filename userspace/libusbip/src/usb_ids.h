@@ -6,45 +6,39 @@
 
 #include "../dllspec.h"
 
-#include <cstdint>
-#include <string>
+#include <memory>
+#include <string_view>
 
 #include <windows.h>
 
 namespace win
 {
 
-class USBIP_API Resource
+class Resource
 {
 public:
-	Resource(_In_opt_ HMODULE hModule, _In_ LPCTSTR name, _In_ LPCTSTR type);
-	~Resource();
+        USBIP_API Resource(_In_opt_ HMODULE hModule, _In_ LPCTSTR name, _In_ LPCTSTR type);
+        USBIP_API ~Resource();
 
-	Resource(const Resource&) = delete;
-	Resource& operator =(const Resource&) = delete;
+        Resource(const Resource&) = delete;
+        Resource& operator =(const Resource&) = delete;
 
-	Resource(Resource&& obj) noexcept : m_impl(obj.release()) {}
-	Resource& operator =(Resource&& obj) noexcept;
+        USBIP_API Resource(Resource&& obj) noexcept;
+        USBIP_API Resource& operator =(Resource&& obj) noexcept;
 
-	explicit operator bool() const noexcept;
-	auto operator!() const noexcept { return !bool(*this); } 
+        USBIP_API explicit operator bool() const noexcept;
+        auto operator!() const noexcept { return !bool(*this); }
 
-	DWORD load(_In_opt_ HMODULE hModule, _In_ LPCTSTR name, _In_ LPCTSTR type);
+        USBIP_API DWORD load(_In_opt_ HMODULE hModule, _In_ LPCTSTR name, _In_ LPCTSTR type);
 
-	void* data() const noexcept;
-	DWORD size(HMODULE hModule) const noexcept;
+        USBIP_API void* data() const noexcept;
+        USBIP_API DWORD size(HMODULE hModule) const noexcept;
 
-	std::string_view str() const noexcept;
+        USBIP_API std::string_view str() const noexcept;
 
 private:
-	class Impl;
-	Impl *m_impl{}; // std::unique_ptr is not compatible with __declspec(dllexport) for the class
-
-	Impl *release() {
-		auto p = m_impl;
-		m_impl = nullptr;
-		return p;
-	}
+        class Impl;
+        std::unique_ptr<Impl> m_impl;
 };
 
 } // namespace win
@@ -53,42 +47,36 @@ private:
 namespace usbip
 {
 
-class USBIP_API UsbIds
+class UsbIds
 {
 public:
-	/**
-	 * @param content Buffer containing usb.ids data. Must outlive this UsbIds instance.
-	 */
-	explicit UsbIds(std::string_view content);
-	~UsbIds();
+        /**
+         * @param content Buffer containing usb.ids data. Must outlive this UsbIds instance.
+         */
+        USBIP_API explicit UsbIds(std::string_view content);
+        USBIP_API ~UsbIds();
 
-	UsbIds(const UsbIds&) = delete;
-	UsbIds& operator =(const UsbIds&) = delete;
+        UsbIds(const UsbIds&) = delete;
+        UsbIds& operator =(const UsbIds&) = delete;
 
-	UsbIds(UsbIds&& obj) noexcept : m_impl(obj.release()) {}
-	UsbIds& operator =(UsbIds&& obj) noexcept;
+        USBIP_API UsbIds(UsbIds&& obj) noexcept;
+        USBIP_API UsbIds& operator =(UsbIds&& obj) noexcept;
 
-	explicit operator bool() const noexcept;
-	bool operator !() const noexcept;
+        USBIP_API explicit operator bool() const noexcept;
+        USBIP_API bool operator !() const noexcept;
 
-	/**
-	 * @param content Buffer containing usb.ids data. Must outlive this UsbIds instance.
-	 */
-	void load(std::string_view content);
+        /**
+         * @param content Buffer containing usb.ids data. Must outlive this UsbIds instance.
+         */
+        USBIP_API void load(std::string_view content);
 
-	std::pair<std::string_view, std::string_view> find_product(uint16_t vid, uint16_t pid) const noexcept;
+        USBIP_API std::pair<std::string_view, std::string_view> find_product(uint16_t vid, uint16_t pid) const noexcept;
 
-	std::tuple<std::string_view, std::string_view, std::string_view> 
-		find_class_subclass_proto(uint8_t class_id, uint8_t subclass_id, uint8_t prot_id) const noexcept;
+        USBIP_API std::tuple<std::string_view, std::string_view, std::string_view>
+                find_class_subclass_proto(uint8_t class_id, uint8_t subclass_id, uint8_t prot_id) const noexcept;
 private:
-	class Impl;
-	Impl *m_impl{}; // std::unique_ptr is not compatible with __declspec(dllexport) for the class
-
-	Impl *release() {
-		auto p = m_impl;
-		m_impl = nullptr;
-		return p;
-	}
+        class Impl;
+        std::unique_ptr<Impl> m_impl;
 };
 
 } // namespace usbip

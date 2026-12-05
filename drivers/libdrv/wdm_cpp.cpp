@@ -5,8 +5,8 @@
 #include "wdm_cpp.h"
 #include "utils.h"
 
-#include <wdm.h>
-
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
 wdm::object_reference::object_reference(_In_opt_ void *obj, _In_ bool defer_delete, _In_ bool add_ref) : 
 	m_obj(obj),
 	m_defer_delete(defer_delete)
@@ -16,6 +16,8 @@ wdm::object_reference::object_reference(_In_opt_ void *obj, _In_ bool defer_dele
 	}
 }
 
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
 wdm::object_reference::~object_reference()
 {
 	if (m_obj) {

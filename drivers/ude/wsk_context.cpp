@@ -57,7 +57,7 @@ void *allocate_function_ex(
         ctx->mdl_hdr = Mdl(&ctx->hdr, sizeof(ctx->hdr));
 
         auto st = ctx->mdl_hdr.prepare_nonpaged();
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "mdl_hdr %!STATUS!", st);
                 free_function_ex(ctx, list);
                 return nullptr;
@@ -88,7 +88,7 @@ auto alloc_wsk_context(_In_ ULONG NumberOfPackets)
         }
 
         auto st = prepare_isoc(*ctx, NumberOfPackets);
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "prepare_isoc(NumberOfPackets %lu) %!STATUS!", NumberOfPackets, st);
                 free_function_ex(ctx, &g_lookaside);
                 ctx = nullptr;
@@ -194,7 +194,7 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS usbip::alloc_mdl_buf_tail(_Inout_ wsk_context &ctx, _In_ ULONG length)
 {
         auto st = alloc_buf_tail(ctx.buf_tail, length);
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 return st;
         }
 
@@ -242,7 +242,7 @@ NTSTATUS usbip::prepare_isoc(_Inout_ wsk_context &ctx, _In_ ULONG NumberOfPacket
         if (ctx.mdl_isoc.size() != isoc_len) {
                 ctx.mdl_isoc = Mdl(ctx.isoc, isoc_len);
                 auto st = ctx.mdl_isoc.prepare_nonpaged();
-                if (NT_ERROR(st)) {
+                if (!NT_SUCCESS(st)) {
                         return st;
                 }
                 NT_ASSERT(number_of_packets(ctx) == NumberOfPackets);

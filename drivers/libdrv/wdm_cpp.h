@@ -4,8 +4,7 @@
 
 #pragma once
 
-#include <sal.h>
-#include <kernelspecs.h>
+#include <wdm.h>
 
 namespace wdm
 {
@@ -17,12 +16,12 @@ public:
 
 	_IRQL_requires_same_
 	_IRQL_requires_max_(DISPATCH_LEVEL)
-	object_reference(_In_opt_ void *obj, _In_ bool add_ref = true) :
+	explicit object_reference(_In_opt_ void *obj, _In_ bool add_ref = true) :
 		object_reference(obj, false, add_ref) {}
 
 	_IRQL_requires_same_
 	_IRQL_requires_max_(DISPATCH_LEVEL)
-	object_reference(_In_opt_ void *obj, _In_ bool defer_delete, _In_ bool add_ref);
+	explicit object_reference(_In_opt_ void *obj, _In_ bool defer_delete, _In_ bool add_ref);
 
 	_IRQL_requires_same_
 	_IRQL_requires_max_(DISPATCH_LEVEL)
@@ -92,7 +91,7 @@ template<typename T>
 class object_ref : public object_reference
 {
 public:
-	using object_reference::object_reference;
+	constexpr object_ref() = default;
 
 	_IRQL_requires_same_
 	_IRQL_requires_max_(DISPATCH_LEVEL)
@@ -107,6 +106,20 @@ public:
 	constexpr T* get(this auto&& self) { return self.object_reference::template get<T>(); }
 	constexpr T* operator ->(this auto&& self) { auto p = self.get(); NT_ASSERT(p); return p; }
 	constexpr T& operator *(this auto&& self) { auto p = self.get(); NT_ASSERT(p); return *p; }
+
+	_IRQL_requires_same_
+	_IRQL_requires_max_(DISPATCH_LEVEL)
+	void reset(_In_opt_ T *obj = nullptr, _In_ bool add_ref = true)
+        {
+                object_reference::reset(obj, add_ref);
+        }
+
+	_IRQL_requires_same_
+	_IRQL_requires_max_(DISPATCH_LEVEL)
+	void reset(_In_opt_ T *obj, _In_ bool defer_delete, _In_ bool add_ref)
+        {
+                object_reference::reset(obj, defer_delete, add_ref);
+        }
 
 	_IRQL_requires_same_
 	_IRQL_requires_max_(DISPATCH_LEVEL)

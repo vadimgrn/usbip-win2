@@ -32,9 +32,12 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 const char *select_interface_str(
 	_Out_writes_bytes_(len) char *buf, _In_ size_t len, _In_ const _URB_SELECT_INTERFACE &iface);
 
+_Must_inspect_result_
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-_URB_SELECT_CONFIGURATION *clone(
-	_Out_ ULONG &size, _In_ const _URB_SELECT_CONFIGURATION &src, _In_ POOL_TYPE pool_type, _In_ ULONG pooltag);
+NTSTATUS clone(
+	_Out_ _URB_SELECT_CONFIGURATION *&dst,
+        _In_ const _URB_SELECT_CONFIGURATION &src,
+        _In_ POOL_TYPE pool_type, _In_ ULONG pooltag);
 
 } // namespace libdrv

@@ -248,6 +248,7 @@
   <ItemGroup>
     <ClInclude Include="..\..\include\usbip\ch9.h" />
     <ClInclude Include="..\..\include\usbip\consts.h" />
+    <ClInclude Include="..\..\include\usbip\hex.h" />
     <ClInclude Include="..\..\include\usbip\offsetof_ex.h" />
     <ClInclude Include="..\..\include\usbip\proto.h" />
     <ClInclude Include="..\..\userspace\libusbip\generic_handle_ex.h" />
@@ -262,6 +263,7 @@
     <ClInclude Include="utils.h" />
     <ClInclude Include="wdm_cpp.h" />
     <ClInclude Include="remove_lock.h" />
+    <ClInclude Include="rundown.h" />
     <ClInclude Include="select.h" />
     <ClInclude Include="unique_ptr.h" />
     <ClInclude Include="urb_ptr.h" />

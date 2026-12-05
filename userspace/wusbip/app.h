@@ -13,6 +13,7 @@ public:
 
         bool OnInit() override;
         void write_appearance(_In_ int val);
+        void delete_appearance();
 
 private:
         static inline auto &m_appearance = L"Appearance";

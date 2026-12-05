@@ -66,38 +66,38 @@
   </ImportGroup>
   <PropertyGroup Label="UserMacros" />
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
-    <NMakeBuildCommandLine>"$(InnoSetupCompiler)" /DSolutionDir=$(SolutionDir) /DPlatform=$(Platform) /DConfiguration=$(Configuration) /DExePath="$(SolutionDir)$(Platform)\$(Configuration)\usbip.exe" /DGuiExePath="$(SolutionDir)$(Platform)\$(Configuration)\wusbip.exe" /DVCToolsRedistInstallDir="$(VCToolsRedistInstallDir)" setup.iss</NMakeBuildCommandLine>
+    <NMakeBuildCommandLine>"$(InnoSetupCompiler)" /DSolutionDir="$(SolutionDir)" /DPlatform=$(Platform) /DConfiguration=$(Configuration) /DExePath="$(SolutionDir)$(Platform)\$(Configuration)\usbip.exe" /DGuiExePath="$(SolutionDir)$(Platform)\$(Configuration)\wusbip.exe" /DVCToolsRedistInstallDir="$(VCToolsRedistInstallDir)" setup.iss</NMakeBuildCommandLine>
     <NMakeOutput>
     </NMakeOutput>
-    <NMakeReBuildCommandLine>"$(InnoSetupCompiler)" /DSolutionDir=$(SolutionDir) /DPlatform=$(Platform) /DConfiguration=$(Configuration) /DExePath="$(SolutionDir)$(Platform)\$(Configuration)\usbip.exe" /DGuiExePath="$(SolutionDir)$(Platform)\$(Configuration)\wusbip.exe" /DVCToolsRedistInstallDir="$(VCToolsRedistInstallDir)" setup.iss</NMakeReBuildCommandLine>
+    <NMakeReBuildCommandLine>"$(InnoSetupCompiler)" /DSolutionDir="$(SolutionDir)" /DPlatform=$(Platform) /DConfiguration=$(Configuration) /DExePath="$(SolutionDir)$(Platform)\$(Configuration)\usbip.exe" /DGuiExePath="$(SolutionDir)$(Platform)\$(Configuration)\wusbip.exe" /DVCToolsRedistInstallDir="$(VCToolsRedistInstallDir)" setup.iss</NMakeReBuildCommandLine>
     <NMakePreprocessorDefinitions>_DEBUG;$(NMakePreprocessorDefinitions)</NMakePreprocessorDefinitions>
     <IntDir>$(Platform)\$(Configuration)\</IntDir>
-    <NMakeCleanCommandLine>del /F /Q $(SolutionDir)$(Platform)\$(Configuration)\USBip-*-$(Configuration).exe</NMakeCleanCommandLine>
+    <NMakeCleanCommandLine>del /F /Q "$(SolutionDir)$(Platform)\$(Configuration)\USBip-*-$(Configuration).exe"</NMakeCleanCommandLine>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|ARM64'">
-    <NMakeBuildCommandLine>"$(InnoSetupCompiler)" /DSolutionDir=$(SolutionDir) /DPlatform=$(Platform) /DConfiguration=$(Configuration) /DExePath="$(SolutionDir)$(Platform)\$(Configuration)\usbip.exe" /DGuiExePath="$(SolutionDir)$(Platform)\$(Configuration)\wusbip.exe" /DVCToolsRedistInstallDir="$(VCToolsRedistInstallDir)" setup.iss</NMakeBuildCommandLine>
+    <NMakeBuildCommandLine>"$(InnoSetupCompiler)" /DSolutionDir="$(SolutionDir)" /DPlatform=$(Platform) /DConfiguration=$(Configuration) /DExePath="$(SolutionDir)$(Platform)\$(Configuration)\usbip.exe" /DGuiExePath="$(SolutionDir)$(Platform)\$(Configuration)\wusbip.exe" /DVCToolsRedistInstallDir="$(VCToolsRedistInstallDir)" setup.iss</NMakeBuildCommandLine>
     <NMakeOutput />
-    <NMakeReBuildCommandLine>"$(InnoSetupCompiler)" /DSolutionDir=$(SolutionDir) /DPlatform=$(Platform) /DConfiguration=$(Configuration) /DExePath="$(SolutionDir)$(Platform)\$(Configuration)\usbip.exe" /DGuiExePath="$(SolutionDir)$(Platform)\$(Configuration)\wusbip.exe" /DVCToolsRedistInstallDir="$(VCToolsRedistInstallDir)" setup.iss</NMakeReBuildCommandLine>
+    <NMakeReBuildCommandLine>"$(InnoSetupCompiler)" /DSolutionDir="$(SolutionDir)" /DPlatform=$(Platform) /DConfiguration=$(Configuration) /DExePath="$(SolutionDir)$(Platform)\$(Configuration)\usbip.exe" /DGuiExePath="$(SolutionDir)$(Platform)\$(Configuration)\wusbip.exe" /DVCToolsRedistInstallDir="$(VCToolsRedistInstallDir)" setup.iss</NMakeReBuildCommandLine>
     <NMakePreprocessorDefinitions>_DEBUG;$(NMakePreprocessorDefinitions)</NMakePreprocessorDefinitions>
     <IntDir>$(Platform)\$(Configuration)\</IntDir>
-    <NMakeCleanCommandLine>del /F /Q $(SolutionDir)$(Platform)\$(Configuration)\USBip-*-$(Configuration).exe</NMakeCleanCommandLine>
+    <NMakeCleanCommandLine>del /F /Q "$(SolutionDir)$(Platform)\$(Configuration)\USBip-*-$(Configuration).exe"</NMakeCleanCommandLine>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
-    <NMakeBuildCommandLine>"$(InnoSetupCompiler)" /DSolutionDir=$(SolutionDir) /DPlatform=$(Platform) /DConfiguration=$(Configuration) /DExePath="$(SolutionDir)$(Platform)\$(Configuration)\usbip.exe" /DGuiExePath="$(SolutionDir)$(Platform)\$(Configuration)\wusbip.exe" /DVCToolsRedistInstallDir="$(VCToolsRedistInstallDir)" setup.iss</NMakeBuildCommandLine>
+    <NMakeBuildCommandLine>"$(InnoSetupCompiler)" /DSolutionDir="$(SolutionDir)" /DPlatform=$(Platform) /DConfiguration=$(Configuration) /DExePath="$(SolutionDir)$(Platform)\$(Configuration)\usbip.exe" /DGuiExePath="$(SolutionDir)$(Platform)\$(Configuration)\wusbip.exe" /DVCToolsRedistInstallDir="$(VCToolsRedistInstallDir)" setup.iss</NMakeBuildCommandLine>
     <NMakeOutput>
     </NMakeOutput>
-    <NMakeReBuildCommandLine>"$(InnoSetupCompiler)" /DSolutionDir=$(SolutionDir) /DPlatform=$(Platform) /DConfiguration=$(Configuration) /DExePath="$(SolutionDir)$(Platform)\$(Configuration)\usbip.exe" /DGuiExePath="$(SolutionDir)$(Platform)\$(Configuration)\wusbip.exe" /DVCToolsRedistInstallDir="$(VCToolsRedistInstallDir)" setup.iss</NMakeReBuildCommandLine>
+    <NMakeReBuildCommandLine>"$(InnoSetupCompiler)" /DSolutionDir="$(SolutionDir)" /DPlatform=$(Platform) /DConfiguration=$(Configuration) /DExePath="$(SolutionDir)$(Platform)\$(Configuration)\usbip.exe" /DGuiExePath="$(SolutionDir)$(Platform)\$(Configuration)\wusbip.exe" /DVCToolsRedistInstallDir="$(VCToolsRedistInstallDir)" setup.iss</NMakeReBuildCommandLine>
     <NMakePreprocessorDefinitions>NDEBUG;$(NMakePreprocessorDefinitions)</NMakePreprocessorDefinitions>
     <IntDir>$(Platform)\$(Configuration)\</IntDir>
-    <NMakeCleanCommandLine>del /F /Q $(SolutionDir)$(Platform)\$(Configuration)\USBip-*-$(Configuration).exe</NMakeCleanCommandLine>
+    <NMakeCleanCommandLine>del /F /Q "$(SolutionDir)$(Platform)\$(Configuration)\USBip-*-$(Configuration).exe"</NMakeCleanCommandLine>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'">
-    <NMakeBuildCommandLine>"$(InnoSetupCompiler)" /DSolutionDir=$(SolutionDir) /DPlatform=$(Platform) /DConfiguration=$(Configuration) /DExePath="$(SolutionDir)$(Platform)\$(Configuration)\usbip.exe" /DGuiExePath="$(SolutionDir)$(Platform)\$(Configuration)\wusbip.exe" /DVCToolsRedistInstallDir="$(VCToolsRedistInstallDir)" setup.iss</NMakeBuildCommandLine>
+    <NMakeBuildCommandLine>"$(InnoSetupCompiler)" /DSolutionDir="$(SolutionDir)" /DPlatform=$(Platform) /DConfiguration=$(Configuration) /DExePath="$(SolutionDir)$(Platform)\$(Configuration)\usbip.exe" /DGuiExePath="$(SolutionDir)$(Platform)\$(Configuration)\wusbip.exe" /DVCToolsRedistInstallDir="$(VCToolsRedistInstallDir)" setup.iss</NMakeBuildCommandLine>
     <NMakeOutput />
-    <NMakeReBuildCommandLine>"$(InnoSetupCompiler)" /DSolutionDir=$(SolutionDir) /DPlatform=$(Platform) /DConfiguration=$(Configuration) /DExePath="$(SolutionDir)$(Platform)\$(Configuration)\usbip.exe" /DGuiExePath="$(SolutionDir)$(Platform)\$(Configuration)\wusbip.exe" /DVCToolsRedistInstallDir="$(VCToolsRedistInstallDir)" setup.iss</NMakeReBuildCommandLine>
+    <NMakeReBuildCommandLine>"$(InnoSetupCompiler)" /DSolutionDir="$(SolutionDir)" /DPlatform=$(Platform) /DConfiguration=$(Configuration) /DExePath="$(SolutionDir)$(Platform)\$(Configuration)\usbip.exe" /DGuiExePath="$(SolutionDir)$(Platform)\$(Configuration)\wusbip.exe" /DVCToolsRedistInstallDir="$(VCToolsRedistInstallDir)" setup.iss</NMakeReBuildCommandLine>
     <NMakePreprocessorDefinitions>NDEBUG;$(NMakePreprocessorDefinitions)</NMakePreprocessorDefinitions>
     <IntDir>$(Platform)\$(Configuration)\</IntDir>
-    <NMakeCleanCommandLine>del /F /Q $(SolutionDir)$(Platform)\$(Configuration)\USBip-*-$(Configuration).exe</NMakeCleanCommandLine>
+    <NMakeCleanCommandLine>del /F /Q "$(SolutionDir)$(Platform)\$(Configuration)\USBip-*-$(Configuration).exe"</NMakeCleanCommandLine>
   </PropertyGroup>
   <ItemDefinitionGroup>
   </ItemDefinitionGroup>
@@ -112,6 +112,10 @@
     </ProjectReference>
     <ProjectReference Include="..\devnode\devnode.vcxproj">
       <Project>{7a610672-f2ef-4048-883a-41195d0977dc}</Project>
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+    </ProjectReference>
+    <ProjectReference Include="..\resources\resources.vcxproj">
+      <Project>{ef113e88-152a-4eb5-811c-1d499c3248a0}</Project>
       <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
     </ProjectReference>
     <ProjectReference Include="..\usbip\usbip.vcxproj">

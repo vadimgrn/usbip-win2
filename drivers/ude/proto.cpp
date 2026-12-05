@@ -72,9 +72,10 @@ NTSTATUS usbip::set_cmd_submit_usbip_header(
 
 	TransferFlags = fix_transfer_flags(TransferFlags, dir_out);
 
+	hdr = {};
 	hdr.command = CMD_SUBMIT;
 	hdr.seqnum = next_seqnum(dev, !dir_out);
-	hdr.devid = dev.devid();
+	hdr.devid = dev.attributes().hw.devid;
 	hdr.direction = dir_out ? direction::out : direction::in;
 	hdr.ep = usb_endpoint_num(epd);
 
@@ -84,7 +85,6 @@ NTSTATUS usbip::set_cmd_submit_usbip_header(
 	r.start_frame = 0;
 	r.number_of_packets = number_of_packets_non_isoch;
 	r.interval = epd.bInterval;
-	RtlZeroMemory(r.setup, sizeof(r.setup));
 
 	return STATUS_SUCCESS;
 }
@@ -94,8 +94,9 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 void usbip::set_cmd_unlink_usbip_header(
 	_Out_ header &hdr, _Inout_ device_ctx &dev, _In_ seqnum_t seqnum_unlink)
 {
+	hdr = {};
 	hdr.command = CMD_UNLINK;
-	hdr.devid = dev.devid();
+	hdr.devid = dev.attributes().hw.devid;
 	hdr.direction = direction::out;
 	hdr.seqnum = next_seqnum(dev, hdr.direction);
 	hdr.ep = 0;

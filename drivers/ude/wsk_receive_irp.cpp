@@ -101,20 +101,36 @@ PAGED auto prepare_wsk_mdl(_Inout_ MDL* &mdl, _Inout_ wsk_context &ctx)
 	PAGED_CODE();
         NT_ASSERT(!mdl);
 
+        auto purb = try_get_urb(ctx.request); // only IOCTL_INTERNAL_USB_SUBMIT_URB has payload
+        if (!purb) {
+                Trace(TRACE_LEVEL_ERROR, "req %04x has no URB", ptr04x(ctx.request));
+                return STATUS_INVALID_PARAMETER;
+        }
+        auto &urb = *purb;
+
         auto &ret = get_ret_submit(ctx.hdr);
 
-        auto st = prepare_isoc(ctx, ret.number_of_packets); // sets ctx.is_isoc
-        if (NT_ERROR(st)) {
-                return st;
+        if (is_isoch(urb)) {
+                if (auto n = urb.UrbIsochronousTransfer.NumberOfPackets;
+                    static_cast<ULONG>(ret.number_of_packets) != n) {
+                        Trace(TRACE_LEVEL_ERROR, "number_of_packets %d != NumberOfPackets %lu", ret.number_of_packets, n);
+                        return STATUS_INVALID_PARAMETER;
+                }
+        } else if (ret.number_of_packets) {
+                Trace(TRACE_LEVEL_ERROR, "non-isoch URB with number_of_packets %d", ret.number_of_packets);
+                return STATUS_INVALID_PARAMETER;
         }
 
-        auto &urb = get_urb(ctx.request); // only IOCTL_INTERNAL_USB_SUBMIT_URB has payload
+        auto st = prepare_isoc(ctx, ret.number_of_packets); // sets ctx.is_isoc
+        if (!NT_SUCCESS(st)) {
+                return st;
+        }
 
         ULONG TransferBufferLength{};
         UCHAR *buf{};
         st = UdecxUrbRetrieveBuffer(ctx.request, &buf, &TransferBufferLength); // URB must have transfer buffer
 
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "UdecxUrbRetrieveBuffer(%s) %!STATUS!", urb_function_str(urb.UrbHeader.Function), st);
                 return st;
         }
@@ -144,17 +160,21 @@ PAGED auto prepare_wsk_mdl(_Inout_ MDL* &mdl, _Inout_ wsk_context &ctx)
 		NT_ASSERT(!ctx.mdl_buf);
 	} else {
                 st = make_transfer_buffer_mdl(ctx.mdl_buf, ret.actual_length, IoWriteAccess, urb);
-                if (NT_ERROR(st)) {
+                if (!NT_SUCCESS(st)) {
 		        Trace(TRACE_LEVEL_ERROR, "make_transfer_buffer_mdl %!STATUS!", st);
 		        return st;
                 }
 
                 if (auto len = size(ctx.mdl_buf); len < ret.actual_length) {
+                        if (ctx.is_isoc) {
+                                Trace(TRACE_LEVEL_ERROR, "isoch MDL size %Iu < actual_length %d", len, ret.actual_length);
+                                return STATUS_INVALID_BUFFER_SIZE;
+                        }
 
                         auto gap = static_cast<ULONG>(ret.actual_length - len);
 
                         st = alloc_mdl_buf_tail(ctx, gap);
-                        if (NT_ERROR(st)) {
+                        if (!NT_SUCCESS(st)) {
                                 return st;
                         }
 
@@ -193,20 +213,36 @@ _IRQL_requires_(PASSIVE_LEVEL)
 PAGED auto drain_payload(_Inout_ wsk_context &ctx, _In_ size_t length)
 {
 	PAGED_CODE();
+	NT_ASSERT(length);
 
-	if (auto len = static_cast<ULONG>(length); len != length) {
-		Trace(TRACE_LEVEL_ERROR, "Buffer size truncation: ULONG(%lu) != size_t(%Iu)", len, length);
-		return STATUS_INVALID_PARAMETER;
+	enum : size_t { MAX_CHUNK = 64*1024 };
+	auto buf_len = static_cast<ULONG>(min(length, MAX_CHUNK));
+
+	unique_ptr payload;
+	Mdl mdl;
+
+	auto st = make_mdl(mdl, payload, buf_len);
+	if (!NT_SUCCESS(st)) {
+		return st;
 	}
 
-        unique_ptr payload;
-        auto st = make_mdl(ctx.mdl_buf, payload, static_cast<ULONG>(length));
-        if (NT_ERROR(st)) {
-                return st;
-        }
+	while (length) {
+		auto chunk = static_cast<ULONG>(min(length, MAX_CHUNK));
 
-	WSK_BUF buf{ .Mdl = ctx.mdl_buf.get(), .Length = length };
-	return receive(ctx, buf);
+                WSK_BUF buf {
+                        .Mdl = mdl.get(),
+                        .Length = chunk
+                };
+
+		st = receive(ctx, buf);
+		if (!NT_SUCCESS(st)) {
+			break;
+		}
+
+                length -= chunk;
+	}
+
+	return st;
 }
 
 _IRQL_requires_same_
@@ -217,13 +253,15 @@ PAGED auto recv_payload(_Inout_ wsk_context &ctx, _In_ size_t length)
         WSK_BUF buf{ .Length = length };
 
         auto st = prepare_wsk_mdl(buf.Mdl, ctx);
-        if (NT_ERROR(st)) {
+        if (NT_SUCCESS(st)) {
+                st = receive(ctx, buf);
+        } else {
                 Trace(TRACE_LEVEL_ERROR, "prepare_wsk_mdl %!STATUS!", st);
-                return st;
         }
 
-        st = receive(ctx, buf);
+        ctx.mdl_buf.reset();
         ctx.clear_mdl_next();
+
         return st;
 }
 
@@ -233,10 +271,14 @@ PAGED auto recv_usbip_header(_Inout_ wsk_context &ctx)
 {
 	PAGED_CODE();
 
+	ctx.is_isoc = false;
 	ctx.mdl_buf.reset();
 	ctx.clear_mdl_next();
 
-	WSK_BUF buf{ .Mdl = ctx.mdl_hdr.get(), .Length = sizeof(ctx.hdr) };
+	WSK_BUF buf {
+                .Mdl = ctx.mdl_hdr.get(),
+                .Length = sizeof(ctx.hdr)
+        };
 
         auto st = receive(ctx, buf);
 	if (!NT_SUCCESS(st)) {
@@ -321,7 +363,7 @@ PAGED NTSTATUS usbip::start_receive_data_irp(_In_ UDECXUSBDEVICE device)
 
         HANDLE handle{};
         auto st = PsCreateSystemThread(&handle, access, nullptr, nullptr, nullptr, recv_thread_function, device);
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "PsCreateSystemThread %!STATUS!", st);
                 return st;
         }

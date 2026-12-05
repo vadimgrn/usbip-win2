@@ -31,19 +31,19 @@ auto try_catch(_In_ const char *function, F &&func)
 } // namespace
 
 
-wxPersistentMainFrame::wxPersistentMainFrame(_In_ MainFrame *frame) : 
+wxPersistentMainFrame::wxPersistentMainFrame(_In_ MainFrame *frame) :
         wxPersistentTLW(frame) {}
 
-MainFrame* wxPersistentMainFrame::Get() const 
-{ 
-        return static_cast<MainFrame*>(wxPersistentTLW::Get()); 
+MainFrame* wxPersistentMainFrame::Get() const
+{
+        return static_cast<MainFrame*>(wxPersistentTLW::Get());
 }
 
 void wxPersistentMainFrame::Save() const
 {
         wxPersistentTLW::Save();
         auto &frame = *Get();
-                
+
         SaveValue(m_start_in_tray, frame.m_start_in_tray);
         SaveValue(m_close_to_tray, frame.m_close_to_tray);
 
@@ -55,13 +55,14 @@ void wxPersistentMainFrame::Save() const
                 SaveValue(m_port, ctl->GetValue());
         }
 
-        if (auto fr = frame.m_log->GetFrame()) {
-                SaveValue(m_show_log_window, fr->IsShown());
-        }
-
         if (auto log = frame.m_log) {
+                if (auto fr = log->GetFrame()) {
+                        SaveValue(m_show_log_window, fr->IsShown());
+                }
                 SaveValue(m_log_verbose, log->GetLogLevel() == VERBOSE_LOGLEVEL);
-                SaveValue(m_log_font_size, log->get_font_size());
+                if (auto pt = log->get_font_size(); pt > 0) {
+                        SaveValue(m_log_font_size, pt);
+                }
         }
 
         if (auto tb = frame.m_auiToolBar) {
@@ -78,7 +79,7 @@ void wxPersistentMainFrame::Save() const
 
 bool wxPersistentMainFrame::Restore()
 {
-        return  wxPersistentTLW::Restore() && 
+        return  wxPersistentTLW::Restore() &&
                 try_catch(__func__, [this] { do_restore(); } );
 }
 
@@ -112,7 +113,7 @@ void wxPersistentMainFrame::do_restore()
                 frame.m_log->SetLogLevel(lvl);
         }
 
-        if (int pt{}; RestoreValue(m_log_font_size, &pt)) {
+        if (int pt{}; RestoreValue(m_log_font_size, &pt) && pt > 0) {
                 frame.m_log->set_font_size(pt);
         }
 
@@ -124,7 +125,7 @@ void wxPersistentMainFrame::do_restore()
                 frame.set_view_zebra(ok);
         }
 
-        if (int pt{}; RestoreValue(m_tree_font_size, &pt)) {
+        if (int pt{}; RestoreValue(m_tree_font_size, &pt) && pt > 0) {
                 set_font_size(frame.m_treeListCtrl, pt);
         }
 

@@ -14,8 +14,13 @@ PAGED NTSTATUS libdrv::unicode_to_utf8(_Inout_ UTF8_STRING &dst, _In_ const UNIC
 {
         PAGED_CODE();
 
+        auto st = RtlUnicodeStringValidate(&src);
+        if (!NT_SUCCESS(st)) {
+                return st;
+        }
+
         ULONG actual{};
-        auto st = RtlUnicodeToUTF8N(dst.Buffer, dst.MaximumLength, &actual, src.Buffer, src.Length);
+        st = RtlUnicodeToUTF8N(dst.Buffer, dst.MaximumLength, &actual, src.Buffer, src.Length);
 
         if (actual > UNICODE_STRING_MAX_BYTES) [[unlikely]] {
                 dst.Length = 0;
@@ -53,7 +58,7 @@ PAGED NTSTATUS libdrv::unicode_to_utf8(_Out_writes_bytes_opt_(maxlen) char *utf8
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED NTSTATUS libdrv::utf8_to_unicode(
-        _Out_ UNICODE_STRING &dst, _In_ const UTF8_STRING &src, _In_ POOL_TYPE pooltype, _In_ ULONG pooltag)
+        _Inout_ UNICODE_STRING &dst, _In_ const UTF8_STRING &src, _In_ POOL_TYPE pooltype, _In_ ULONG pooltag)
 {
         PAGED_CODE();
 
@@ -61,12 +66,21 @@ PAGED NTSTATUS libdrv::utf8_to_unicode(
                 return STATUS_ALREADY_INITIALIZED;
         }
 
+        dst = {};
+
+        if (!src.Length) {
+                return STATUS_SUCCESS;
+        }
+
         ULONG actual;
-        if (auto st = RtlUTF8ToUnicodeN(nullptr, 0, &actual, src.Buffer, src.Length); NT_ERROR(st)) {
+        auto st = RtlUTF8ToUnicodeN(nullptr, 0, &actual, src.Buffer, src.Length);
+        if (!NT_SUCCESS(st)) {
                 return st;
         }
 
-        if (actual > UNICODE_STRING_MAX_BYTES) {
+        if (!actual) {
+                return STATUS_SUCCESS;
+        } else if (actual > UNICODE_STRING_MAX_BYTES) {
                 return STATUS_BUFFER_TOO_SMALL;
         }
 
@@ -76,11 +90,11 @@ PAGED NTSTATUS libdrv::utf8_to_unicode(
         }
 
         dst.MaximumLength = static_cast<USHORT>(actual);
-        auto st = RtlUTF8ToUnicodeN(dst.Buffer, dst.MaximumLength, &actual, src.Buffer, src.Length);
+        st = RtlUTF8ToUnicodeN(dst.Buffer, dst.MaximumLength, &actual, src.Buffer, src.Length);
 
-        if (bool err = NT_ERROR(st); err || actual > UNICODE_STRING_MAX_BYTES) {
+        if (!(NT_SUCCESS(st) && actual <= UNICODE_STRING_MAX_BYTES)) {
                 FreeUnicodeString(dst, pooltag);
-                return err ? st : STATUS_BUFFER_TOO_SMALL;
+                return !NT_SUCCESS(st) ? st : STATUS_BUFFER_TOO_SMALL;
         }
 
         dst.Length = static_cast<USHORT>(actual);
@@ -94,14 +108,15 @@ PAGED NTSTATUS libdrv::utf8_to_unicode(
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED NTSTATUS libdrv::utf8_to_unicode(
-        _Out_ UNICODE_STRING &dst, _In_ const char *utf8, _In_ USHORT maxlen, 
+        _Inout_ UNICODE_STRING &dst, _In_ const char *utf8, _In_ USHORT maxlen, 
         _In_ POOL_TYPE pooltype, _In_ ULONG pooltag)
 {
         PAGED_CODE();
 
         size_t cb;
-        if (auto err = RtlStringCbLengthA(utf8, maxlen, &cb)) { 
-                return err;
+        auto st = RtlStringCbLengthA(utf8, maxlen, &cb);
+        if (!NT_SUCCESS(st)) { 
+                return st;
         }
 
         UTF8_STRING u8 {
@@ -129,11 +144,11 @@ PAGED int libdrv::strchr(_In_ const UNICODE_STRING &s, _In_ WCHAR ch)
 {
         PAGED_CODE();
 
-        if (!s.Buffer) {
+        if (!NT_SUCCESS(RtlUnicodeStringValidate(&s))) {
                 return -1;
         }
 
-        for (int i = 0; i < s.Length/sizeof(*s.Buffer); ++i) {
+        for (int i = 0; i < length_cch(s); ++i) {
                 if (s.Buffer[i] == ch) {
                         return i;
                 }
@@ -197,8 +212,20 @@ PAGED bool libdrv::equal(_In_ const UNICODE_STRING &u, _In_z_ const wchar_t *s, 
 {
         PAGED_CODE();
 
+        if (!NT_SUCCESS(RtlUnicodeStringValidate(&u))) {
+                return false;
+        }
+
         UNICODE_STRING u2;
         RtlInitUnicodeString(&u2, s);
 
         return RtlEqualUnicodeString(&u, &u2, case_insensitive);
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+bool libdrv::empty(_In_ const UNICODE_STRING &s)
+{
+        auto ok = NT_SUCCESS(RtlUnicodeStringValidate(&s)) && s.Length && *s.Buffer;
+        return !ok;
 }

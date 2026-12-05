@@ -5,7 +5,9 @@
 #include "wdf_cpp.h"
 #include "utils.h"
 
-wdf::ObjectRef::ObjectRef(WDFOBJECT handle, bool add_ref) :
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+wdf::ObjectRef::ObjectRef(_In_opt_ WDFOBJECT handle, _In_ bool add_ref) :
         m_handle(handle)
 {
         if (m_handle && add_ref) {
@@ -13,6 +15,8 @@ wdf::ObjectRef::ObjectRef(WDFOBJECT handle, bool add_ref) :
         }
 }
 
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
 wdf::ObjectRef::~ObjectRef()
 {
         if (m_handle) {
@@ -20,18 +24,24 @@ wdf::ObjectRef::~ObjectRef()
         }
 }
 
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
 auto wdf::ObjectRef::operator =(const ObjectRef &obj) -> ObjectRef&
 {
         reset(obj.m_handle);
         return *this;
 }
 
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
 auto wdf::ObjectRef::operator =(ObjectRef &&obj) -> ObjectRef&
 {
         ObjectRef(static_cast<ObjectRef&&>(obj)).swap(*this);
         return *this;
 }
 
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
 WDFOBJECT wdf::ObjectRef::release()
 {
         auto h = m_handle;
@@ -39,7 +49,9 @@ WDFOBJECT wdf::ObjectRef::release()
         return h;
 }
 
-void wdf::ObjectRef::reset(WDFOBJECT handle, bool add_ref)
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void wdf::ObjectRef::reset(_In_opt_ WDFOBJECT handle, _In_ bool add_ref)
 {
         if (handle == m_handle && !add_ref) [[unlikely]] {
                 return;
@@ -48,11 +60,14 @@ void wdf::ObjectRef::reset(WDFOBJECT handle, bool add_ref)
         ObjectRef(handle, add_ref).swap(*this);
 }
 
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
 void wdf::ObjectRef::swap(_Inout_ ObjectRef &r)
 {
         ::swap(m_handle, r.m_handle);
 }
 
+_IRQL_requires_same_
 _When_(timeout == NULL, _IRQL_requires_max_(PASSIVE_LEVEL))
 _When_(timeout != NULL && *timeout == 0, _IRQL_requires_max_(DISPATCH_LEVEL))
 _When_(timeout != NULL && *timeout != 0, _IRQL_requires_max_(PASSIVE_LEVEL))

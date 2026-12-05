@@ -9,9 +9,26 @@
 namespace libdrv
 {
 
-constexpr auto isdigit(wchar_t ch)
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+constexpr auto isdigit(_In_ wchar_t ch)
 {
         return ch <= L'9' && ch >= L'0';
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+constexpr wchar_t ascii_toupper(_In_ wchar_t ch)
+{
+        return ch >= L'a' && ch <= L'z' ? ch - L'a' + L'A' : ch;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+constexpr auto is_drive_letter(_In_ wchar_t ch)
+{
+        ch = ascii_toupper(ch);
+        return ch >= L'A' && ch <= L'Z';
 }
 
 _IRQL_requires_same_
@@ -25,21 +42,28 @@ PAGED NTSTATUS unicode_to_utf8(_Out_writes_bytes_opt_(maxlen) char *utf8, _In_ U
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED NTSTATUS utf8_to_unicode(
-        _Out_ UNICODE_STRING &dst, _In_ const UTF8_STRING &src, _In_ POOL_TYPE pooltype, _In_ ULONG pooltag);
+        _Inout_ UNICODE_STRING &dst, _In_ const UTF8_STRING &src, _In_ POOL_TYPE pooltype, _In_ ULONG pooltag);
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED NTSTATUS utf8_to_unicode(
-        _Out_ UNICODE_STRING &dst, _In_ const char *utf8, _In_ USHORT maxlen, 
+        _Inout_ UNICODE_STRING &dst, _In_ const char *utf8, _In_ USHORT maxlen, 
         _In_ POOL_TYPE pooltype, _In_ ULONG pooltag);
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 void FreeUnicodeString(_Inout_ UNICODE_STRING &s, _In_ ULONG pooltag);
 
-constexpr auto empty(_In_ const UNICODE_STRING &s)
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+bool empty(_In_ const UNICODE_STRING &s);
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+constexpr auto length_cch(_In_ const UNICODE_STRING &s)
 {
-        return !(s.Length && s.Buffer && *s.Buffer);
+        NT_ASSERT(!(s.Length % sizeof(*s.Buffer))); // NT_ASSERT(NT_SUCCESS(RtlUnicodeStringValidate(&s)));
+        return static_cast<USHORT>(s.Length/sizeof(*s.Buffer));
 }
 
 /**

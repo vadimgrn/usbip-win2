@@ -34,10 +34,10 @@ usbip2_filter.sys = 1
 [Generic_Inst.NT$ARCH$]
 CopyFiles = @usbip2_filter.sys
 
-[Generic_Inst.NT$ARCH$.Filters]  
+[Generic_Inst.NT$ARCH$.Filters]
 ; this directive is supported in Windows 10 version 1903 and later
 AddFilter = usbip2_filter,,usbip2_filter_Filter_Inst
-  
+
 [usbip2_filter_Filter_Inst]
 ; HKLM\SYSTEM\CurrentControlSet\Enum\USB\ROOT_HUB30\<DEVICE_ID>\Filters\*Upper
 FilterPosition = Upper
