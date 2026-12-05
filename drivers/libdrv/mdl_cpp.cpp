@@ -30,6 +30,11 @@ libdrv::Mdl::Mdl(_In_ MDL *SourceMdl, _In_ ULONG Offset, _In_ ULONG Length) : m_
                 return;
         }
 
+        if (!Length) {
+                NT_ASSERT(!"Length is zero");
+                return;
+        }
+
         if (static_cast<ULONG64>(Offset) + Length > MmGetMdlByteCount(SourceMdl)) {
                 NT_ASSERT(!"Offset/Length exceed SourceMdl size");
                 return;
@@ -100,6 +105,10 @@ NTSTATUS libdrv::Mdl::lock(_In_ LOCK_OPERATION Operation)
         NT_ASSERT(KeGetCurrentIrql() <= DISPATCH_LEVEL); // nonpageable buffers may be locked at DISPATCH_LEVEL
         NT_ASSERT(m_mdl);
 
+        if (partial() || nonpaged()) {
+                return STATUS_INVALID_PARAMETER;
+        }
+
         if (locked()) { 
                 return STATUS_ALREADY_COMPLETE;
         }
@@ -132,12 +141,12 @@ NTSTATUS libdrv::Mdl::prepare_nonpaged()
                 return STATUS_INSUFFICIENT_RESOURCES;
         }
 
-        if (nonpaged()) {
-                return STATUS_ALREADY_COMPLETE;
+        if (partial() || locked()) {
+                return STATUS_INVALID_PARAMETER;
         }
 
-        if (partial()) { // paged partial, calling BuildMdl is invalid
-                return STATUS_INVALID_PARAMETER;
+        if (nonpaged()) {
+                return STATUS_ALREADY_COMPLETE;
         }
 
         MmBuildMdlForNonPagedPool(m_mdl);

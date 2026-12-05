@@ -24,7 +24,7 @@ PAGED NTSTATUS usbip::send(_In_ SOCKET *sock, _In_ memory pool, _In_ void *data,
         Mdl mdl(data, len);
 
         auto st = pool == memory::nonpaged ? mdl.prepare_nonpaged() : mdl.prepare_paged(IoReadAccess);
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 return st;
         }
 
@@ -40,7 +40,7 @@ PAGED NTSTATUS usbip::recv(_In_ SOCKET *sock, _In_ memory pool, _Inout_ void *da
         Mdl mdl(data, len);
 
         auto st = pool == memory::nonpaged ? mdl.prepare_nonpaged() : mdl.prepare_paged(IoWriteAccess);
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 return st;
         }
 
@@ -56,7 +56,7 @@ PAGED USBIP_STATUS usbip::recv_op_common(_In_ SOCKET *sock, _In_ UINT16 expected
 
         op_common r{};
         auto st = recv(sock, memory::stack, &r, sizeof(r));
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "Receive %!STATUS!", st);
                 return st;
         }
@@ -149,7 +149,7 @@ NTSTATUS usbip::make_transfer_buffer_mdl(
         mdl = Mdl(r.TransferBuffer, mdl_size);
 
         auto st = mdl.prepare_paged(operation); // calls MmProbeAndLockPages
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 mdl.reset();
         }
         return st;
@@ -173,12 +173,12 @@ PAGED bool usbip::close_socket(_In_ SOCKET *sock)
         }
 
         auto st = disconnect(sock);
-        if (NT_ERROR(st)) { // close must be called anyway
+        if (!NT_SUCCESS(st)) { // close must be called anyway
                 Trace(TRACE_LEVEL_ERROR, "disconnect %!STATUS!", st);
         }
 
         st = close(sock);
-        if (NT_ERROR(st)) { // further calls must return STATUS_NOT_SUPPORTED
+        if (!NT_SUCCESS(st)) { // further calls must return STATUS_NOT_SUPPORTED
                 Trace(TRACE_LEVEL_ERROR, "close %!STATUS!", st);
                 return false;
         }

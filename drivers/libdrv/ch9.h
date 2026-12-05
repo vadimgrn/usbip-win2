@@ -92,14 +92,11 @@ constexpr USB_ENDPOINT_DESCRIPTOR EP0{ sizeof(EP0), USB_ENDPOINT_DESCRIPTOR_TYPE
 static_assert(usb_default_control_pipe(EP0));
 
 
-inline auto operator ==(_In_ const USB_COMMON_DESCRIPTOR &a, _In_ const USB_COMMON_DESCRIPTOR &b)
-{
-	return a.bLength == b.bLength && RtlEqualMemory(&a, &b, b.bLength);
-}
-
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
 inline auto operator ==(_In_ const USB_DEVICE_DESCRIPTOR &a, _In_ const USB_DEVICE_DESCRIPTOR &b)
 {
-	return reinterpret_cast<const USB_COMMON_DESCRIPTOR&>(a) == reinterpret_cast<const USB_COMMON_DESCRIPTOR&>(b);
+	return a.bLength == sizeof(a) && a.bLength == b.bLength && RtlEqualMemory(&a, &b, sizeof(a));
 }
 
 /*
@@ -107,14 +104,11 @@ inline auto operator ==(_In_ const USB_DEVICE_DESCRIPTOR &a, _In_ const USB_DEVI
  * subordinate interface, endpoint, and class descriptors). Both a and b must point
  * to contiguous buffers of at least wTotalLength bytes.
  */
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
 inline auto operator ==(_In_ const USB_CONFIGURATION_DESCRIPTOR &a, _In_ const USB_CONFIGURATION_DESCRIPTOR &b)
 {
-	return a.wTotalLength == b.wTotalLength && RtlEqualMemory(&a, &b, b.wTotalLength);
-}
-
-inline auto operator ==(_In_ const USB_ENDPOINT_DESCRIPTOR &a, _In_ const USB_ENDPOINT_DESCRIPTOR &b)
-{
-	return reinterpret_cast<const USB_COMMON_DESCRIPTOR&>(a) == reinterpret_cast<const USB_COMMON_DESCRIPTOR&>(b);
+	return a.wTotalLength >= sizeof(a) && a.wTotalLength == b.wTotalLength && RtlEqualMemory(&a, &b, b.wTotalLength);
 }
 
 } // namespace libdrv

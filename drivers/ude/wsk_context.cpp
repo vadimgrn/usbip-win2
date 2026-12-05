@@ -27,8 +27,8 @@ void free_function_ex(_In_ __drv_freesMem(Mem) void *Buffer, _Inout_ LOOKASIDE_L
 
         TraceWSK("%04x, isoc[%Iu]", ptr04x(ctx), ctx->isoc_alloc_cnt);
 
+        ctx->reset_mdl_buf();
         ctx->mdl_hdr.reset();
-        ctx->mdl_buf.reset();
         ctx->mdl_buf_tail.reset();
         ctx->mdl_isoc.reset();
         ctx->wsk_irp.reset();
@@ -57,7 +57,7 @@ void *allocate_function_ex(
         ctx->mdl_hdr = Mdl(&ctx->hdr, sizeof(ctx->hdr));
 
         auto st = ctx->mdl_hdr.prepare_nonpaged();
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "mdl_hdr %!STATUS!", st);
                 free_function_ex(ctx, list);
                 return nullptr;
@@ -88,7 +88,7 @@ auto alloc_wsk_context(_In_ ULONG NumberOfPackets)
         }
 
         auto st = prepare_isoc(*ctx, NumberOfPackets);
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "prepare_isoc(NumberOfPackets %lu) %!STATUS!", NumberOfPackets, st);
                 free_function_ex(ctx, &g_lookaside);
                 ctx = nullptr;
@@ -179,8 +179,7 @@ void usbip::free(_In_opt_ wsk_context *ctx, _In_ bool reuse_irp)
                 return;
         }
 
-        ctx->mdl_buf.reset();
-        ctx->clear_mdl_next();
+        ctx->reset_mdl_buf();
 
         if (reuse_irp) {
                 IoReuseIrp(ctx->wsk_irp.get(), STATUS_SUCCESS);
@@ -194,7 +193,7 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS usbip::alloc_mdl_buf_tail(_Inout_ wsk_context &ctx, _In_ ULONG length)
 {
         auto st = alloc_buf_tail(ctx.buf_tail, length);
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 return st;
         }
 
@@ -242,7 +241,7 @@ NTSTATUS usbip::prepare_isoc(_Inout_ wsk_context &ctx, _In_ ULONG NumberOfPacket
         if (ctx.mdl_isoc.size() != isoc_len) {
                 ctx.mdl_isoc = Mdl(ctx.isoc, isoc_len);
                 auto st = ctx.mdl_isoc.prepare_nonpaged();
-                if (NT_ERROR(st)) {
+                if (!NT_SUCCESS(st)) {
                         return st;
                 }
                 NT_ASSERT(number_of_packets(ctx) == NumberOfPackets);

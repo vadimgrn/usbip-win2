@@ -50,7 +50,7 @@ auto win::get_file_version() -> const FileVersion&
 }
 
 /*
- * Use for libusbip.dll errors only. 
+ * Use for libusbip.dll errors only.
  * @see wxSysErrorMsg
  */
 wxString usbip::get_last_error_msg(_In_ DWORD msg_id)
@@ -115,9 +115,9 @@ auto usbip::make_imported_device(
         return imported_device {
                 .config = {
                         .location = {
-                                .hostname = std::move(hostname), 
-                                .service = std::move(service), 
-                                .busid = dev.busid 
+                                .hostname = std::move(hostname),
+                                .service = std::move(service),
+                                .busid = dev.busid
                         },
                         .serial = {},
                 },
@@ -147,14 +147,20 @@ wxString usbip::make_server_url(_In_ const wxString &hostname, _In_ const wxStri
         return hostname + L':' + service;
 }
 
+/*
+ * All three bounds checks are required:
+ * - pos != wxString::npos prevents (npos + 1) from wrapping around to 0.
+ * - pos > 0 and pos + 1 < url.length() ensure non-empty hostname and service
+ *   (rejecting malformed inputs such as ":port", "host:", or ":").
+ */
 bool usbip::split_server_url(_In_ const wxString &url, _Inout_ wxString &hostname, _Inout_ wxString &service)
 {
         auto pos = url.find_last_of(L':');
-        auto found = pos != url.npos;
-        
+        auto found = pos != url.npos && pos > 0 && pos + 1 < url.length();
+
         if (found) {
                 hostname = url.substr(0, pos);
-                service = url.substr(++pos);
+                service = url.substr(pos + 1);
         }
 
         return found;

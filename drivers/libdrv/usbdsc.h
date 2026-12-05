@@ -85,20 +85,19 @@ bool is_valid(_In_ const USB_OS_STRING_DESCRIPTOR &d);
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-inline auto next(_In_ USB_COMMON_DESCRIPTOR *d)
-{
-	NT_ASSERT(d);
-	void *next = reinterpret_cast<char*>(d) + d->bLength;
-	return static_cast<USB_COMMON_DESCRIPTOR*>(next);
-}
-
-_IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
 inline auto next(_In_ const USB_COMMON_DESCRIPTOR *d)
 {
 	NT_ASSERT(d);
 	const void *next = reinterpret_cast<const char*>(d) + d->bLength;
 	return static_cast<const USB_COMMON_DESCRIPTOR*>(next);
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+inline auto next(_In_ USB_COMMON_DESCRIPTOR *d)
+{
+	return const_cast<USB_COMMON_DESCRIPTOR*>(
+                next(const_cast<const USB_COMMON_DESCRIPTOR*>(d)));
 }
 
 _IRQL_requires_same_

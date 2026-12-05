@@ -65,17 +65,25 @@ constexpr auto is_transfer_dir_out(_In_ const USB_DEFAULT_PIPE_SETUP_PACKET &r)
 }
 
 template<typename Transfer>
-inline auto& get_setup_packet(Transfer &r)
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+inline decltype(auto) get_setup_packet(_In_ const Transfer &r)
 {
-	return reinterpret_cast<USB_DEFAULT_PIPE_SETUP_PACKET&>(r.SetupPacket);
+        static_assert(sizeof(r.SetupPacket) == sizeof(USB_DEFAULT_PIPE_SETUP_PACKET));
+        return reinterpret_cast<const USB_DEFAULT_PIPE_SETUP_PACKET&>(r.SetupPacket);
 }
 
 template<typename Transfer>
-inline auto& get_setup_packet(const Transfer &r)
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+inline decltype(auto) get_setup_packet(_Inout_ Transfer &r)
 {
-	return reinterpret_cast<const USB_DEFAULT_PIPE_SETUP_PACKET&>(r.SetupPacket);
+        return const_cast<USB_DEFAULT_PIPE_SETUP_PACKET&>(
+                get_setup_packet(const_cast<const Transfer&>(r)));
 }
 
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
 inline bool operator == (
 	_In_ const USB_DEFAULT_PIPE_SETUP_PACKET &a, _In_ const USB_DEFAULT_PIPE_SETUP_PACKET &b)
 {
@@ -83,14 +91,18 @@ inline bool operator == (
 }
 
 template<typename Transfer>
-inline auto is_transfer_dir_in(const Transfer &r)
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+inline auto is_transfer_dir_in(_In_ const Transfer &r)
 {
 	auto &pkt = get_setup_packet(r);
 	return is_transfer_dir_in(pkt);
 }
 
 template<typename Transfer>
-inline auto is_transfer_dir_out(const Transfer &r)
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+inline auto is_transfer_dir_out(_In_ const Transfer &r)
 {
 	auto &pkt = get_setup_packet(r);
 	return is_transfer_dir_out(pkt);

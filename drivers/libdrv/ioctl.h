@@ -11,11 +11,15 @@
 namespace libdrv
 {
 
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
 inline auto& DeviceIoControlCode(_In_ _IO_STACK_LOCATION *stack)
 {
 	return stack->Parameters.DeviceIoControl.IoControlCode;
 }
 
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
 inline auto& DeviceIoControlCode(_In_ IRP *irp)
 {
 	auto stack = IoGetCurrentIrpStackLocation(irp);

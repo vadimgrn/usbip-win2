@@ -165,7 +165,7 @@ PAGED auto validate(_In_ const device_attributes &r)
 {
         PAGED_CODE();
 
-        if (empty(r.node_name) || empty(r.service_name) || empty(r.busid)) {
+        if (!(has_text(r.node_name) && has_text(r.service_name) && has_text(r.busid))) {
                 Trace(TRACE_LEVEL_ERROR, "missing required location attributes");
                 return STATUS_INVALID_PARAMETER;
         }
@@ -229,7 +229,7 @@ PAGED auto parse_token(_Inout_ device_attributes &r, _In_ const UNICODE_STRING &
         UNICODE_STRING key, val;
         split(key, val, token, L'=');
 
-        if (empty(key) || empty(val)) {
+        if (!(has_text(key) && has_text(val))) {
                 Trace(TRACE_LEVEL_ERROR, "malformed key-value token in '%!USTR!'", &token);
                 return STATUS_INVALID_PARAMETER;
         }
@@ -260,16 +260,16 @@ PAGED auto parse_device_str(_Out_ device_attributes &r, _In_ const UNICODE_STRIN
         PAGED_CODE();
         r = {};
 
-        if (empty(device_str)) {
+        if (!has_text(device_str)) {
                 return STATUS_INVALID_PARAMETER;
         }
 
-        for (auto tail = device_str; !empty(tail); ) {
+        for (auto tail = device_str; has_text(tail); ) {
 
                 UNICODE_STRING token;
                 split(token, tail, tail, L';');
 
-                if (empty(token)) {
+                if (!has_text(token)) {
                         continue;
                 }
 
@@ -898,7 +898,7 @@ PAGED NTSTATUS usbip::hash_location(_Inout_ ULONG &hash, _In_ const device_attri
         PAGED_CODE();
         hash = 0;
 
-        if (empty(r.node_name) || empty(r.service_name) || empty(r.busid)) {
+        if (!(has_text(r.node_name) && has_text(r.service_name) && has_text(r.busid))) {
                 return STATUS_INVALID_PARAMETER;
         }
 

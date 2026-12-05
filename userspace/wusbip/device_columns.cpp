@@ -15,8 +15,12 @@ namespace
 
 using namespace usbip;
 
-const auto recv_zero_copy = _("zero-copy");
-const auto recv_low_latency = _("low-latency");
+/*
+ * Canonical locale-independent strings persisted in wxConfig.
+ * UI display strings are translated lazily inside to_string(receive_mode).
+ */
+constexpr auto &recv_zero_copy = L"zero-copy";
+constexpr auto &recv_low_latency = L"low-latency";
 
 /*
  * @see get_cmp_key
@@ -35,7 +39,7 @@ auto make_cmp_key(_In_ const device_location &loc)
  * @param vendor_id  can be zero
  * @param product_id can be zero
  */
-void set_vendor_product(_Inout_ device_columns &dc, _In_ UINT16 vendor_id, _In_ UINT16 product_id) 
+void set_vendor_product(_Inout_ device_columns &dc, _In_ UINT16 vendor_id, _In_ UINT16 product_id)
 {
         auto [vendor, product] = get_ids().find_product(vendor_id, product_id);
 
@@ -43,7 +47,7 @@ void set_vendor_product(_Inout_ device_columns &dc, _In_ UINT16 vendor_id, _In_ 
                                     std::make_tuple(COL_PRODUCT, product_id, product) }) {
 
                 if (id) {
-                        dc[col] = str.empty() ? wxString::Format(L"%04x", id) : wxString::FromAscii(str.data(), str.size());
+                        dc[col] = str.empty() ? wxString::Format(L"%04x", id) : wxString::FromUTF8(str.data(), str.size());
                 }
         }
 }
@@ -59,21 +63,23 @@ bool usbip::is_empty(_In_ const imported_device &d) noexcept
         return !d.devid;
 }
 
-const wxString& usbip::to_string(_In_ receive_mode mode) noexcept
+const wxString& usbip::to_string(_In_ receive_mode mode)
+{
+        static const wxString zero_copy(_("zero-copy"));
+        static const wxString low_latency(_("low-latency"));
+
+        return mode == receive_mode::low_latency ? low_latency : zero_copy;
+}
+
+const wchar_t* usbip::to_config_string(_In_ receive_mode mode) noexcept
 {
         return mode == receive_mode::low_latency ? recv_low_latency : recv_zero_copy;
 }
 
-auto usbip::to_receive_mode(_In_ const wxString &mode) noexcept -> receive_mode
+auto usbip::to_receive_mode(_In_ const wxString &mode) -> receive_mode
 {
-        return mode == recv_low_latency ? receive_mode::low_latency : receive_mode::zero_copy;
-}
-
-void usbip::validate_receive_mode(_Inout_ wxString &mode)
-{
-        if (auto ok = mode == recv_zero_copy || mode == recv_low_latency; !ok) {
-                mode = recv_zero_copy;
-        }
+        return mode == recv_low_latency || mode == to_string(receive_mode::low_latency) ?
+                receive_mode::low_latency : receive_mode::zero_copy;
 }
 
 auto usbip::make_device_config(
@@ -86,8 +92,8 @@ auto usbip::make_device_config(
 
         return device_config {
                 .location {
-                        .hostname = hostname.utf8_string(), 
-                        .service = service.utf8_string(), 
+                        .hostname = hostname.utf8_string(),
+                        .service = service.utf8_string(),
                         .busid = busid.utf8_string()
                 },
                 .serial = serial.utf8_string(),
@@ -102,7 +108,7 @@ auto usbip::make_device_config(_In_ const device_columns &dc) -> device_config
 }
 
 auto usbip::make_device_columns(_In_ const imported_device &dev) ->
-        std::pair<device_columns, unsigned int> 
+        std::pair<device_columns, unsigned int>
 {
         auto res = std::make_pair(make_cmp_key(dev.config.location), 0U);
         auto& [dc, flags] = res;
@@ -123,7 +129,7 @@ auto usbip::make_device_columns(_In_ const imported_device &dev) ->
                 wxASSERT(!dev.port);
                 return res;
         }
-        
+
         dc[COL_DEVID] = wxString::Format(L"%08x", dev.devid);
         dc[COL_SPEED] = get_speed_str(dev.speed); // do not use _(), get_speed_val must return original value
 
@@ -139,7 +145,7 @@ auto usbip::make_device_columns(_In_ const imported_device &dev) ->
 }
 
 auto usbip::make_device_columns(_In_ const device_state &st) ->
-        std::pair<device_columns, unsigned int> 
+        std::pair<device_columns, unsigned int>
 {
         auto ret = make_device_columns(st.device);
         auto &[dc, flags] = ret;

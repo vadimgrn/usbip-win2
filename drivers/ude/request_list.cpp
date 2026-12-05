@@ -60,8 +60,32 @@ void remove_from_sent_list_locked(_Inout_ request_ctx &req)
 {
         if (in_sent_list(req)) {
                 RemoveEntryList(&req.entry);
-                req.entry = LIST_ENTRY{};
+                req.entry = {};
         }
+}
+
+/*
+ * requests_lock must be held.
+ * @return false if EvtRequestCancel already claimed the request (STATUS_CANCELLED)
+ */
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+bool unmark_cancelable_locked(_Inout_ device_ctx &dev, _Inout_ request_ctx &req)
+{
+        if (!req.cancelable) {
+                return true;
+        }
+
+        auto st = WdfRequestUnmarkCancelable(get_handle(&req));
+        req.cancelable = false;
+        --dev.cancelable_requests;
+
+        if (st == STATUS_CANCELLED) {
+                return false;
+        }
+
+        NT_ASSERT(st == STATUS_SUCCESS);
+        return true;
 }
 
 /*
@@ -145,7 +169,7 @@ void request_completion_dpc(_In_ WDFDPC dpc)
                         }
 
                         auto entry = RemoveHeadList(head);
-                        *entry = LIST_ENTRY{};
+                        *entry = {};
 
                         auto &req = *CONTAINING_RECORD(entry, request_ctx, completion_entry);
                         NT_ASSERT(!in_sent_list(req));
@@ -200,7 +224,7 @@ PAGED NTSTATUS usbip::device::create_request_completion_dpc(_In_ UDECXUSBDEVICE 
         attr.ParentObject = device;
 
         auto st = WdfDpcCreate(&cfg, &attr, &dev.request_completion_dpc);
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "WdfDpcCreate %!STATUS!", st);
         }
         return st;
@@ -221,7 +245,7 @@ NTSTATUS usbip::device::init_request_ctx(_In_ WDFREQUEST request, _In_ UDECXUSBE
                 WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, request_ctx);
 
                 auto st = WdfObjectAllocateContext(request, &attr, reinterpret_cast<PVOID*>(&req));
-                if (NT_ERROR(st)) {
+                if (!NT_SUCCESS(st)) {
                         Trace(TRACE_LEVEL_ERROR, "WdfObjectAllocateContext %!STATUS!", st);
                         return st;
                 }
@@ -314,7 +338,7 @@ NTSTATUS usbip::device::on_send_complete(
                         mark_status = STATUS_INVALID_DEVICE_STATE;
                 } else {
                         auto st = WdfRequestMarkCancelableEx(request, cancel);
-                        if (NT_ERROR(st)) {
+                        if (!NT_SUCCESS(st)) {
                                 mark_status = st; // STATUS_CANCELLED if the queue is being purged
                                 remove_from_sent_list_locked(req);
                         } else {
@@ -351,29 +375,17 @@ WDFREQUEST usbip::device::find_sent_request(_Inout_ device_ctx &dev, _In_ seqnum
                 }
 
                 RemoveEntryList(entry);
-                *entry = LIST_ENTRY{};
+                *entry = {};
 
                 NT_ASSERT(!in_completion_queue(req));
-                request = get_handle(&req);
 
-                if (req.cancelable) {
-                        auto status = WdfRequestUnmarkCancelable(request);
-                        req.cancelable = false;
-                        --dev.cancelable_requests;
-
-                        if (status == STATUS_CANCELLED) {
-                                request = WDF_NO_HANDLE;
-                        } else {
-                                NT_ASSERT(status == STATUS_SUCCESS);
-                        }
-                }
-
-                if (request) {
+                if (unmark_cancelable_locked(dev, req)) {
                         NT_ASSERT(!req.response_in_progress);
                         req.response_in_progress = true;
-                        check_request_locked(req);
+                        request = get_handle(&req);
                 }
 
+                check_request_locked(req);
                 break;
         }
 
@@ -410,6 +422,41 @@ void usbip::device::enqueue_for_completion(_In_ WDFREQUEST request, _In_ NTSTATU
 
                 enqueue = add_to_completion_queue_locked(dev, req);
                 check_request_locked(req);
+        }
+
+        if (enqueue) {
+                NT_VERIFY(WdfDpcEnqueue(dev.request_completion_dpc));
+        }
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void usbip::device::cancel_all_sent_requests(_Inout_ device_ctx &dev, _In_ NTSTATUS status)
+{
+        bool enqueue{};
+
+        {
+                wdf::spinlock lck(dev.requests_lock);
+
+                for (auto head = &dev.requests; !IsListEmpty(head); ) {
+
+                        auto entry = RemoveHeadList(head);
+                        *entry = {};
+
+                        auto &req = *CONTAINING_RECORD(entry, request_ctx, entry);
+
+                        if (unmark_cancelable_locked(dev, req)) {
+                                if (!req.terminal) {
+                                        req.completion_status = status;
+                                        req.terminal = true;
+                                }
+                                if (add_to_completion_queue_locked(dev, req)) {
+                                        enqueue = true;
+                                }
+                        }
+
+                        check_request_locked(req);
+                }
         }
 
         if (enqueue) {

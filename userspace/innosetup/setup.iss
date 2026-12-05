@@ -4,7 +4,9 @@
         #error This script requires Inno Setup 7.1.0 or later
 #endif
 
-#ifndef SolutionDir
+#ifdef SolutionDir
+        #define SolutionDir AddBackslash(SolutionDir)
+#else
         #error Use option /DSolutionDir=<path>
 #endif
 
@@ -61,17 +63,23 @@
 
 #define CLIENT_HWID "ROOT\USBIP_WIN2\UDE"
 
+; Well-known Windows SIDs (locale-independent)
+#define SID_SYSTEM "S-1-5-18"
+
 ; Project's test certificate is no longer installed for github releases since 0.9.7.5.
 ; But it is required during the development.
-#define CertFileName "usbip.pfx"
-#define CertFilePath SolutionDir + "drivers\package\" + CertFileName
-#define CertName "USBip"
-#define CertPwd "usbip"
+#define CertFileName "package.cer"
+#define CertFilePath BuildDir + CertFileName
+#define CertThumbprint "adee898dfb328eab1a839227a6cd8a1400e0822f"
 
 ; whether drivers are signed by the project's test certificate
 #define TEST_SIGNED_DRIVERS
 
 #define INSTALL_TEST_CERTIFICATE Defined(TEST_SIGNED_DRIVERS)
+
+#if INSTALL_TEST_CERTIFICATE && !FileExists(CertFilePath)
+        #error File not found: CertFilePath
+#endif
 
 #if Platform == "arm64"
   #define ArchMode "arm64"
@@ -91,6 +99,8 @@ AppPublisher={#Company}
 AppPublisherURL=https://github.com/vadimgrn/usbip-win2
 WizardStyle=modern
 DefaultDirName={autopf}\{#ProductName}
+DisableDirPage=yes
+UsePreviousAppDir=no
 DefaultGroupName={#ProductName}
 ArchitecturesAllowed={#ArchMode}
 ArchitecturesInstallIn64BitMode={#ArchMode}
@@ -113,9 +123,6 @@ AlwaysRestart=yes
 CloseApplications=yes
 CloseApplicationsFilter=*.exe,*.dll
 PrivilegesRequired=admin
-
-; this app can't be installed more than once
-MissingRunOnceIdsWarning=no
 
 ; Windows 10, version 1903
 MinVersion=10.0.18362
@@ -162,30 +169,33 @@ Source: {#BuildDir + "package\*"}; DestDir: "{tmp}"; Components: client
 #endif
 
 [Tasks]
-Name: vcredist; Description: "Install Microsoft Visual C++ &Redistributable ({#VCRedistArch})"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Components: gui
 
 [Run]
 
-Filename: {tmp}\{#VCToolsRedistExe}; Parameters: "/quiet /norestart"; Flags: runhidden; Tasks: vcredist; StatusMsg: "Installing Microsoft Visual C++ Redistributable ({#VCRedistArch})..."
+Filename: {tmp}\{#VCToolsRedistExe}; Parameters: "/quiet /norestart"; Flags: runhidden; StatusMsg: "Installing Microsoft Visual C++ Redistributable ({#VCRedistArch})..."
 
 #if INSTALL_TEST_CERTIFICATE
-  Filename: {sys}\certutil.exe; Parameters: "-f -p ""{#CertPwd}"" -importPFX root ""{tmp}\{#CertFileName}"" FriendlyName=""{#CertName}"""; Flags: runhidden logoutput; StatusMsg: "Installing test certificate..."
+  Filename: {sys}\certutil.exe; Parameters: "-f -addstore root ""{tmp}\{#CertFileName}"""; Flags: runhidden logoutput; StatusMsg: "Installing test certificate into Root store..."
+  Filename: {sys}\certutil.exe; Parameters: "-f -addstore trustedpublisher ""{tmp}\{#CertFileName}"""; Flags: runhidden logoutput; StatusMsg: "Installing test certificate into TrustedPublisher store..."
 #endif
 
 Filename: {sys}\pnputil.exe; Parameters: "/add-driver ""{tmp}\{#FilterDriver}.inf"" /install"; Flags: runhidden logoutput; Components: client; StatusMsg: "Installing upper filter driver..."
+Filename: {app}\devnode.exe; Parameters: "remove {#CLIENT_HWID} root"; Flags: runhidden logoutput; Components: client; StatusMsg: "Removing pre-existing virtual host controller device..."
 Filename: {app}\devnode.exe; Parameters: "install ""{tmp}\{#UdeDriver}.inf"" {#CLIENT_HWID}"; Flags: runhidden logoutput; Components: client; StatusMsg: "Installing UDE driver and virtual host controller..."
 
 [UninstallRun]
 
-Filename: {app}\devnode.exe; Parameters: "remove {#CLIENT_HWID} root"; Flags: runhidden logoutput; Components: client; StatusMsg: "Removing virtual host controller device..."
+Filename: {app}\devnode.exe; Parameters: "remove {#CLIENT_HWID} root"; Flags: runhidden logoutput; Components: client; StatusMsg: "Removing virtual host controller device..."; RunOnceId: "remove_devnode"
 
 #if INSTALL_TEST_CERTIFICATE
-  Filename: {sys}\certutil.exe; Parameters: "-f -delstore root ""{#CertName}"""; Flags: runhidden logoutput; StatusMsg: "Removing test certificate..."
+  Filename: {sys}\certutil.exe; Parameters: "-f -delstore root ""{#CertThumbprint}"""; Flags: runhidden logoutput; StatusMsg: "Removing test certificate from Root store..."; RunOnceId: "del_cert_root"
+  Filename: {sys}\certutil.exe; Parameters: "-f -delstore trustedpublisher ""{#CertThumbprint}"""; Flags: runhidden logoutput; StatusMsg: "Removing test certificate from TrustedPublisher store..."; RunOnceId: "del_cert_pub"
 #endif
 
 [Code]
 
+#ifdef TEST_SIGNED_DRIVERS
 type
   SYSTEM_CODEINTEGRITY_INFORMATION = record
     Length: Cardinal;
@@ -197,11 +207,11 @@ function NtQuerySystemInformation(
   var SystemInformation: SYSTEM_CODEINTEGRITY_INFORMATION;
   SystemInformationLength: Cardinal;
   var ReturnLength: Cardinal
-): Integer; external 'NtQuerySystemInformation@ntdll.dll stdcall';
+): Integer; external 'NtQuerySystemInformation@ntdll.dll stdcall setuponly';
 
 const
   SystemCodeIntegrityInformation = 103;
-  CODEINTEGRITY_OPTION_TESTSIGN = 2;
+  CODEINTEGRITY_OPTION_TESTSIGN = $00000002;
 
 function IsTestSigningModeEnabled(): Boolean;
 var
@@ -216,34 +226,33 @@ begin
 
   Status := NtQuerySystemInformation(SystemCodeIntegrityInformation, Info, SizeOf(Info), RetLen);
   if Status = 0 then
-  begin
-    Result := (Info.CodeIntegrityOptions and CODEINTEGRITY_OPTION_TESTSIGN) <> 0;
-  end;
-end;
-
-function check_test_sign_mode(): Boolean;
-begin
-#ifdef TEST_SIGNED_DRIVERS
-  result := IsTestSigningModeEnabled();
-  if not result then
-    SuppressibleMsgBox('To use USBip, enable test-signed drivers to load.' #13#13
-           'Run "Bcdedit.exe -set TESTSIGNING ON" as Administrator and reboot the PC.',
-            mbCriticalError, MB_OK, IDOK);
-#else
-  result := true;
-#endif
+    Result := (Info.CodeIntegrityOptions and CODEINTEGRITY_OPTION_TESTSIGN) <> 0
+  else
+    Log(Format('NtQuerySystemInformation(SystemCodeIntegrityInformation) failed with NTSTATUS 0x%.8x', [Status]));
 end;
 
 function InitializeSetup(): Boolean;
 begin
-  result := check_test_sign_mode();
+  Result := IsTestSigningModeEnabled();
+  if not Result then
+    SuppressibleMsgBox('To use USBip, enable test-signed drivers to load.' #13#13
+           'Run "Bcdedit.exe -set TESTSIGNING ON" as Administrator and reboot the PC.',
+            mbCriticalError, MB_OK, IDOK);
 end;
+#endif
 
 procedure InitializeWizard();
 begin
   WizardForm.LicenseAcceptedRadio.Checked := True;
 end;
 
+const
+  TASK_TRIGGER_EVENT = 0;
+  TASK_RUNLEVEL_HIGHEST = 1;
+  TASK_INSTANCES_IGNORE_NEW = 2;
+  TASK_ACTION_EXEC = 0;
+  TASK_CREATE_OR_UPDATE = 6;
+  TASK_LOGON_SERVICE_ACCOUNT = 5;
 
 procedure RegisterDetachTask();
 var
@@ -259,15 +268,15 @@ begin
     TaskDef.RegistrationInfo.Author := 'USBip Installer';
     TaskDef.RegistrationInfo.Description := 'USBip: detach all imported devices on system reboot or shutdown';
 
-    Trigger := TaskDef.Triggers.Create(0); // TASK_TRIGGER_EVENT
+    Trigger := TaskDef.Triggers.Create(TASK_TRIGGER_EVENT);
     Trigger.Subscription := '<QueryList><Query Id="0" Path="System"><Select Path="System">*[System[Provider[@Name=''Microsoft-Windows-Kernel-Power''] and (EventID=109)]] or *[System[Provider[@Name=''User32''] and (EventID=1074)]]</Select></Query></QueryList>';
 
     Principal := TaskDef.Principal;
-    Principal.UserId := 'S-1-5-19';
-    Principal.RunLevel := 0; // TASK_RUNLEVEL_LUA
+    Principal.UserId := '{#SID_SYSTEM}'; // NT AUTHORITY\SYSTEM
+    Principal.RunLevel := TASK_RUNLEVEL_HIGHEST;
 
     Settings := TaskDef.Settings;
-    Settings.MultipleInstances := 2; // TASK_INSTANCES_IGNORE_NEW
+    Settings.MultipleInstances := TASK_INSTANCES_IGNORE_NEW;
     Settings.DisallowStartIfOnBatteries := False;
     Settings.StopIfGoingOnBatteries := False;
     Settings.AllowHardTerminate := True;
@@ -276,11 +285,11 @@ begin
     Settings.ExecutionTimeLimit := 'PT30S';
     Settings.Priority := 7;
 
-    Action := TaskDef.Actions.Create(0); // TASK_ACTION_EXEC
-    Action.Path := ExpandConstant('{app}\usbip.exe');
+    Action := TaskDef.Actions.Create(TASK_ACTION_EXEC);
+    Action.Path := AddQuotes(ExpandConstant('{app}\{#AppExeName}'));
     Action.Arguments := 'detach --all=closeonly';
 
-    RootFolder.RegisterTaskDefinition('{#DetachTaskName}', TaskDef, 6, '', '', 5);
+    RootFolder.RegisterTaskDefinition('{#DetachTaskName}', TaskDef, TASK_CREATE_OR_UPDATE, '', '', TASK_LOGON_SERVICE_ACCOUNT);
     Log('Detach task registered successfully');
   except
     Log('Failed to register detach task: ' + GetExceptionMessage());
@@ -296,12 +305,6 @@ begin
     Scheduler := CreateOleObject('Schedule.Service');
     Scheduler.Connect();
     RootFolder := Scheduler.GetFolder('\');
-    try
-      RootFolder.GetTask('{#DetachTaskName}');
-    except
-      Log('Detach task does not exist, skipping deletion');
-      Exit;
-    end;
     RootFolder.DeleteTask('{#DetachTaskName}', 0);
     Log('Detach task unregistered successfully');
   except
@@ -309,227 +312,291 @@ begin
   end;
 end;
 
+function ExecSysTool(const Exe, Params: String; var ResultCode: Integer): Boolean;
+begin
+  Result := ExecAndLogOutputWithNativeSysDir(
+              ExpandConstant('{sys}\') + Exe,
+              Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode, nil);
+  if not Result then
+    Log(Format('Failed to execute %s %s: %s (%d)', [Exe, Params, SysErrorMessage(ResultCode), ResultCode]));
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
+var
+  AppDir, DefaultDir: String;
 begin
   if (CurStep = ssPostInstall) and WizardIsComponentSelected('client') then
   begin
-    RegisterDetachTask();
+    AppDir := RemoveBackslash(ExpandConstant('{app}'));
+    DefaultDir := RemoveBackslash(ExpandConstant('{autopf}\{#ProductName}'));
+    if SameText(AppDir, DefaultDir) then
+      RegisterDetachTask()
+    else
+      Log(Format('Skipping SYSTEM detach task registration for non-default installation directory: %s', [AppDir]));
   end;
 end;
 
-function DeleteOemDriverFromRegistry(const DriverName: String): Boolean;
+procedure StopRunningApps();
 var
-  Names: TArrayOfString;
-  I, ResultCode: Integer;
-  OemName, Prefix: String;
+  ResultCode: Integer;
 begin
-  Result := False;
-  Prefix := Lowercase(DriverName + '.inf');
-  if RegGetSubkeyNames(HKEY_LOCAL_MACHINE_64, 'SYSTEM\DriverDatabase\DriverPackages', Names) then
+  Log('Stopping running applications');
+  if ExecSysTool('taskkill.exe', '/F /IM "{#GuiExeName}" /IM "{#AppExeName}"', ResultCode) then
+    Log(Format('taskkill returned exit code %d', [ResultCode]));
+end;
+
+const
+  ERROR_SUCCESS_REBOOT_REQUIRED = 3010;
+
+procedure DeleteOemInf(const InfName, SourceInfo: String);
+var
+  ResultCode: Integer;
+begin
+  Log(Format('Deleting OEM driver %s (%s)', [InfName, SourceInfo]));
+  if ExecSysTool('pnputil.exe', '/delete-driver "' + InfName + '" /uninstall /force', ResultCode) then
   begin
-    for I := 0 to GetArrayLength(Names) - 1 do
+    if (ResultCode = 0) or (ResultCode = ERROR_SUCCESS_REBOOT_REQUIRED) then
+      Log(Format('pnputil /delete-driver %s succeeded (exit code %d)', [InfName, ResultCode]))
+    else
+      Log(Format('pnputil /delete-driver %s failed (exit code %d)', [InfName, ResultCode]));
+  end;
+end;
+
+function StripInfComment(const S: String): String;
+var
+  P: Integer;
+begin
+  P := Pos(';', S);
+  if P > 0 then
+    Result := Trim(Copy(S, 1, P - 1))
+  else
+    Result := Trim(S);
+end;
+
+const
+  DriverPackagesKey = 'SYSTEM\DriverDatabase\DriverPackages';
+
+procedure DeleteOemDriversFromRegistry(const DriverNames: TArrayOfString);
+var
+  Names, ExactInfs, Prefixes: TArrayOfString;
+  I, J, Count: Integer;
+  OemName, KeyName: String;
+begin
+  if not RegGetSubkeyNames(HKEY_LOCAL_MACHINE_64, DriverPackagesKey, Names) then
+    Exit;
+
+  Count := GetArrayLength(DriverNames);
+  SetArrayLength(ExactInfs, Count);
+  SetArrayLength(Prefixes, Count);
+  for J := 0 to Count - 1 do
+  begin
+    ExactInfs[J] := Lowercase(DriverNames[J] + '.inf');
+    Prefixes[J] := ExactInfs[J] + '_';
+  end;
+
+  for I := 0 to GetArrayLength(Names) - 1 do
+  begin
+    KeyName := Lowercase(Names[I]);
+    for J := 0 to Count - 1 do
     begin
-      if Pos(Prefix, Lowercase(Names[I])) = 1 then
+      if (Pos(Prefixes[J], KeyName) = 1) or (KeyName = ExactInfs[J]) then
       begin
-        if RegQueryStringValue(HKEY_LOCAL_MACHINE_64, 'SYSTEM\DriverDatabase\DriverPackages\' + Names[I], '', OemName) then
+        if RegQueryStringValue(HKEY_LOCAL_MACHINE_64, DriverPackagesKey + '\' + Names[I], '', OemName) then
         begin
           OemName := Trim(OemName);
           if OemName <> '' then
-          begin
-            Log('Deleting OEM driver ' + OemName + ' (' + Names[I] + ')');
-            if ExecAndLogOutputWithNativeSysDir(
-                 ExpandConstant('{sys}\pnputil.exe'),
-                 '/delete-driver ' + OemName + ' /uninstall /force',
-                 '', SW_HIDE, ewWaitUntilTerminated, ResultCode, nil) then
-            begin
-              Log(Format('pnputil /delete-driver %s returned exit code %d', [OemName, ResultCode]));
-              Result := True;
-            end
-            else
-            begin
-              Log(Format('Failed to execute pnputil for %s, error code %d', [OemName, ResultCode]));
-            end;
-          end;
+            DeleteOemInf(OemName, Names[I]);
         end;
+        Break;
       end;
     end;
   end;
 end;
 
-procedure DeleteOemDriverFromFileSearch(const DriverName: String);
+procedure DeleteOemDriversFromFileSearch(const DriverNames: TArrayOfString);
 var
   FindRec: TFindRec;
-  InfDir, CatVal, CatBase: String;
-  ResultCode: Integer;
+  CatFiles, SysFiles: TArrayOfString;
+  InfDir, InfPath, CatVal: String;
+  J, Count: Integer;
 begin
   InfDir := ExpandConstant('{win}\INF\');
-  if FindFirst(InfDir + 'oem*.inf', FindRec) then
+  if not FindFirst(InfDir + 'oem*.inf', FindRec) then
+    Exit;
+
+  Count := GetArrayLength(DriverNames);
+  SetArrayLength(CatFiles, Count);
+  SetArrayLength(SysFiles, Count);
+  for J := 0 to Count - 1 do
   begin
-    try
-      repeat
-        if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0 then
+    CatFiles[J] := DriverNames[J] + '.cat';
+    SysFiles[J] := DriverNames[J] + '.sys';
+  end;
+
+  try
+    repeat
+      if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0 then
+      begin
+        InfPath := InfDir + FindRec.Name;
+        CatVal := RemoveQuotes(StripInfComment(GetIniString('Version', 'CatalogFile', '', InfPath)));
+        for J := 0 to Count - 1 do
         begin
-          CatVal := Lowercase(Trim(GetIniString('Version', 'CatalogFile', '', InfDir + FindRec.Name)));
-          // Strip optional .cat extension to get the bare catalog base name,
-          // then compare for equality — avoids substring false-positives
-          // (e.g. 'usbip2_ude' must not match 'extra_usbip2_ude_old.cat').
-          if (Length(CatVal) > 4) and (Copy(CatVal, Length(CatVal) - 3, 4) = '.cat') then
-            CatBase := Copy(CatVal, 1, Length(CatVal) - 4)  // remove '.cat'
-          else
-            CatBase := CatVal;
-          if (CatBase = Lowercase(DriverName)) or
-             (GetIniString('SourceDisksFiles', DriverName + '.sys', '', InfDir + FindRec.Name) <> '') then
+          if SameText(CatVal, CatFiles[J]) or
+             SameText(CatVal, DriverNames[J]) or
+             (StripInfComment(GetIniString('SourceDisksFiles', SysFiles[J], '', InfPath)) <> '') then
           begin
-            Log('Deleting OEM driver ' + FindRec.Name + ' (' + DriverName + ')');
-            if ExecAndLogOutputWithNativeSysDir(
-                 ExpandConstant('{sys}\pnputil.exe'),
-                 '/delete-driver ' + FindRec.Name + ' /uninstall /force',
-                 '', SW_HIDE, ewWaitUntilTerminated, ResultCode, nil) then
-            begin
-              Log(Format('pnputil /delete-driver %s returned exit code %d', [FindRec.Name, ResultCode]));
-            end
-            else
-            begin
-              Log(Format('Failed to execute pnputil for %s, error code %d', [FindRec.Name, ResultCode]));
-            end;
+            DeleteOemInf(FindRec.Name, DriverNames[J]);
+            Break;
           end;
         end;
-      until not FindNext(FindRec);
-    finally
-      FindClose(FindRec);
-    end;
+      end;
+    until not FindNext(FindRec);
+  finally
+    FindClose(FindRec);
   end;
 end;
-
 
 // Both registry lookup and file search are intentionally executed sequentially
 // by design to remove stale drivers and ensure all OEM driver packages are thoroughly removed.
 // Do not flag this dual-pass approach as redundant in code reviews.
-procedure DeleteOemDriver(const DriverName: String);
+procedure DeleteOemDrivers(const DriverNames: TArrayOfString);
 begin
-  DeleteOemDriverFromRegistry(DriverName);
-  DeleteOemDriverFromFileSearch(DriverName);
+  DeleteOemDriversFromRegistry(DriverNames);
+  DeleteOemDriversFromFileSearch(DriverNames);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Drivers: TArrayOfString;
 begin
   if CurUninstallStep = usUninstall then
   begin
     UnregisterDetachTask();
+    StopRunningApps();
   end
   else if CurUninstallStep = usPostUninstall then
   begin
-    DeleteOemDriver('{#UdeDriver}');
-    DeleteOemDriver('{#FilterDriver}');
+    SetArrayLength(Drivers, 2);
+    Drivers[0] := '{#UdeDriver}';
+    Drivers[1] := '{#FilterDriver}';
+    DeleteOemDrivers(Drivers);
   end;
 end;
 
 function UninstallNeedRestart(): Boolean;
 begin
-  result := true;
+  Result := True;
 end;
 
-// Check if an existing version of USBip is installed and locate its uninstaller
-function GetInstalledUninstallString(var UninstPath, UninstParams: String): Boolean;
+function ExtractUninstallExePath(UninstStr: String; var UninstPath: String): Boolean;
 var
-  SubKey, UninstStr, LowerStr, Candidate: String;
-  P, I: Integer;
+  LowerStr, Candidate: String;
+  P, I, Len: Integer;
 begin
   Result := False;
-  SubKey := 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{#AppGUID}_is1';
-
-  // Check 64-bit HKLM, then 32-bit HKLM, then HKCU
-  if not RegQueryStringValue(HKEY_LOCAL_MACHINE_64, SubKey, 'UninstallString', UninstStr) then
-    if not RegQueryStringValue(HKEY_LOCAL_MACHINE_32, SubKey, 'UninstallString', UninstStr) then
-      if not RegQueryStringValue(HKEY_CURRENT_USER, SubKey, 'UninstallString', UninstStr) then
-        Exit;
-
+  UninstPath := '';
   UninstStr := Trim(UninstStr);
   if UninstStr = '' then
     Exit;
 
   // Extract executable path from potentially quoted UninstallString
-  if (Length(UninstStr) > 0) and (UninstStr[1] = '"') then
+  if UninstStr[1] = '"' then
   begin
     Delete(UninstStr, 1, 1);
     P := Pos('"', UninstStr);
     if P > 0 then
-      UninstPath := Copy(UninstStr, 1, P - 1)
+      UninstPath := Trim(Copy(UninstStr, 1, P - 1))
     else
-      UninstPath := UninstStr;
-  end
-  else if FileExists(UninstStr) then
+      UninstPath := Trim(UninstStr);
+    Result := (UninstPath <> '') and FileExists(UninstPath);
+    Exit;
+  end;
+
+  if FileExists(UninstStr) then
   begin
     UninstPath := UninstStr;
-  end
-  else
-  begin
-    // For unquoted paths with arguments, search backwards for '.exe' to avoid
-    // misidentifying directory names containing '.exe' as the executable
-    LowerStr := Lowercase(UninstStr);
-    P := 0;
-    for I := Length(LowerStr) - 3 downto 1 do
-    begin
-      if Copy(LowerStr, I, 4) = '.exe' then
-      begin
-        Candidate := Trim(Copy(UninstStr, 1, I + 3));
-        if FileExists(Candidate) then
-        begin
-          P := I;
-          Break;
-        end
-        else if P = 0 then
-        begin
-          P := I;
-        end;
-      end;
-    end;
+    Result := True;
+    Exit;
+  end;
 
-    if P > 0 then
-      UninstPath := Trim(Copy(UninstStr, 1, P + 3))
-    else
+  // For unquoted paths with arguments, search backwards for '.exe' to avoid
+  // misidentifying directory names containing '.exe' as the executable
+  LowerStr := Lowercase(UninstStr);
+  Len := Length(LowerStr);
+  for I := Len - 3 downto 1 do
+  begin
+    if (Copy(LowerStr, I, 4) = '.exe') and
+       ((I + 3 = Len) or (UninstStr[I + 4] = ' ')) then
     begin
-      P := Pos(' ', UninstStr);
-      if P > 0 then
-        UninstPath := Copy(UninstStr, 1, P - 1)
-      else
-        UninstPath := UninstStr;
+      Candidate := Trim(Copy(UninstStr, 1, I + 3));
+      if FileExists(Candidate) then
+      begin
+        UninstPath := Candidate;
+        Result := True;
+        Exit;
+      end;
     end;
   end;
 
-  UninstParams := '/VERYSILENT /NORESTART /SUPPRESSMSGBOXES';
-  Result := FileExists(UninstPath);
+  P := Pos(' ', UninstStr);
+  if P > 0 then
+  begin
+    UninstPath := Trim(Copy(UninstStr, 1, P - 1));
+    Result := (UninstPath <> '') and FileExists(UninstPath);
+  end;
 end;
 
-function PrepareToInstall(var NeedsRestart: Boolean): string;
+function QueryInstalledUninstaller(RootKey: Integer; var UninstPath: String): Boolean;
 var
-  UninstPath, UninstParams: String;
+  UninstStr: String;
+begin
+  Result :=
+    RegQueryStringValue(RootKey, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{#AppGUID}_is1', 'UninstallString', UninstStr) and
+    ExtractUninstallExePath(UninstStr, UninstPath);
+end;
+
+// Check if an existing version of USBip is installed and locate its uninstaller
+function GetInstalledUninstallerPath(var UninstPath: String): Boolean;
+begin
+  Result := QueryInstalledUninstaller(HKEY_LOCAL_MACHINE_64, UninstPath) or
+            QueryInstalledUninstaller(HKEY_LOCAL_MACHINE_32, UninstPath);
+end;
+
+const
+  UninstParams = '/VERYSILENT /NORESTART /SUPPRESSMSGBOXES';
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  UninstPath: String;
   ExitCode, I: Integer;
 begin
   Result := '';
-  if GetInstalledUninstallString(UninstPath, UninstParams) then
+  if not GetInstalledUninstallerPath(UninstPath) then
+    Exit;
+
+  StopRunningApps();
+  Log('Uninstalling previous package: ' + UninstPath + ' ' + UninstParams);
+  if not Exec(UninstPath, UninstParams, '', SW_HIDE, ewWaitUntilTerminated, ExitCode) then
   begin
-    Log('Uninstalling previous package: ' + UninstPath + ' ' + UninstParams);
-    if Exec(UninstPath, UninstParams, '', SW_HIDE, ewWaitUntilTerminated, ExitCode) then
-    begin
-      if ExitCode = 0 then
-      begin
-        Log('Installed package uninstall completed successfully');
-        I := 0;
-        while FileExists(UninstPath) and (I < 20) do
-        begin
-          Sleep(100);
-          I := I + 1;
-        end;
-      end
-      else
-        Result := 'Failed to automatically uninstall the previous version of USBip (exit code ' + IntToStr(ExitCode) + '). ' +
-                  'Please uninstall it manually before continuing.';
-    end
-    else
-    begin
-      Result := 'Failed to execute uninstaller for the previous version of USBip: ' + SysErrorMessage(ExitCode) + '. ' +
-                'Please uninstall it manually before continuing.';
-    end;
+    Result := Format('Failed to execute uninstaller for the previous version of USBip: %s. ' +
+                     'Please uninstall it manually before continuing.', [SysErrorMessage(ExitCode)]);
+    Exit;
   end;
+
+  if ExitCode <> 0 then
+  begin
+    Result := Format('Failed to automatically uninstall the previous version of USBip (exit code %d). ' +
+                     'Please uninstall it manually before continuing.', [ExitCode]);
+    Exit;
+  end;
+
+  Log('Installed package uninstall completed successfully');
+  I := 0;
+  while FileExists(UninstPath) and (I < 20) do
+  begin
+    Sleep(100);
+    Inc(I);
+  end;
+  if FileExists(UninstPath) then
+    Log('Warning: previous uninstaller still exists after waiting: ' + UninstPath);
 end;

@@ -145,12 +145,15 @@ void send_urb(_In_ filter_ext &fltr, _Inout_ remove_lock_guard &lck, _In_ const 
 	char buf[SELECT_CONFIGURATION_STR_BUFSZ];
 	TraceDbg("dev %04x, %s", ptr04x(fltr.self), select_configuration_str(buf, sizeof(buf), &r));
 
-        ULONG len{};
-        if (unique_ptr ptr(clone(len, r, NonPagedPoolNx, unique_ptr::pooltag)); ptr) {
-		send_request(fltr, lck, ptr, r.Hdr.Function);
-	} else {
-		Trace(TRACE_LEVEL_ERROR, "Can't allocate %lu bytes", len);
-	}
+        _URB_SELECT_CONFIGURATION *dst{};
+        auto st = clone(dst, r, NonPagedPoolNx, unique_ptr::pooltag);
+
+        if (!NT_SUCCESS(st)) {
+                Trace(TRACE_LEVEL_ERROR, "Clone _URB_SELECT_CONFIGURATION %!STATUS!", st);
+        } else {
+                unique_ptr ptr(dst);
+                send_request(fltr, lck, ptr, r.Hdr.Function);
+        }
 }
 
 _IRQL_requires_same_

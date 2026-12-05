@@ -134,7 +134,7 @@ Enables running build and validation commands:
 - **Driver Frameworks**: `drivers/ude` is a **KMDF driver**; `drivers/ude_filter` is a **WDM driver**
 - **C++ Standards**: `libusbip` public API uses C++17, while the implementation uses C++23 (compile-time verified by `libusbip_check`)
 - **Kernel vs. Userspace**: Code in `drivers/` uses kernel APIs and must follow driver safety rules (no heap allocation without lookaside lists, proper IRQL handling, etc.)
-- **ARM64 Support**: Project supports both x64 and ARM64; always test on both architectures when possible
+- **ARM64 Support**: Project supports both x64 and ARM64; build ARM64 on demand only during the routine work cycle (do not build ARM64 automatically after every change)
 - **Test-signed Drivers**: End users must enable test signing mode (`bcdedit /set testsigning on`) after installation
 - **Zero-copy Optimization**: Driver uses Memory Descriptor Lists (MDLs) and vectored I/O extensively—maintain these patterns when modifying I/O paths
 

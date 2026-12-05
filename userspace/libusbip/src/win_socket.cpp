@@ -8,15 +8,15 @@
 namespace
 {
 
-auto init_wsa() noexcept
+auto init_wsa()
 {
         const BYTE MAJOR = 2;
         const BYTE MINOR = 2;
 
-        WSADATA	wsaData;
+        WSADATA wsaData;
         if (auto err = WSAStartup(MAKEWORD(MAJOR, MINOR), &wsaData)) {
-                SetLastError(err);
                 libusbip::output("WSAStartup version {}.{} error {:#x}", MAJOR, MINOR, err);
+                SetLastError(err); // WSAStartup returns error directly without setting LastError
                 return false;
         }
 

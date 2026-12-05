@@ -76,7 +76,7 @@ PAGED bool is_above_vhci(_In_ DRIVER_OBJECT *driver)
 {
 	PAGED_CODE();
 
-        if (!driver || empty(driver->DriverName)) {
+        if (!(driver && has_text(driver->DriverName))) {
                 return false;
         }
 

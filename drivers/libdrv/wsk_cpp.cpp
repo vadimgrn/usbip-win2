@@ -5,6 +5,7 @@
 #include <ntddk.h>
 #include "wsk_cpp.h"
 #include "irp.h"
+#include "rundown.h"
 
 #include <ntstrsafe.h>
 
@@ -25,7 +26,7 @@ WSK_PROVIDER_NPI g_npi_prov;
 
 _Function_class_(RTL_RUN_ONCE_INIT_FN)
 _When_(Parameter, _IRQL_requires_(PASSIVE_LEVEL))
-_When_(!Parameter, _IRQL_requires_max_(DISPATCH_LEVEL))
+_When_(!Parameter, _IRQL_requires_max_(APC_LEVEL))
 _IRQL_requires_same_
 PAGED ULONG NTAPI ProviderNpiInit(
         _Inout_ PRTL_RUN_ONCE, _Inout_opt_ PVOID Parameter, [[maybe_unused]] _Inout_opt_ PVOID* Context)
@@ -48,6 +49,7 @@ PAGED ULONG NTAPI ProviderNpiInit(
 /*
  * Must not be called after ReleaseProviderNPI.
  */
+_IRQL_requires_same_
 _When_(!testonly, _IRQL_requires_(PASSIVE_LEVEL))
 _When_(testonly, _IRQL_requires_max_(APC_LEVEL))
 PAGED auto GetProviderNPI(bool testonly = false)
@@ -58,6 +60,7 @@ PAGED auto GetProviderNPI(bool testonly = false)
         return BitTest(&g_init_flags, F_CAPTURE) ? &g_npi_prov : nullptr;
 }
 
+_IRQL_requires_same_
 _IRQL_requires_max_(APC_LEVEL)
 PAGED void ReleaseProviderNPI()
 {
@@ -69,34 +72,6 @@ PAGED void ReleaseProviderNPI()
         }
 }
 
-class rundown_guard
-{
-public:
-        _IRQL_requires_same_
-        _IRQL_requires_max_(DISPATCH_LEVEL)
-        explicit rundown_guard(_Inout_ EX_RUNDOWN_REF &ref) :
-                m_ref(&ref),
-                m_acquired(ExAcquireRundownProtection(m_ref)) {}
-
-        _IRQL_requires_same_
-        _IRQL_requires_max_(DISPATCH_LEVEL)
-        ~rundown_guard()
-        {
-                if (m_acquired) {
-                        ExReleaseRundownProtection(m_ref);
-                }
-        }
-
-        rundown_guard(const rundown_guard&) = delete;
-        rundown_guard& operator=(const rundown_guard&) = delete;
-
-        constexpr explicit operator bool() const { return m_acquired; }
-
-private:
-        EX_RUNDOWN_REF *m_ref{};
-        bool m_acquired{};
-};
-
 } // namespace
 
 
@@ -106,7 +81,7 @@ struct wsk::SOCKET
 
         sync_irp recv_irp; // recv/send can be called concurrently
         sync_irp send_irp;
-        sync_irp misc_irp;
+        sync_irp close_irp; // exclusively for wsk::close
 
         union { // shortcuts to Self->Dispatch
                 const WSK_PROVIDER_BASIC_DISPATCH *Basic;
@@ -120,9 +95,11 @@ struct wsk::SOCKET
         LONG is_closed;
 
         template<typename F, typename... Args>
+        _IRQL_requires_same_
+        _IRQL_requires_max_(DISPATCH_LEVEL)
         NTSTATUS invoke(F &&f, Args&&... args) 
         {
-                rundown_guard guard(rundown);
+                libdrv::rundown_guard guard(rundown);
 
                 if (!guard) [[unlikely]] {
                         return STATUS_NOT_SUPPORTED;
@@ -138,6 +115,7 @@ namespace
 
 using namespace wsk;
 
+_IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 auto alloc_socket(_Out_ SOCKET* &sock)
 {
@@ -151,38 +129,45 @@ auto alloc_socket(_Out_ SOCKET* &sock)
         sync_irp* v[] = {
                 &sock->recv_irp,
                 &sock->send_irp,
-                &sock->misc_irp,
+                &sock->close_irp,
         };
 
         for (auto irp: v) {
-                if (auto err = irp->ctor()) {
+                auto st = irp->ctor();
+                if (!NT_SUCCESS(st)) {
                         free(sock);
-                        return err;
+                        return st;
                 }
         }
 
         return STATUS_SUCCESS;
 }
 
+_IRQL_requires_same_
+_IRQL_requires_max_(APC_LEVEL)
 PAGED auto setsockopt(_In_ SOCKET *sock, int level, int optname, void *optval, size_t optsize)
 {
         PAGED_CODE();
         return control(sock, WskSetOption, optname, level, optsize, optval, 0, nullptr, nullptr, true, nullptr);
 }
 
+_IRQL_requires_same_
+_IRQL_requires_max_(APC_LEVEL)
 PAGED auto getsockopt(_In_ SOCKET *sock, int level, int optname, void *optval, size_t optsize)
 {
         PAGED_CODE();
 
         SIZE_T actual = 0;
-        if (auto err = control(sock, WskGetOption, optname, level, 0, nullptr, optsize, optval, nullptr, true, &actual)) {
-                return err;
+        auto st = control(sock, WskGetOption, optname, level, 0, nullptr, optsize, optval, nullptr, true, &actual);
+        if (!NT_SUCCESS(st)) {
+                return st;
         }
 
         return actual == optsize ?  STATUS_SUCCESS : STATUS_INVALID_BUFFER_SIZE;
 
 }
 
+_IRQL_requires_same_
 _IRQL_requires_max_(APC_LEVEL)
 PAGED auto transfer(_In_ SOCKET *sock, _In_ WSK_BUF *buffer, _In_ ULONG flags, _Out_ SIZE_T &actual, _In_ bool send)
 {
@@ -212,6 +197,7 @@ PAGED auto transfer(_In_ SOCKET *sock, _In_ WSK_BUF *buffer, _In_ ULONG flags, _
 } // namespace
 
 
+_IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS wsk::send(_In_ SOCKET *sock, _In_ WSK_BUF *buffer, _In_ ULONG flags, _In_ IRP *irp)
 {
@@ -219,6 +205,7 @@ NTSTATUS wsk::send(_In_ SOCKET *sock, _In_ WSK_BUF *buffer, _In_ ULONG flags, _I
         return sock->invoke(sock->Connection->WskSend, sock->Self, buffer, flags, irp);
 }
 
+_IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS wsk::receive(_In_ SOCKET *sock, _In_ WSK_BUF *buffer, _In_ ULONG flags, _In_ IRP *irp)
 {
@@ -226,6 +213,7 @@ NTSTATUS wsk::receive(_In_ SOCKET *sock, _In_ WSK_BUF *buffer, _In_ ULONG flags,
         return sock->invoke(sock->Connection->WskReceive, sock->Self, buffer, flags, irp);
 }
 
+_IRQL_requires_same_
 _IRQL_requires_max_(APC_LEVEL)
 PAGED NTSTATUS wsk::send(_In_ SOCKET *sock, _In_ WSK_BUF *buffer, _In_ ULONG flags)
 {
@@ -241,6 +229,7 @@ PAGED NTSTATUS wsk::send(_In_ SOCKET *sock, _In_ WSK_BUF *buffer, _In_ ULONG fla
         return st;
 }
 
+_IRQL_requires_same_
 _IRQL_requires_max_(APC_LEVEL)
 PAGED NTSTATUS wsk::receive(_In_ SOCKET *sock, _In_ WSK_BUF *buffer, _In_ ULONG flags, _Out_opt_ SIZE_T *actual)
 {
@@ -262,7 +251,8 @@ PAGED NTSTATUS wsk::receive(_In_ SOCKET *sock, _In_ WSK_BUF *buffer, _In_ ULONG 
         return st;
 }
 
-_IRQL_requires_max_(APC_LEVEL)
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
 PAGED NTSTATUS wsk::getaddrinfo(
         _Out_ ADDRINFOEXW* &Result,
         _In_opt_ UNICODE_STRING *NodeName,
@@ -288,19 +278,23 @@ PAGED NTSTATUS wsk::getaddrinfo(
                                                 irp);
 }
 
+_IRQL_requires_same_
 _IRQL_requires_max_(APC_LEVEL)
 PAGED void wsk::free(_In_opt_ ADDRINFOEXW *AddrInfo)
 {
         PAGED_CODE();
 
-        if (AddrInfo) {
-                auto prov = GetProviderNPI();
-                NT_ASSERT(prov);
+        if (!AddrInfo) {
+                //
+        } else if (auto prov = GetProviderNPI(true)) {
                 prov->Dispatch->WskFreeAddressInfo(prov->Client, AddrInfo);
+        } else {
+                NT_ASSERT(!"GetProviderNPI");
         }
 }
 
-_IRQL_requires_max_(APC_LEVEL)
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
 PAGED NTSTATUS wsk::socket(
         _Out_ SOCKET* &sock,
         _In_ ADDRESS_FAMILY AddressFamily,
@@ -318,17 +312,22 @@ PAGED NTSTATUS wsk::socket(
                 return STATUS_UNSUCCESSFUL;
         }
 
-        if (auto err = alloc_socket(sock)) {
-                return err;
+        auto st = alloc_socket(sock);
+        if (!NT_SUCCESS(st)) {
+                return st;
         }
 
-        auto &irp = sock->misc_irp;
+        sync_irp irp;
+        if (!irp) {
+                free(sock);
+                return STATUS_INSUFFICIENT_RESOURCES;
+        }
 
-        auto st = prov->Dispatch->WskSocket(prov->Client, AddressFamily, SocketType, Protocol, Flags, SocketContext, Dispatch,
-                                                nullptr, // OwningProcess
-                                                nullptr, // OwningThread
-                                                nullptr, // SecurityDescriptor
-                                                irp.get());
+        st = prov->Dispatch->WskSocket(prov->Client, AddressFamily, SocketType, Protocol, Flags, SocketContext, Dispatch,
+                                        nullptr, // OwningProcess
+                                        nullptr, // OwningThread
+                                        nullptr, // SecurityDescriptor
+                                        irp.get());
 
         irp.wait_for_completion(st);
 
@@ -342,7 +341,8 @@ PAGED NTSTATUS wsk::socket(
         return st;
 }
 
-_IRQL_requires_max_(APC_LEVEL)
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
 PAGED NTSTATUS wsk::control_client(
         _In_ ULONG ControlCode,
         _In_ SIZE_T InputSize,
@@ -376,18 +376,19 @@ PAGED NTSTATUS wsk::control_client(
         }
 
         auto st = WskControlClient(prov->Client, ControlCode, InputSize, InputBuffer,
-                                    OutputSize, OutputBuffer, OutputSizeReturned, irp.get());
+                                   OutputSize, OutputBuffer, nullptr, irp.get());
 
         irp.wait_for_completion(st);
 
-        static_assert(!NT_SUCCESS(STATUS_BUFFER_OVERFLOW));
         if ((NT_SUCCESS(st) || st == STATUS_BUFFER_OVERFLOW) && OutputSizeReturned) {
+                static_assert(!NT_SUCCESS(STATUS_BUFFER_OVERFLOW));
                 *OutputSizeReturned = irp->IoStatus.Information;
         }
 
         return st;
 }
 
+_IRQL_requires_same_
 _IRQL_requires_max_(APC_LEVEL)
 PAGED NTSTATUS wsk::control(
         _In_ SOCKET *sock,
@@ -408,27 +409,38 @@ PAGED NTSTATUS wsk::control(
                 *OutputSizeReturnedIrp = 0;
         }
 
-        auto &irp = sock->misc_irp;
-        if (use_irp) {
-                irp.reset();
+        if (!use_irp) {
+                return sock->invoke(sock->Basic->WskControlSocket,
+                                    sock->Self, RequestType, ControlCode, Level,
+                                    InputSize, InputBuffer,
+                                    OutputSize, OutputBuffer, OutputSizeReturned, nullptr);
         }
 
-        auto st = sock->invoke(sock->Basic->WskControlSocket, 
-                                sock->Self, RequestType, ControlCode, Level,
-                                InputSize, InputBuffer,
-                                OutputSize, OutputBuffer, OutputSizeReturned,
-                                use_irp ? irp.get() : nullptr);
+        if (OutputSizeReturned) {
+                return STATUS_INVALID_PARAMETER;
+        }
 
-        if (use_irp) {
-                irp.wait_for_completion(st);
-                if ((NT_SUCCESS(st) || st == STATUS_BUFFER_OVERFLOW) && OutputSizeReturnedIrp) {
-                        *OutputSizeReturnedIrp = irp->IoStatus.Information;
-                }
+        sync_irp irp;
+        if (!irp) {
+                return STATUS_INSUFFICIENT_RESOURCES;
+        }
+
+        auto st = sock->invoke(sock->Basic->WskControlSocket,
+                               sock->Self, RequestType, ControlCode, Level,
+                               InputSize, InputBuffer,
+                               OutputSize, OutputBuffer, nullptr, irp.get());
+
+        irp.wait_for_completion(st);
+
+        if ((NT_SUCCESS(st) || st == STATUS_BUFFER_OVERFLOW) && OutputSizeReturnedIrp) {
+                static_assert(!NT_SUCCESS(STATUS_BUFFER_OVERFLOW));
+                *OutputSizeReturnedIrp = irp->IoStatus.Information;
         }
 
         return st;
 }
 
+_IRQL_requires_same_
 _IRQL_requires_max_(APC_LEVEL)
 PAGED NTSTATUS wsk::event_callback_control(_In_ SOCKET *sock, _In_ ULONG EventMask, _In_ bool wait4disable)
 {
@@ -480,7 +492,7 @@ PAGED NTSTATUS wsk::close(_In_ SOCKET *sock)
 
         ExWaitForRundownProtectionRelease(&sock->rundown); // ExRundownCompleted is not required
 
-        auto &irp = sock->misc_irp;
+        auto &irp = sock->close_irp;
         irp.reset();
 
         auto st = sock->Basic->WskCloseSocket(sock->Self, irp.get());
@@ -492,6 +504,7 @@ PAGED NTSTATUS wsk::close(_In_ SOCKET *sock)
 /*
  * @param sock must be closed 
  */
+_IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 void wsk::free(_Inout_ SOCKET* &sock)
 {
@@ -499,61 +512,74 @@ void wsk::free(_Inout_ SOCKET* &sock)
 
                 sk->recv_irp.dtor();
                 sk->send_irp.dtor();
-                sk->misc_irp.dtor();
+                sk->close_irp.dtor();
 
                 ExFreePoolWithTag(sk, WSK_POOL_TAG);
         }
 }
 
+_IRQL_requires_same_
 _IRQL_requires_max_(APC_LEVEL)
 PAGED NTSTATUS wsk::bind(_In_ SOCKET *sock, _In_ SOCKADDR *LocalAddress)
 {
         PAGED_CODE();
 
-        auto &irp = sock->misc_irp;
-        irp.reset();
+        sync_irp irp;
+        if (!irp) {
+                return STATUS_INSUFFICIENT_RESOURCES;
+        }
 
         auto st = sock->invoke(sock->Connection->WskBind, sock->Self, LocalAddress, 0, irp.get());
         return irp.wait_for_completion(st);
 }
 
+_IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS wsk::connect(_In_ SOCKET *sock, _In_ SOCKADDR *RemoteAddress, _In_ IRP *irp)
 {
         return sock->invoke(sock->Connection->WskConnect, sock->Self, RemoteAddress, 0, irp);
 }
 
+_IRQL_requires_same_
 _IRQL_requires_max_(APC_LEVEL)
 PAGED NTSTATUS wsk::disconnect(_In_ SOCKET *sock, _In_opt_ WSK_BUF *buffer, _In_ ULONG flags)
 {
         PAGED_CODE();
 
-        auto &irp = sock->misc_irp;
-        irp.reset();
+        sync_irp irp;
+        if (!irp) {
+                return STATUS_INSUFFICIENT_RESOURCES;
+        }
 
         auto st = sock->invoke(sock->Connection->WskDisconnect, sock->Self, buffer, flags, irp.get());
         return irp.wait_for_completion(st);
 }
 
+_IRQL_requires_same_
 _IRQL_requires_max_(APC_LEVEL)
 PAGED NTSTATUS wsk::getlocaladdr(_In_ SOCKET *sock, _Out_ SOCKADDR *LocalAddress)
 {
         PAGED_CODE();
 
-        auto &irp = sock->misc_irp;
-        irp.reset();
+        sync_irp irp;
+        if (!irp) {
+                return STATUS_INSUFFICIENT_RESOURCES;
+        }
 
         auto st = sock->invoke(sock->Connection->WskGetLocalAddress, sock->Self, LocalAddress, irp.get());
         return irp.wait_for_completion(st);
 }
 
+_IRQL_requires_same_
 _IRQL_requires_max_(APC_LEVEL)
 PAGED NTSTATUS wsk::getremoteaddr(_In_ SOCKET *sock, _Out_ SOCKADDR *RemoteAddress)
 {
         PAGED_CODE();
 
-        auto &irp = sock->misc_irp;
-        irp.reset();
+        sync_irp irp;
+        if (!irp) {
+                return STATUS_INSUFFICIENT_RESOURCES;
+        }
 
         auto st = sock->invoke(sock->Connection->WskGetRemoteAddress, sock->Self, RemoteAddress, irp.get());
         return irp.wait_for_completion(st);
@@ -562,6 +588,7 @@ PAGED NTSTATUS wsk::getremoteaddr(_In_ SOCKET *sock, _Out_ SOCKADDR *RemoteAddre
 /*
  * Error if optval is ULONG, one byte is written actually.
  */
+_IRQL_requires_same_
 _IRQL_requires_max_(APC_LEVEL)
 PAGED NTSTATUS wsk::get_keepalive(_In_ SOCKET *sock, _Out_ bool &optval)
 {
@@ -573,65 +600,75 @@ PAGED NTSTATUS wsk::get_keepalive(_In_ SOCKET *sock, _Out_ bool &optval)
  * TCP_NODELAY is not supported, see WSK_FLAG_NODELAY.
  * TCP_KEEPIDLE default is 2*60*60 sec.
  */
+_IRQL_requires_same_
 _IRQL_requires_max_(APC_LEVEL)
 PAGED NTSTATUS wsk::set_keepalive(_In_ SOCKET *sock, _In_ int idle, _In_ int cnt, _In_ int intvl)
 {
         PAGED_CODE();
 
         bool optval = true; // ULONG is OK too
-        if (auto err = setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, &optval, sizeof(optval))) {
-                return err;
+        auto st = setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, &optval, sizeof(optval));
+        if (!NT_SUCCESS(st)) {
+                return st;
         }
 
         static_assert(sizeof(idle) == sizeof(ULONG));
 
         if (idle > 0) {
-                if (auto err = setsockopt(sock, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle))) { // seconds
-                        return err;
+                st = setsockopt(sock, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle)); // seconds
+                if (!NT_SUCCESS(st)) {
+                        return st;
                 }
         }
 
         if (cnt > 0) {
-                if (auto err = setsockopt(sock, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt))) {
-                        return err;
+                st = setsockopt(sock, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+                if (!NT_SUCCESS(st)) {
+                        return st;
                 }
         }
 
         if (intvl > 0) {
-                if (auto err = setsockopt(sock, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl))) { // seconds
-                        return err;
+                st = setsockopt(sock, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl)); // seconds
+                if (!NT_SUCCESS(st)) {
+                        return st;
                 }
         }
 
         return STATUS_SUCCESS;
 }
 
+_IRQL_requires_same_
 _IRQL_requires_max_(APC_LEVEL)
 PAGED NTSTATUS wsk::get_keepalive_opts(_In_ SOCKET *sock, _Out_opt_ int *idle, _Out_opt_ int *cnt, _Out_opt_ int *intvl)
 {
         PAGED_CODE();
 
         if (idle) {
-                if (auto err = getsockopt(sock, IPPROTO_TCP, TCP_KEEPIDLE, idle, sizeof(*idle))) {
-                        return err;
+                auto st = getsockopt(sock, IPPROTO_TCP, TCP_KEEPIDLE, idle, sizeof(*idle));
+                if (!NT_SUCCESS(st)) {
+                        return st;
                 }
         }
 
         if (cnt) {
-                if (auto err = getsockopt(sock, IPPROTO_TCP, TCP_KEEPCNT, cnt, sizeof(*cnt))) {
-                        return err;
+                auto st = getsockopt(sock, IPPROTO_TCP, TCP_KEEPCNT, cnt, sizeof(*cnt));
+                if (!NT_SUCCESS(st)) {
+                        return st;
                 }
         }
 
         if (intvl) {
-                if (auto err = getsockopt(sock, IPPROTO_TCP, TCP_KEEPINTVL, intvl, sizeof(*intvl))) {
-                        return err;
+                auto st = getsockopt(sock, IPPROTO_TCP, TCP_KEEPINTVL, intvl, sizeof(*intvl));
+                if (!NT_SUCCESS(st)) {
+                        return st;
                 }
         }
 
         return STATUS_SUCCESS;
 }
 
+_IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED NTSTATUS wsk::initialize()
 {
@@ -646,6 +683,7 @@ PAGED NTSTATUS wsk::initialize()
         return st;
 }
 
+_IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED void wsk::shutdown()
 {
@@ -657,6 +695,7 @@ PAGED void wsk::shutdown()
         }
 }
 
+_IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 const char* wsk::ReceiveEventFlags(_Out_writes_bytes_(len) char *buf, _In_ size_t len, _In_ ULONG Flags)
 {
@@ -668,6 +707,7 @@ const char* wsk::ReceiveEventFlags(_Out_writes_bytes_(len) char *buf, _In_ size_
         return st != STATUS_INVALID_PARAMETER ? buf : "ReceiveEventFlags invalid parameter";
 }
 
+_IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 const char* wsk::DisconnectEventFlags(_Out_writes_bytes_(len) char *buf, _In_ size_t len, _In_ ULONG Flags)
 {
