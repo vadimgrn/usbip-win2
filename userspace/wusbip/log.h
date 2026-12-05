@@ -6,6 +6,8 @@
 
 #include <wx/log.h>
 #include <wx/event.h>
+#include <wx/textctrl.h>
+#include <wx/weakref.h>
 
 class wxMenuItem;
 
@@ -28,7 +30,7 @@ public:
         bool set_font_size(_In_ int pt);
 
 private:
-        wxTextCtrl *m_ctrl = do_get_control();
+        wxWeakRef<wxTextCtrl> m_ctrl = do_get_control();
 
         wxTextCtrl *do_get_control();
         wxFont get_font() const;
@@ -51,7 +53,8 @@ private:
 namespace usbip
 {
 
-void enable_library_log(_In_ bool enable);
-bool is_library_log_enabled();
+void init_library_log();
+void enable_library_log(_In_ bool enable) noexcept;
+bool is_library_log_enabled() noexcept;
 
 } // namespace usbip

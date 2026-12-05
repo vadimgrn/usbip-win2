@@ -15,6 +15,9 @@ using namespace usbip;
 
 auto do_set_font_size(_In_ wxWindow *wnd, _In_ int pt)
 {
+        if (pt <= 0) {
+                return false;
+        }
         auto font = wnd->GetFont();
         font.SetPointSize(pt);
         return wnd->SetFont(font);
@@ -37,7 +40,9 @@ void usbip::change_font_size(_Inout_ wxFont &font, _In_ int dir)
         auto pt = !dir ? wxNORMAL_FONT->GetPointSize() :
                    font.GetPointSize() + (dir > 0 ? 1 : -1);
 
-        font.SetPointSize(pt);
+        if (pt > 0) {
+                font.SetPointSize(pt);
+        }
 }
 
 bool usbip::change_font_size(_In_ wxWindow *wnd, _In_ int dir, _In_ bool recursive)

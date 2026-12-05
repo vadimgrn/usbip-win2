@@ -54,6 +54,8 @@ NTSTATUS usbip::set_cmd_submit_usbip_header(
 	_Out_ header &hdr, _Inout_ device_ctx &dev, _In_ const USB_ENDPOINT_DESCRIPTOR &epd,
 	_In_ ULONG TransferFlags, _In_ ULONG TransferBufferLength, _In_ setup_dir setup_out)
 {
+        hdr = {};
+
         if (TransferBufferLength > MAXINT32) { // transfer_buffer_length is INT32
                 Trace(TRACE_LEVEL_ERROR, "TransferBufferLength %lu exceeds protocol maximum", TransferBufferLength);
                 return STATUS_INVALID_PARAMETER;
@@ -74,7 +76,7 @@ NTSTATUS usbip::set_cmd_submit_usbip_header(
 
 	hdr.command = CMD_SUBMIT;
 	hdr.seqnum = next_seqnum(dev, !dir_out);
-	hdr.devid = dev.devid();
+	hdr.devid = dev.attributes().hw.devid;
 	hdr.direction = dir_out ? direction::out : direction::in;
 	hdr.ep = usb_endpoint_num(epd);
 
@@ -84,7 +86,6 @@ NTSTATUS usbip::set_cmd_submit_usbip_header(
 	r.start_frame = 0;
 	r.number_of_packets = number_of_packets_non_isoch;
 	r.interval = epd.bInterval;
-	RtlZeroMemory(r.setup, sizeof(r.setup));
 
 	return STATUS_SUCCESS;
 }
@@ -94,8 +95,9 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 void usbip::set_cmd_unlink_usbip_header(
 	_Out_ header &hdr, _Inout_ device_ctx &dev, _In_ seqnum_t seqnum_unlink)
 {
+	hdr = {};
 	hdr.command = CMD_UNLINK;
-	hdr.devid = dev.devid();
+	hdr.devid = dev.attributes().hw.devid;
 	hdr.direction = direction::out;
 	hdr.seqnum = next_seqnum(dev, hdr.direction);
 	hdr.ep = 0;

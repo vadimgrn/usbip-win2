@@ -57,15 +57,19 @@ public:
 class sync_irp
 {
 public:
+        _IRQL_requires_same_
         _IRQL_requires_max_(DISPATCH_LEVEL)
         sync_irp() { ctor(); } // works for allocations on stack
 
+        _IRQL_requires_same_
         _IRQL_requires_max_(DISPATCH_LEVEL)
         ~sync_irp() { dtor(); }
 
+        _IRQL_requires_same_
         _IRQL_requires_max_(DISPATCH_LEVEL)
         NTSTATUS ctor(_In_ CCHAR StackSize = 1, _In_ bool ChargeQuota = false);
 
+        _IRQL_requires_same_
         _IRQL_requires_max_(DISPATCH_LEVEL)
         void dtor();
 
@@ -76,16 +80,24 @@ public:
         constexpr auto operator !(this auto&& self) { return !self.m_irp; }
 
         constexpr auto get(this auto&& self) { return self.m_irp; }
+
         constexpr auto operator ->(this auto&& self)
         {
                 NT_ASSERT(self.m_irp);
                 return self.m_irp;
         }
-        constexpr auto& operator *(this auto&& self) { NT_ASSERT(self.m_irp); return *self.m_irp; }
 
+        constexpr auto& operator *(this auto&& self)
+        {
+                NT_ASSERT(self.m_irp);
+                return *self.m_irp;
+        }
+
+        _IRQL_requires_same_
         _IRQL_requires_max_(APC_LEVEL)
         PAGED NTSTATUS wait_for_completion(_Inout_ NTSTATUS &status);
 
+        _IRQL_requires_same_
         _IRQL_requires_max_(DISPATCH_LEVEL)
         void reset();
 
@@ -165,6 +177,14 @@ inline void CompleteRequest(_In_ IRP *irp)
 {
         IoCompleteRequest(irp, IO_NO_INCREMENT);
 }
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED NTSTATUS device_io_control(
+        _In_ DEVICE_OBJECT *devobj, _In_ ULONG ioctl_code,
+        _In_reads_bytes_opt_(in_len) void *in_buf, _In_ ULONG in_len,
+        _Out_writes_bytes_opt_(out_len) void *out_buf, _In_ ULONG out_len,
+        _In_ bool internal = false);
 
 } // namespace libdrv
 

@@ -16,6 +16,18 @@ namespace usbip
 {
 
 /**
+ * @return string view of s up to maxlen chars, or empty if s is null, empty,
+ *         or not null-terminated within maxlen
+ */
+USBIP_API std::string_view to_string_view(_In_opt_ const char *s, size_t maxlen) noexcept;
+
+template<size_t N>
+inline std::string_view to_string_view(_In_ const char (&s)[N]) noexcept
+{
+        return to_string_view(s, N);
+}
+
+/**
  * Trims trailing characters (by default whitespace: space, tab, CR, LF).
  */
 USBIP_API std::wstring_view trim_right(_In_ std::wstring_view s, _In_ std::wstring_view chars = L" \t\r\n") noexcept;
@@ -40,8 +52,8 @@ USBIP_API bool equal_ordinal(_In_ std::wstring_view a, _In_ std::wstring_view b,
  * Empty strings or strings beginning with L'\0' will be skipped.
  * If string has L'\0', characters after it will not be included.
  * @return multi-sz string
- * Examples: 
- * {"aaa\0\zzz", "\0", "bbb", ""} -> "aaa\0\bbb\0\0"
+ * Examples:
+ * {"aaa\0zzz", "\0", "bbb", ""} -> "aaa\0bbb\0\0"
  * {} -> "\0\0"
  */
 USBIP_API std::wstring make_multi_sz(_In_ const std::vector<std::wstring> &v);
@@ -53,9 +65,9 @@ USBIP_API std::wstring make_multi_sz(_In_ const std::vector<std::wstring> &v);
  * @return vector of strings that does not contain empty strings
  *
  * Examples:
- * "aaa\0\bbb\0\0" -> {"aaa", "bbb"}
- * "aaa\0\bbb\0\0\ccc" -> {"aaa", "bbb"}
- * "\0aaa\0\bbb\0\0" -> {}
+ * "aaa\0bbb\0\0" -> {"aaa", "bbb"}
+ * "aaa\0bbb\0\0ccc" -> {"aaa", "bbb"}
+ * "\0aaa\0bbb\0\0" -> {}
  */
 USBIP_API std::vector<std::wstring> split_multi_sz(_In_ std::wstring_view str);
 

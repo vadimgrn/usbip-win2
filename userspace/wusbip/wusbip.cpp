@@ -127,10 +127,12 @@ void log(_In_ const device_state &st)
         auto &d = st.device;
         auto &loc = d.config.location;
 
+        wxString recv_mode = to_config_string(d.config.recv_mode);
+
         auto s = std::format("{}:{}/{} {}, port {}, devid {:x}, speed {}, vid {:x}, pid {:x}, serial '{}', {}, source {:x}",
                               loc.hostname, loc.service, loc.busid, vhci::get_state_str(st.state), d.port, d.devid,
                               static_cast<int>(d.speed), d.vendor, d.product, d.config.serial,
-                              to_string(d.config.recv_mode).utf8_string(), st.source_id);
+                              recv_mode.utf8_string(), st.source_id);
 
         wxLogVerbose(L"%s", wxString::FromUTF8(s));
 }
@@ -397,7 +399,9 @@ auto get_saved()
                         continue;
                 }
 
-                validate_receive_mode(dev[COL_RECEIVE_MODE]);
+                auto recv_mode = to_receive_mode(dev[COL_RECEIVE_MODE]);
+                dev[COL_RECEIVE_MODE] = to_string(recv_mode);
+
                 result.push_back(std::move(dev));
         }
 
@@ -1483,8 +1487,14 @@ void MainFrame::save(_In_ const wxTreeListItems &devices)
                 cfg.Write(g_key_url, url);
 
                 for (auto [key, col] : get_saved_keys()) {
-                        auto &value = tree.GetItemText(dev, col);
-                        cfg.Write(key, value);
+
+                        if (auto &value = tree.GetItemText(dev, col); col == COL_RECEIVE_MODE) {
+                                auto m = to_receive_mode(value);
+                                auto s = to_config_string(m);
+                                cfg.Write(key, s);
+                        } else {
+                                cfg.Write(key, value);
+                        }
                 }
 
                 if (is_checked(dev, COL_PERSISTENT)) {

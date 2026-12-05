@@ -154,7 +154,7 @@ void libdrv::byteswap_header(_Inout_ header &hdr, _In_ swap_dir dir)
 		bswap(hdr.ret_unlink);
 		break;
         default:
-                NT_ASSERT(!"invalid request_type");
+                NT_ASSERT(dir == swap_dir::net2host);
 	}
 
 	if (dir == swap_dir::host2net) {

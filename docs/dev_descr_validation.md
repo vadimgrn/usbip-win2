@@ -165,3 +165,4 @@ When descriptor validation fails, `USBHUB3.sys` maps internal failure codes to P
 | `0x40010002` | **`USB\RESET_FAILURE`** | *Unknown USB Device (Port Reset Failed)* | Port reset / handshake failed. |
 
 When any of these occur, `USBHUB3.sys!HUBMISC_ReportPnPFailureProblem` assigns **Code 43** (`CM_PROB_FAILED_POST_START`), disables the port, and logs the ETW event `USBHUB3_ETW_EVENT_DESCRIPTOR_VALIDATION_FAILURE` containing the specific error subcode (`0x45`–`0x4F`, `0xF6`).
+

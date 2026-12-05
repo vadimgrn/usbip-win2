@@ -42,12 +42,12 @@ public:
         _IRQL_requires_same_
         _IRQL_requires_max_(DISPATCH_LEVEL)
         unique_ptr_t(_In_ POOL_TYPE PoolType, _In_ SIZE_T NumberOfBytes) :
-                unique_ptr_t(ExAllocatePoolZero(PoolType, NumberOfBytes, pooltag)) {}
+                unique_ptr_t(NumberOfBytes ? ExAllocatePoolZero(PoolType, NumberOfBytes, pooltag) : nullptr) {}
 
         _IRQL_requires_same_
         _IRQL_requires_max_(DISPATCH_LEVEL)
         unique_ptr_t(_In_ const uninitialized_t&, _In_ POOL_TYPE PoolType, _In_ SIZE_T NumberOfBytes) :
-                unique_ptr_t(ExAllocatePoolUninitialized(PoolType, NumberOfBytes, pooltag)) {}
+                unique_ptr_t(NumberOfBytes ? ExAllocatePoolUninitialized(PoolType, NumberOfBytes, pooltag) : nullptr) {}
 
         unique_ptr_t(const unique_ptr_t&) = delete;
         unique_ptr_t& operator=(const unique_ptr_t&) = delete;

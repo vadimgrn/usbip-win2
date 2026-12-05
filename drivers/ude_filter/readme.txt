@@ -1,6 +1,6 @@
 This is a device-specific upper filter driver which is required for Emulated Host Controller driver usbip2_ude.
 UDE doesn't propagate correctly SELECT_CONFIGURATION/SELECT_INTERFACE and this is a major issue.
-This driver fixes that. 
+This driver fixes that.
 
 DRIVER_ADD_DEVICE routine will be called by PnP Manager for each PDO with HWID USB\ROOT_HUB30.
 The driver creates Filter Device Object for PDO located on Emulated Host Controller.
@@ -49,7 +49,7 @@ if pass IRP_MJ_PNP/IRP_MN_QUERY_ID. If pass IRP_MJ_PNP only, the callback will n
 ### Alternative implementation
 
 Commit "Use AddFilter directive instead of AddReg/DelReg", af6715703d71a3acce9039fee78fb366ae9256f9
-It installs an upper filter for all Class=USB devices. 
+It installs an upper filter for all Class=USB devices.
 The critical issue is the same as for the first solution, but there are more affected devices:
      dvi:           Class filters modified, class devices must be restarted.
      dvi:      Restarting all devices in {36fc9e60-c465-11cf-8056-444553540000} class.

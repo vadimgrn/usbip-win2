@@ -12,16 +12,25 @@
 #include <wx/textctrl.h>
 #include <wx/persist/toplevel.h>
 
+#include <atomic>
 #include <memory>
 #include <vector>
 
+namespace
+{
+
+std::atomic<bool> g_library_log_enabled{};
+
+} // namespace
+
+
 LogWindow::LogWindow(
-        _In_ wxWindow *parent, 
+        _In_ wxWindow *parent,
         _In_ const wxMenuItem *log_toggle,
         _In_ const wxMenuItem *font_incr,
         _In_ const wxMenuItem *font_decr,
         _In_ const wxMenuItem *font_dflt
-) : 
+) :
         wxLogWindow(parent, _("Log records"), false)
 {
         wxASSERT(log_toggle);
@@ -35,20 +44,25 @@ LogWindow::LogWindow(
         wnd->Bind(wxEVT_COMMAND_MENU_SELECTED, &LogWindow::on_font_increase, this, font_incr->GetId());
         wnd->Bind(wxEVT_COMMAND_MENU_SELECTED, &LogWindow::on_font_decrease, this, font_decr->GetId());
         wnd->Bind(wxEVT_COMMAND_MENU_SELECTED, &LogWindow::on_font_default, this, font_dflt->GetId());
-        m_ctrl->Bind(wxEVT_MOUSEWHEEL, &LogWindow::on_mouse_wheel, this);
+
+        if (m_ctrl) {
+                m_ctrl->Bind(wxEVT_MOUSEWHEEL, &LogWindow::on_mouse_wheel, this);
+        }
 
         wxPersistentRegisterAndRestore(wnd, wxString::FromAscii(__func__));
 
-        if (wxSystemSettings::GetAppearance().IsDark()) {
+        if (m_ctrl && wxSystemSettings::GetAppearance().IsDark()) {
                 m_ctrl->SetDefaultStyle(*wxWHITE);
         }
 }
 
 wxTextCtrl* LogWindow::do_get_control()
 {
-        for (auto fr = GetFrame(); auto child: fr->GetChildren()) {
-                if (auto ctrl = wxDynamicCast(child, wxTextCtrl)) {
-                        return ctrl;
+        if (auto fr = GetFrame()) {
+                for (auto child: fr->GetChildren()) {
+                        if (auto ctrl = wxDynamicCast(child, wxTextCtrl)) {
+                                return ctrl;
+                        }
                 }
         }
 
@@ -58,6 +72,10 @@ wxTextCtrl* LogWindow::do_get_control()
 
 wxFont LogWindow::get_font() const
 {
+        if (!(GetFrame() && m_ctrl)) {
+                return *wxNORMAL_FONT;
+        }
+
         auto &attr = m_ctrl->GetDefaultStyle();
         auto font = attr.GetFont();
 
@@ -75,11 +93,14 @@ int LogWindow::get_font_size() const
 
 bool LogWindow::set_font_size(_In_ int pt)
 {
+        if (!(pt > 0 && m_ctrl && GetFrame())) {
+                return false;
+        }
+
         wxTextAttr attr;
         attr.SetFontPointSize(pt);
 
-        auto lines = m_ctrl->GetNumberOfLines();
-        auto end = m_ctrl->XYToPosition(0, lines - 1);
+        auto end = m_ctrl->GetLastPosition();
 
         return m_ctrl->SetStyle(0, end, attr) && // for existing lines
                m_ctrl->SetDefaultStyle(attr); // for new lines
@@ -152,32 +173,40 @@ void LogWindow::on_font_default(_In_ wxCommandEvent&)
 
 void LogWindow::on_mouse_wheel(_In_ wxMouseEvent &event)
 {
-        wxASSERT(event.GetEventObject() == m_ctrl);
+        wxASSERT(event.GetEventObject() == m_ctrl.get());
 
-        if (event.GetModifiers() == wxMOD_CONTROL) { // only Ctrl is depressed
-                auto dir = event.GetWheelRotation();
+        if (auto dir = event.GetWheelRotation();
+            dir && event.GetModifiers() == wxMOD_CONTROL &&
+            event.GetWheelAxis() == wxMOUSE_WHEEL_VERTICAL) {
                 change_font_size(dir);
+        } else {
+                event.Skip();
         }
 }
 
 /*
- * wxLogXXX throws exception 'Incorrect format specifier' if use something like wxLogXXX(get_str()) 
- * and get_str() result contains '%'. 
+ * wxLogXXX throws exception 'Incorrect format specifier' if use something like wxLogXXX(get_str())
+ * and get_str() result contains '%'.
  * wxLogVerbose(L"lib: " + wxString::FromUTF8(s)) can throw exception for this reason too.
  */
-void usbip::enable_library_log(_In_ bool enable)
+void usbip::init_library_log()
 {
-        libusbip::output_func_type f;
+        auto f = [] (auto s)
+        {
+                if (g_library_log_enabled.load(std::memory_order_relaxed)) {
+                        wxLogVerbose(L"lib: %s", wxString::FromUTF8(s)); // see comments
+                }
+        };
 
-        if (enable) {
-                f = [] (auto s) { wxLogVerbose(L"lib: %s", wxString::FromUTF8(s)); }; // see comments
-        }
-
-        libusbip::set_debug_output(f);
+        libusbip::set_debug_output(std::move(f));
 }
 
-bool usbip::is_library_log_enabled()
+void usbip::enable_library_log(_In_ bool enable) noexcept
 {
-        auto &f = libusbip::get_debug_output();
-        return static_cast<bool>(f);
+        g_library_log_enabled.store(enable, std::memory_order_relaxed);
+}
+
+bool usbip::is_library_log_enabled() noexcept
+{
+        return g_library_log_enabled.load(std::memory_order_relaxed);
 }

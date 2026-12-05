@@ -7,6 +7,7 @@
 #include "ring_buffer.tmh"
 
 #include "driver.h"
+#include <usbip/proto.h>
 
 using namespace libdrv;
 
@@ -25,7 +26,10 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS usbip::realloc(_Inout_ ring_buffer_data* &data, _In_ size_t bytes)
 {
         enum : size_t {
-                MB = 1024*1024, MAX_BYTES = 4*MB,
+                MB = 1024*1024,
+                MAX_URB_BYTES = 4*MB,
+                MAX_PDU_OVERHEAD = sizeof(header) + max_iso_packets*sizeof(iso_packet_descriptor),
+                MAX_BYTES = MAX_URB_BYTES + MAX_PDU_OVERHEAD,
                 struct_overhead = sizeof(*data)
         };
 
@@ -35,7 +39,7 @@ NTSTATUS usbip::realloc(_Inout_ ring_buffer_data* &data, _In_ size_t bytes)
         }
 
         if (bytes > MAX_BYTES) {
-                Trace(TRACE_LEVEL_ERROR, "Requested data bytes %Iu exceeds %IuMB limit", bytes, MAX_BYTES/MB);
+                Trace(TRACE_LEVEL_ERROR, "Requested data bytes %Iu exceeds %Iu bytes limit", bytes, MAX_BYTES);
                 return STATUS_INVALID_PARAMETER;
         }
 

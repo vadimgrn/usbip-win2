@@ -16,21 +16,21 @@
                                                                  \
         WPP_DEFINE_BIT(FLAG_GENERAL)                             \
         WPP_DEFINE_BIT(FLAG_DBG)                                 \
-        )                             
+        )
 
 #define WPP_FLAG_LEVEL_LOGGER(flag, level) \
-	WPP_LEVEL_LOGGER(flag)
+        WPP_LEVEL_LOGGER(flag)
 
 #define WPP_FLAG_LEVEL_ENABLED(flag, level) \
-	(WPP_LEVEL_ENABLED(flag) && WPP_CONTROL(WPP_BIT_ ## flag).Level >= level)
+        (WPP_LEVEL_ENABLED(flag) && WPP_CONTROL(WPP_BIT_ ## flag).Level >= level)
 
 #define WPP_LEVEL_FLAGS_LOGGER(level, flags) \
-	WPP_LEVEL_LOGGER(flags)
+        WPP_LEVEL_LOGGER(flags)
 
 #define WPP_LEVEL_FLAGS_ENABLED(level, flags) \
-	(WPP_LEVEL_ENABLED(flags) && WPP_CONTROL(WPP_BIT_ ## flags).Level >= level)
+        (WPP_LEVEL_ENABLED(flags) && WPP_CONTROL(WPP_BIT_ ## flags).Level >= level)
 
-//           
+//
 // WPP orders static parameters before dynamic parameters. To support the Trace function
 // defined below which sets FLAGS=FLAG_GENERAL, a custom macro must be defined to
 // reorder the arguments to what the .tpl configuration file expects.

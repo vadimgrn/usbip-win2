@@ -63,14 +63,14 @@ bool usbip::cancel_vhci_io()
 }
 
 /*
- * Native Windows implementation uses MessageBox to show dialog. Because of this, 
- * idle events will not be handled and wxLogXXX output will be flushed 
+ * Native Windows implementation uses MessageBox to show dialog. Because of this,
+ * idle events will not be handled and wxLogXXX output will be flushed
  * when the dialog is closed. Moreover, the app will not show device state changes.
- * 
+ *
  * if (auto msgbox = FindWindowEx(dlg.GetHWND(), nullptr, L"#32770", caption.wc_str())) { // find MessageBox window
  *         PostMessage(msgbox, WM_CLOSE, 0, 0); // the same as cancel
  * }
- * 
+ *
  * @see src/msw/msgdlg.cpp, wxGenericMessageDialog
  * @see src/msw/dialog.cpp, wxMessageDialog
  */
@@ -104,7 +104,14 @@ void usbip::run_cancellable(
                 [[maybe_unused]] auto ok = SetEvent(evt);
                 wxASSERT(ok);
 
-                dlg.CallAfter(&wxGenericMessageDialog::EndModal, 0); // QueueEvent to GUI thread, see ShowModal()
+                auto cb = [&dlg] // QueueEvent to GUI thread, see ShowModal()
+                {
+                        if (dlg.IsModal()) {
+                                dlg.EndModal(0);
+                        }
+                };
+
+                dlg.CallAfter(std::move(cb));
         };
 
         std::jthread thread(std::move(f));

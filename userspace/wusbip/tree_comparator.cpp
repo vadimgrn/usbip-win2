@@ -7,13 +7,15 @@
 #include "wxutils.h"
 #include "utils.h"
 
+#include <limits>
+
 namespace
 {
 
 using namespace usbip;
 
 /*
- * @param busid hub-port[.port]... 
+ * @param busid hub-port[.port]...
  */
 auto parse_busid(_In_ const wxString &busid)
 {
@@ -31,7 +33,13 @@ auto parse_busid(_In_ const wxString &busid)
 
         for (auto ch : busid) {
                 if (usbip::isdigit(ch)) {
-                        val = 10*val + (ch - L'0');
+                        auto digit = ch - L'0';
+                        auto lval = 10LL*val + digit;
+                        if (lval > std::numeric_limits<int>::max()) {
+                                v.clear();
+                                return v;
+                        }
+                        val = static_cast<int>(lval);
                         has_val = true;
                 } else if (ch == sep && has_val) {
                         v.push_back(val);
@@ -63,14 +71,28 @@ int TreeListItemComparator::Compare(
         auto &right = tree->GetItemText(second, column);
 
         if (column == COL_BUSID && tree->GetItemParent(first) != tree->GetRootItem()) {
-                if (auto a = parse_busid(left), b = parse_busid(right); !(a.empty() || b.empty())) {
-                        auto ret = a <=> b;
-                        return ret < 0 ? -1 : (ret > 0 ? 1 : 0);
+                auto a = parse_busid(left);
+                auto b = parse_busid(right);
+
+                if (a.empty() != b.empty()) {
+                        return a.empty() ? 1 : -1;
+                }
+                if (!a.empty()) {
+                        if (auto ret = a <=> b; ret != 0) {
+                                return ret < 0 ? -1 : 1;
+                        }
                 }
         } else if (column == COL_SPEED) {
-                if (auto a = get_speed_val(left), b = get_speed_val(right); a && b) {
-                        auto ret = *a <=> *b;
-                        return ret < 0 ? -1 : (ret > 0 ? 1 : 0);
+                auto a = get_speed_val(left);
+                auto b = get_speed_val(right);
+
+                if (a.has_value() != b.has_value()) {
+                        return a ? -1 : 1;
+                }
+                if (a) {
+                        if (auto ret = *a <=> *b; ret != 0) {
+                                return ret < 0 ? -1 : 1;
+                        }
                 }
         }
 

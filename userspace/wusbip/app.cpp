@@ -13,7 +13,7 @@ namespace
 {
 
 using namespace usbip;
-        
+
 auto read_appearance(_In_ const wchar_t *key)
 {
         using enum wxApp::Appearance;
@@ -23,7 +23,7 @@ auto read_appearance(_In_ const wchar_t *key)
         auto val = cfg.ReadLong(key, Sys);
 
         if (!(val >= Sys && val <= static_cast<long>(Dark))) {
-                wxLogDebug(_("Invalid value %s=%d"), key, val);
+                wxLogDebug(_("Invalid value %s=%ld"), key, val);
                 val = Sys;
         }
 
@@ -34,7 +34,7 @@ auto init_mainframe(_In_ wxApp::Appearance app)
 {
         wxString err;
 
-        if (auto read = usbip::init(err) ? vhci::open() : Handle()) {
+        if (auto read = usbip::init(err) ? vhci::open(true) : Handle{}) {
                 if (auto &frame = *MainFrame::create(std::move(read), static_cast<int>(app)); frame.start_in_tray()) {
                         frame.iconize_to_tray();
                 } else {
@@ -84,7 +84,7 @@ auto App::set_appearance() -> Appearance
         auto app = read_appearance(m_appearance);
 
         if (auto res = SetAppearance(app); res != AppearanceResult::Ok) {
-                wxLogError(_("SetAppearance(%d) error %d"), app, res);
+                wxLogError(_("SetAppearance(%d) error %d"), static_cast<int>(app), static_cast<int>(res));
         }
 
         return app;
@@ -94,6 +94,13 @@ void App::write_appearance(_In_ int val)
 {
         if (auto &cfg = *wxConfig::Get(); !cfg.Write(m_appearance, val)) {
                 wxLogError(_("Cannot write %s=%d"), m_appearance, val);
+        }
+}
+
+void App::delete_appearance()
+{
+        if (auto cfg = wxConfig::Get()) {
+                cfg->DeleteEntry(m_appearance);
         }
 }
 

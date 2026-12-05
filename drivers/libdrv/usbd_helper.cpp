@@ -37,6 +37,8 @@ enum {
  * Meaning of some errors differs for usb_submit_urb and urb->status, we would prefer urb->status.
  * See: https://www.kernel.org/doc/Documentation/usb/error-codes.txt
  */
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
 USBD_STATUS libdrv::to_windows_status_ex(_In_ int usbip_status, _In_ bool isoch)
 {
 	switch (auto status = static_cast<LONG64>(usbip_status);
@@ -87,6 +89,8 @@ USBD_STATUS libdrv::to_windows_status_ex(_In_ int usbip_status, _In_ bool isoch)
 	return USBD_STATUS_INVALID_PARAMETER;
 }
 
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
 int libdrv::to_linux_status(_In_ USBD_STATUS status)
 {
 	int err = 0;
@@ -186,6 +190,8 @@ enum {
  2.Direction is determined by bits of bmRequestType in the Setup packet (D7 Data Phase Transfer Direction) 
  3.Short data stage is legal (USB 2.0 8.5.3.2) and accepted by Windows, so URB_SHORT_NOT_OK must not be set
  */
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
 ULONG libdrv::to_windows_flags(_In_ UINT32 transfer_flags, _In_ bool dir_in, _In_ USBD_PIPE_TYPE pipe_type)
 {
 	ULONG TransferFlags = dir_in ? USBD_TRANSFER_DIRECTION_IN : USBD_TRANSFER_DIRECTION_OUT;
@@ -210,6 +216,8 @@ ULONG libdrv::to_windows_flags(_In_ UINT32 transfer_flags, _In_ bool dir_in, _In
  * Only bulk and interrupt IN endpoints treat short transfers as errors unless
  * USBD_SHORT_TRANSFER_OK is explicitly set.
  */
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
 UINT32 libdrv::to_linux_flags(_In_ ULONG TransferFlags, _In_ bool dir_in, _In_ USBD_PIPE_TYPE pipe_type)
 {
 	UINT32 flags = 0;

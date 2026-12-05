@@ -64,10 +64,19 @@ public:
 
 	_IRQL_requires_same_
 	_IRQL_requires_max_(DISPATCH_LEVEL)
-	void reset(_In_opt_ URB *urb = nullptr)
+	void reset()
 	{
-		if (m_urb != urb) {
-			urb_ptr(m_handle, urb).swap(*this);
+		if (m_urb) {
+			urb_ptr(m_handle, nullptr).swap(*this);
+		}
+	}
+
+	_IRQL_requires_same_
+	_IRQL_requires_max_(DISPATCH_LEVEL)
+	void reset(_In_ USBD_HANDLE handle, _In_opt_ URB *urb)
+	{
+		if (!(m_handle == handle && m_urb == urb)) {
+			urb_ptr(handle, urb).swap(*this);
 		}
 	}
 

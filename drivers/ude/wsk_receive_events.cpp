@@ -24,30 +24,51 @@ using namespace libdrv;
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
+bool process_pdu(
+        _In_ UDECXUSBDEVICE device, _Inout_ device_ctx &dev, _Inout_ ring_buffer &rb,
+        _In_ const header &hdr, _In_ size_t pdu_size)
+{
+        auto request = ret_command(hdr, dev);
+        if (!request) {
+                rb.skip(pdu_size);
+                return true;
+        }
+
+        auto expected = rb.size() - pdu_size;
+        rb.skip(sizeof(hdr));
+
+        wsk_context ctx {
+                .dev = &dev,
+                .request = request,
+                .hdr = hdr
+        };
+
+        auto st = ret_submit(ctx); // must consume payload
+
+        auto ok = rb.size() == expected;
+        if (!ok) [[unlikely]] {
+                Trace(TRACE_LEVEL_ERROR, "dev %04x, ring buffer size %Iu != %Iu",
+                                          ptr04x(device), rb.size(), expected);
+                if (NT_SUCCESS(st)) {
+                        st = STATUS_INVALID_BUFFER_SIZE;
+                }
+        }
+
+        device::enqueue_for_completion(request, st);
+        return ok;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
 auto received(_In_ UDECXUSBDEVICE device, _Inout_ device_ctx &dev, _In_ const char *data, _In_ size_t len)
 {
         NT_ASSERT(len);
 
-        wsk_context ctx{ .dev = &dev };
-        auto &hdr = ctx.hdr;
-
+        header hdr;
         ring_buffer rb(dev.recv_buf);
+        NT_ASSERT(rb.capacity() >= sizeof(hdr));
 
         for (auto has_hdr = rb.peek(hdr); len || has_hdr; has_hdr = rb.peek(hdr)) {
-
-                if (!has_hdr && len > rb.available()) {
-                        if (len > static_cast<size_t>(-1) - rb.size()) [[unlikely]] {
-                                Trace(TRACE_LEVEL_ERROR, "dev %04x, receive indication size overflow", ptr04x(device));
-                                return false;
-                        }
-
-                        auto st = realloc(dev.recv_buf, rb.size() + len);
-                        if (NT_ERROR(st)) {
-                                return false;
-                        }
-                        rb = ring_buffer(dev.recv_buf);
-                        TraceDbg("dev %04x, ring buffer capacity %Iu", ptr04x(device), rb.capacity());
-                }
 
                 if (auto n = rb.write(data, len)) {
                         data += n;
@@ -65,39 +86,33 @@ auto received(_In_ UDECXUSBDEVICE device, _Inout_ device_ctx &dev, _In_ const ch
                         return false;
                 }
 
-                size_t expected;
-                if (!get_total_size(expected, hdr)) [[unlikely]] {
+                size_t pdu_size;
+                if (!get_total_size(pdu_size, hdr)) [[unlikely]] {
                         Trace(TRACE_LEVEL_ERROR, "dev %04x, invalid PDU", ptr04x(device));
                         return false;
                 }
 
-                if (rb.capacity() < expected) [[unlikely]] {
-                        auto st = realloc(dev.recv_buf, expected);
-                        if (NT_ERROR(st)) {
+                if (rb.capacity() < pdu_size) [[unlikely]] {
+
+                        auto st = realloc(dev.recv_buf, pdu_size);
+                        if (!NT_SUCCESS(st)) {
                                 return false;
                         }
+
                         rb = ring_buffer(dev.recv_buf);
                         TraceDbg("dev %04x, ring buffer capacity %Iu", ptr04x(device), rb.capacity());
+
+                        if (auto n = rb.write(data, len)) {
+                                data += n;
+                                len -= n;
+                        }
                 }
 
-                if (rb.size() < expected) {
+                if (rb.size() < pdu_size) {
                         break;
                 }
 
-                if (ctx.request = ret_command(hdr, dev); !ctx.request) {
-                        rb.skip(expected);
-                        continue;
-                }
-
-                expected = rb.size() - expected;
-                rb.skip(sizeof(hdr));
-
-                auto st = ret_submit(ctx); // must consume payload
-                device::enqueue_for_completion(ctx.request, st);
-
-                if (rb.size() != expected) [[unlikely]] {
-                        Trace(TRACE_LEVEL_ERROR, "dev %04x, ring buffer size %Iu != %Iu", 
-                                                  ptr04x(device), rb.size(), expected);
+                if (!process_pdu(device, dev, rb, hdr, pdu_size)) [[unlikely]] {
                         return false;
                 }
         }
@@ -150,25 +165,32 @@ auto wsk_receive(
                 auto offset = buf.Offset; // only for the first MDL block
                 auto length = buf.Length;
 
-                for (auto mdl = buf.Mdl; mdl && length; mdl = mdl->Next, offset = 0) {
+                for (auto mdl = buf.Mdl; mdl && length; mdl = mdl->Next) {
+
+                        auto mdl_len = MmGetMdlByteCount(mdl);
+                        if (offset >= mdl_len) {
+                                offset -= mdl_len;
+                                continue;
+                        }
 
                         const ULONG priority = NormalPagePriority | MdlMappingNoExecute;
 
                         auto addr = (const char*)MmGetSystemAddressForMdlSafe(mdl, priority);
                         if (!addr) [[unlikely]] {
                                 Trace(TRACE_LEVEL_ERROR, "MmGetSystemAddressForMdlSafe error");
-                                return async_reattach(device, dev, STATUS_DATA_NOT_ACCEPTED);
+                                return async_reattach(device, dev, *BytesAccepted ? STATUS_SUCCESS : STATUS_DATA_NOT_ACCEPTED);
                         }
 
-                        SIZE_T len = MmGetMdlByteCount(mdl) - offset;
+                        SIZE_T len = mdl_len - offset;
                         len = min(len, length);
 
                         if (!received(device, dev, addr + offset, len)) [[unlikely]] {
-                                return async_reattach(device, dev, STATUS_DATA_NOT_ACCEPTED);
+                                return async_reattach(device, dev, *BytesAccepted ? STATUS_SUCCESS : STATUS_DATA_NOT_ACCEPTED);
                         }
 
                         *BytesAccepted += len;
                         length -= len;
+                        offset = 0;
                 }
         }
 
@@ -215,12 +237,12 @@ PAGED NTSTATUS usbip::events::start_receive_data(_In_ UDECXUSBDEVICE device)
         auto &dev = *get_device_ctx(device);
 
         auto st = realloc(dev.recv_buf, 1); // single page, for the beginning
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 return st;
         }
 
         st = wsk::event_callback_control(dev.sock(), wsk_event_mask, false);
-        if (NT_ERROR(st)) {
+        if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "event_callback_control %!STATUS!", st);
         }
         return st;
@@ -236,7 +258,7 @@ PAGED wdm::object_reference usbip::events::stop_receive_data(_In_ UDECXUSBDEVICE
         if (auto sock = dev.sock()) {
                 for (auto evt: wsk_events) {
                         auto st = wsk::event_callback_control(sock, WSK_EVENT_DISABLE | evt, true);
-                        if (NT_ERROR(st)) {
+                        if (!NT_SUCCESS(st)) {
                                 Trace(TRACE_LEVEL_ERROR, "event_callback_control(%#x) %!STATUS!", evt, st);
                         }
                 }
