@@ -232,6 +232,7 @@ enum class function { // 12 bit
         plugin_hardware_once,
         plugout_hardware_and_reattach,
         internal_get_port_isolation,
+        internal_filter_usb_request,
         isolate_port_volume,
 };
 
@@ -250,6 +251,7 @@ enum {
         PLUGIN_HARDWARE_ONCE = make(function::plugin_hardware_once),
         PLUGOUT_HARDWARE_AND_REATTACH = make(function::plugout_hardware_and_reattach), // for internal use only
         INTERNAL_GET_PORT_ISOLATION = make(function::internal_get_port_isolation, FILE_ANY_ACCESS),
+        INTERNAL_FILTER_USB_REQUEST = make(function::internal_filter_usb_request, FILE_ANY_ACCESS),
         ISOLATE_PORT_VOLUME = make(function::isolate_port_volume),
 };
 
@@ -300,9 +302,49 @@ struct get_port_isolation : base
 {
         int port; // IN/OUT, >= 1 or zero if an error
         void *pdo; // IN, DEVICE_OBJECT* of the USB PDO on port
-        UINT64 filter_token; // OUT, per-device random secret for ude_filter -> ude requests
+        UINT64 device_id; // OUT, monotonic non-zero per-device id for ude_filter -> vhci requests
         isolation_data data; // OUT
 };
+
+enum class filter_usb_op : UCHAR
+{
+        select_configuration = 1,
+        select_interface,
+        clear_endpoint_stall,
+};
+
+struct filter_pipe_mapping
+{
+        void *pipe_handle;
+        UCHAR endpoint_address;
+};
+
+struct filter_usb_request : base
+{
+        LONG usbd_status; // OUT, USBD_STATUS
+        UINT64 device_id; // IN, matches get_port_isolation::device_id
+        void *pipe_handle; // IN, clear_endpoint_stall
+        int port; // IN, >= 1
+        ULONG pipe_count; // IN, entries in pipes[] for select_configuration / select_interface
+        filter_usb_op op; // IN
+        UCHAR config_value; // IN, select_configuration (0 = unconfigured)
+        UCHAR interface_number; // IN, select_interface
+        UCHAR alternate_setting; // IN, select_interface
+        filter_pipe_mapping pipes[ANYSIZE_ARRAY]; // IN
+
+        static constexpr auto output_size() noexcept
+        {
+                return offset_plus_size(filter_usb_request, usbd_status);
+        }
+};
+static_assert(offsetof_ex(filter_usb_request, usbd_status) == sizeof(base)); // must be the first member
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+inline auto filter_usb_request_size(_In_ ULONG pipe_count) noexcept
+{
+        return offsetof_ex(filter_usb_request, pipes) + pipe_count*sizeof(*filter_usb_request::pipes);
+}
 
 /*
  * drive_letter:

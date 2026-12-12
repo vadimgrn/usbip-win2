@@ -168,7 +168,7 @@ struct device_ctx
         WDFDEVICE vhci; // parent, virtual (emulated) host controller interface
         device_isolation_ctx *iso; // non-null iff isolated (WDF context on UDECXUSBDEVICE)
 
-        UINT64 filter_token; // non-zero per-device secret for ude_filter -> ude requests (MSB set)
+        UINT64 id; // monotonic non-zero per-device id for ude_filter -> vhci requests
 
         UDECXUSBENDPOINT ep0; // default control pipe
         WDFSPINLOCK endpoint_list_lock; // for endpoint_ctx::entry

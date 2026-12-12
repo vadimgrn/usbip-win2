@@ -4,19 +4,13 @@
 
 #pragma once
 
-#include <wdm.h>
-struct _URB_CONTROL_TRANSFER_EX;
-
-namespace usbip 
-{
-        struct device_ctx;
-}
+#include <libdrv/wdf_cpp.h>
 
 namespace usbip::filter
 {
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-NTSTATUS unpack_request(_In_ device_ctx &dev, _Inout_ _URB_CONTROL_TRANSFER_EX &r);
+NTSTATUS handle_usb_request(_In_ WDFDEVICE vhci, _In_ WDFREQUEST request);
 
 } // namespace usbip::filter

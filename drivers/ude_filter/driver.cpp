@@ -223,8 +223,7 @@ PAGED bool is_hub_ioctl_allowed(_Inout_ filter_ext &fltr, _In_ IRP *irp)
 
         vhci::isolation_data iso;
         if (!get_hub_port_isolation(fltr, port, iso)) {
-                UINT64 dummy_token{};
-                auto st = query_port_isolation(fltr, static_cast<int>(port), nullptr, iso, dummy_token);
+                auto st = query_port_isolation(fltr, static_cast<int>(port), nullptr, iso);
                 if (st == STATUS_DEVICE_NOT_CONNECTED || st == STATUS_INVALID_PARAMETER) {
                         return true; // unoccupied or invalid port, let usbhub3 handle it
                 }

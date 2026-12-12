@@ -16,9 +16,6 @@
 #include "network.h"
 #include "ioctl.h"
 
-#include "filter_request.h"
-#include <ude_filter/request.h>
-
 #include <libdrv/irp.h>
 #include <libdrv/pdu.h>
 #include <libdrv/ch9.h>
@@ -313,13 +310,6 @@ auto control_transfer(
                 endp.PipeHandle = r.PipeHandle;
         }
 
-        if (filter::is_request(dev.filter_token, r)) {
-                auto st = filter::unpack_request(dev, r);
-                if (!NT_SUCCESS(st)) {
-                        return st;
-                }
-        }
-
         {
                 char buf_flags[USBD_TRANSFER_FLAGS_BUFSZ];
                 char buf_setup[USB_SETUP_PKT_STR_BUFSZ];
@@ -583,6 +573,55 @@ auto send_ep0_out(
         return ::send(dev.ep0, ctx, dev, true);
 }
 
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+auto make_set_configuration(_In_ UCHAR ConfigurationValue)
+{
+        return USB_DEFAULT_PIPE_SETUP_PACKET {
+                .bmRequestType{.B = USB_DIR_OUT | USB_TYPE_STANDARD | USB_RECIP_DEVICE},
+                .bRequest = USB_REQUEST_SET_CONFIGURATION,
+                .wValue{.W = ConfigurationValue},
+        };
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+auto make_set_interface(_In_ UCHAR InterfaceNumber, _In_ UCHAR AlternateSetting)
+{
+        return USB_DEFAULT_PIPE_SETUP_PACKET {
+                .bmRequestType{.B = USB_DIR_OUT | USB_TYPE_STANDARD | USB_RECIP_INTERFACE},
+                .bRequest = USB_REQUEST_SET_INTERFACE,
+                .wValue{.W = AlternateSetting},
+                .wIndex{.W = InterfaceNumber},
+        };
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+auto make_clear_endpoint_stall(_In_ UCHAR EndpointAddress)
+{
+        return USB_DEFAULT_PIPE_SETUP_PACKET {
+                .bmRequestType{.B = USB_DIR_OUT | USB_TYPE_STANDARD | USB_RECIP_ENDPOINT},
+                .bRequest = USB_REQUEST_CLEAR_FEATURE,
+                .wValue{.W = USB_FEATURE_ENDPOINT_STALL},
+                .wIndex{.W = EndpointAddress},
+        };
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+auto make_reset_port(_In_ USHORT port)
+{
+        static_assert(USB_RT_PORT == (USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_OTHER));
+
+        return USB_DEFAULT_PIPE_SETUP_PACKET {
+                .bmRequestType{.B = USB_RT_PORT},
+                .bRequest = USB_REQUEST_SET_FEATURE,
+                .wValue{.W = USB_PORT_FEAT_RESET},
+                .wIndex{.W = port},
+        };
+}
+
 } // namespace
 
 
@@ -622,56 +661,6 @@ void usbip::device::send_cmd_unlink_and_complete(_In_ UDECXUSBDEVICE device, _In
         }
 
         device::enqueue_for_completion(request, status);
-}
-
-_IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
-USB_DEFAULT_PIPE_SETUP_PACKET usbip::device::make_set_configuration(_In_ UCHAR ConfigurationValue)
-{
-        return USB_DEFAULT_PIPE_SETUP_PACKET {
-                .bmRequestType{.B = USB_DIR_OUT | USB_TYPE_STANDARD | USB_RECIP_DEVICE},
-                .bRequest = USB_REQUEST_SET_CONFIGURATION,
-                .wValue{.W = ConfigurationValue},
-        };
-}
-
-_IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
-USB_DEFAULT_PIPE_SETUP_PACKET usbip::device::make_set_interface(
-        _In_ UCHAR InterfaceNumber, _In_ UCHAR AlternateSetting)
-{
-        return USB_DEFAULT_PIPE_SETUP_PACKET {
-                .bmRequestType{.B = USB_DIR_OUT | USB_TYPE_STANDARD | USB_RECIP_INTERFACE},
-                .bRequest = USB_REQUEST_SET_INTERFACE,
-                .wValue{.W = AlternateSetting},
-                .wIndex{.W = InterfaceNumber},
-        };
-}
-
-_IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
-USB_DEFAULT_PIPE_SETUP_PACKET usbip::device::make_clear_endpoint_stall(_In_ UCHAR EndpointAddress)
-{
-        return USB_DEFAULT_PIPE_SETUP_PACKET {
-                .bmRequestType{.B = USB_DIR_OUT | USB_TYPE_STANDARD | USB_RECIP_ENDPOINT},
-                .bRequest = USB_REQUEST_CLEAR_FEATURE,
-                .wValue{.W = USB_FEATURE_ENDPOINT_STALL},
-                .wIndex{.W = EndpointAddress},
-        };
-}
-
-_IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
-USB_DEFAULT_PIPE_SETUP_PACKET usbip::device::make_reset_port(_In_ USHORT port)
-{
-        static_assert(USB_RT_PORT == (USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_OTHER));
-
-        return USB_DEFAULT_PIPE_SETUP_PACKET {
-                .bmRequestType{.B = USB_RT_PORT},
-                .bRequest = USB_REQUEST_SET_FEATURE,
-                .wValue{.W = USB_PORT_FEAT_RESET},
-                .wIndex{.W = port},
-        };
 }
 
 _IRQL_requires_same_

@@ -6,14 +6,16 @@
 #include "trace.h"
 #include "filter_request.tmh"
 
-#include "endpoint_list.h"
+#include "vhci.h"
+#include "device.h"
 #include "device_ioctl.h"
+#include "endpoint_list.h"
+#include "isolation.h"
+#include "volume_isolation.h"
 
-#include <ude_filter/request.h>
-
+#include <usbip/offsetof_ex.h>
 #include <libdrv/dbgcommon.h>
 #include <libdrv/usbdsc.h>
-#include <libdrv/select.h>
 
 namespace
 {
@@ -21,147 +23,70 @@ namespace
 using namespace usbip;
 using namespace libdrv;
 
+static_assert(sizeof(LONG) == sizeof(USBD_STATUS));
+static_assert(sizeof(void*) == sizeof(USBD_PIPE_HANDLE));
+
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-void update_pipe_properties(_In_ device_ctx &dev, _In_ const USBD_INTERFACE_INFORMATION &intf)
+void set_output(_In_ WDFREQUEST request, _In_ USBD_STATUS usbd_status)
 {
-        for (ULONG i = 0; i < intf.NumberOfPipes; ++i) {
-                auto &pipe = intf.Pipes[i];
+        const auto out_sz = vhci::ioctl::filter_usb_request::output_size();
 
-                auto endp_ref = find_endpoint(dev, pipe.EndpointAddress);
+        void *buf{};
+        auto st = WdfRequestRetrieveOutputBuffer(request, out_sz, &buf, nullptr);
+        if (NT_SUCCESS(st)) {
+                auto out = static_cast<vhci::ioctl::filter_usb_request*>(buf);
+                out->size = out_sz;
+                out->usbd_status = usbd_status;
+                WdfRequestSetInformation(request, out_sz);
+        }
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+USBD_STATUS to_usbd_status(_In_ NTSTATUS st)
+{
+        switch (st) {
+        case STATUS_INVALID_HANDLE:
+                return USBD_STATUS_INVALID_PIPE_HANDLE;
+        case STATUS_INVALID_PARAMETER:
+                return USBD_STATUS_INVALID_PARAMETER;
+        case STATUS_DEVICE_NOT_CONNECTED:
+                return USBD_STATUS_DEVICE_GONE;
+        case STATUS_CANCELLED:
+                return USBD_STATUS_CANCELED;
+        default:
+                return USBD_STATUS_INTERNAL_HC_ERROR;
+        }
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void update_pipe_properties(
+        _In_ device_ctx &dev,
+        _In_reads_(pipe_count) const vhci::ioctl::filter_pipe_mapping *pipes,
+        _In_ ULONG pipe_count)
+{
+        for (ULONG i = 0; i < pipe_count; ++i) {
+                const auto &pipe = pipes[i];
+
+                auto endp_ref = find_endpoint(dev, pipe.endpoint_address);
                 if (!endp_ref) {
-                        Trace(TRACE_LEVEL_ERROR, 
-                                "interface %d.%d, Pipes[%lu], EndpointAddress %#x{%s} -> not found",
-                                intf.InterfaceNumber, intf.AlternateSetting, i, pipe.EndpointAddress, 
-                                usbd_pipe_type_str(pipe.PipeType));
-
+                        Trace(TRACE_LEVEL_ERROR, "pipes[%lu], EndpointAddress %#x -> not found",
+                                                  i, pipe.endpoint_address);
                         continue;
                 }
                 auto endp = get_endpoint_ctx(endp_ref.get<UDECXUSBENDPOINT>());
 
                 wdf::spinlock lck(dev.endpoint_list_lock);
-                NT_ASSERT(usb_endpoint_type(endp->descriptor) == pipe.PipeType);
 
-                TraceDbg("interface %d.%d, %#x/%#x/%#x, Pipes[%lu], EndpointAddress %#x{%s %s[%d]} -> PipeHandle %04x (was %04x)",
-                        intf.InterfaceNumber, intf.AlternateSetting, intf.Class, intf.SubClass, intf.Protocol,
-                        i, pipe.EndpointAddress, usbd_pipe_type_str(pipe.PipeType),
+                TraceDbg("pipes[%lu], EndpointAddress %#x{%s %s[%d]} -> PipeHandle %04x (was %04x)",
+                        i, pipe.endpoint_address, usbd_pipe_type_str(usb_endpoint_type(endp->descriptor)),
                         usb_endpoint_dir_out(endp->descriptor) ? "Out" : "In", usb_endpoint_num(endp->descriptor),
-                        ptr04x(pipe.PipeHandle), ptr04x(endp->PipeHandle));
+                        ptr04x(pipe.pipe_handle), ptr04x(endp->PipeHandle));
 
-                endp->PipeHandle = pipe.PipeHandle;
-                // endp->interface_number = intf.InterfaceNumber;
-                // endp->alternate_setting = intf.AlternateSetting;
+                endp->PipeHandle = pipe.pipe_handle;
         }
-}
-
-_IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
-auto clear_endpoint_stall(
-        _In_ device_ctx &dev,
-        _Inout_ USB_DEFAULT_PIPE_SETUP_PACKET &pkt,
-        _In_reads_bytes_(payload_size) const char *payload,
-        _In_ ULONG payload_size)
-{
-        if (payload_size < sizeof(_URB_PIPE_REQUEST)) {
-                return STATUS_INVALID_PARAMETER;
-        }
-
-        auto &r = *reinterpret_cast<const _URB_PIPE_REQUEST*>(payload);
-        if (r.Hdr.Length < sizeof(r) || r.Hdr.Length > payload_size) {
-                return STATUS_INVALID_PARAMETER;
-        }
-
-        if (auto endp_ref = find_endpoint(dev, r.PipeHandle)) {
-                auto endp = get_endpoint_ctx(endp_ref.get<UDECXUSBENDPOINT>());
-                auto addr = endp->descriptor.bEndpointAddress;
-                pkt = device::make_clear_endpoint_stall(addr);
-                TraceDbg("PipeHandle %04x, bEndpointAddress %#x", ptr04x(r.PipeHandle), addr);
-                return STATUS_SUCCESS;
-        }
-
-        Trace(TRACE_LEVEL_ERROR, "PipeHandle %04x not found", ptr04x(r.PipeHandle));
-        return STATUS_INVALID_HANDLE;
-}
-
-_IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
-auto select_configuration(
-        _In_ device_ctx &dev,
-        _Inout_ USB_DEFAULT_PIPE_SETUP_PACKET &pkt,
-        _In_reads_bytes_(payload_size) const char *payload,
-        _In_ ULONG payload_size)
-{
-        if (payload_size < offsetof(_URB_SELECT_CONFIGURATION, Interface)) {
-                return STATUS_INVALID_PARAMETER;
-        }
-
-        auto &r = *reinterpret_cast<const _URB_SELECT_CONFIGURATION*>(payload);
-        if (r.Hdr.Length < offsetof(_URB_SELECT_CONFIGURATION, Interface) || r.Hdr.Length > payload_size) {
-                return STATUS_INVALID_PARAMETER;
-        }
-
-        auto cd = r.ConfigurationDescriptor; // null if unconfigured
-        if (cd) {
-                auto base = reinterpret_cast<const char*>(cd);
-                auto end = payload + payload_size;
-                if (base < payload + r.Hdr.Length || base > end || static_cast<size_t>(end - base) < sizeof(*cd)) {
-                        return STATUS_INVALID_PARAMETER;
-                }
-        }
-
-        {
-                char buf[SELECT_CONFIGURATION_STR_BUFSZ];
-                TraceDbg("%s", select_configuration_str(buf, sizeof(buf), &r));
-        }
-
-        UCHAR cfg{}; // FIXME: can't pass -1 if unconfigured
-
-        if (cd) {
-                cfg = cd->bConfigurationValue;
-
-                auto cfg_end = payload + r.Hdr.Length;
-                auto intf = &r.Interface;
-
-                for (int i = 0; i < cd->bNumInterfaces && is_valid(intf, cfg_end); ++i, intf = next(intf)) {
-                        update_pipe_properties(dev, *intf);
-                }
-        }
-
-        pkt = device::make_set_configuration(cfg);
-        return STATUS_SUCCESS;
-}
-
-_IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
-auto select_interface(
-        _In_ device_ctx &dev,
-        _Inout_ USB_DEFAULT_PIPE_SETUP_PACKET &pkt,
-        _In_reads_bytes_(payload_size) const char *payload,
-        _In_ ULONG payload_size)
-{
-        if (payload_size < offsetof(_URB_SELECT_INTERFACE, Interface)) {
-                return STATUS_INVALID_PARAMETER;
-        }
-
-        auto &r = *reinterpret_cast<const _URB_SELECT_INTERFACE*>(payload);
-        auto end = payload + r.Hdr.Length;
-
-        if (r.Hdr.Length < offsetof(_URB_SELECT_INTERFACE, Interface) ||
-            r.Hdr.Length > payload_size ||
-            !is_valid(&r.Interface, end)) {
-                return STATUS_INVALID_PARAMETER;
-        }
-
-        {
-                char buf[SELECT_INTERFACE_STR_BUFSZ];
-                TraceDbg("%s", select_interface_str(buf, sizeof(buf), r));
-        }
-
-        auto &i = r.Interface;
-        update_pipe_properties(dev, i);
-        pkt = device::make_set_interface(i.InterfaceNumber, i.AlternateSetting);
-
-        return STATUS_SUCCESS;
 }
 
 } // namespace
@@ -169,55 +94,84 @@ auto select_interface(
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-NTSTATUS usbip::filter::unpack_request(_In_ device_ctx &dev, _Inout_ _URB_CONTROL_TRANSFER_EX &r)
+NTSTATUS usbip::filter::handle_usb_request(_In_ WDFDEVICE vhci, _In_ WDFREQUEST request)
 {
-        if (!is_request(dev.filter_token, r)) {
-                r.Hdr.Status = USBD_STATUS_INVALID_PARAMETER;
+        const auto hdr_size = static_cast<size_t>(offsetof_ex(vhci::ioctl::filter_usb_request, pipes));
+
+        void *in_buf{};
+        size_t in_len{};
+        auto st = WdfRequestRetrieveInputBuffer(request, hdr_size, &in_buf, &in_len);
+        if (!NT_SUCCESS(st)) {
+                set_output(request, USBD_STATUS_INVALID_PARAMETER);
+                return st;
+        }
+
+        const auto *in = static_cast<const vhci::ioctl::filter_usb_request*>(in_buf);
+        if (in_len < hdr_size ||
+            in->size != in_len ||
+            in->pipe_count > (in_len - hdr_size)/sizeof(*in->pipes) ||
+            in->size != vhci::ioctl::filter_usb_request_size(in->pipe_count) ||
+            !in->device_id) {
+                set_output(request, USBD_STATUS_INVALID_PARAMETER);
                 return STATUS_INVALID_PARAMETER;
         }
 
-        r.Timeout = 0;
-
-        auto &env = *static_cast<const request_header*>(r.TransferBuffer);
-        if (env.token != dev.filter_token || env.reserved ||
-            !is_request_function(env.function) || env.payload_size < sizeof(_URB_HEADER)) {
-                r.Hdr.Status = USBD_STATUS_INVALID_PARAMETER;
-                return STATUS_INVALID_PARAMETER;
+        wdf::ObjectRef device;
+        st = vhci::get_device(vhci, in->port, device);
+        if (!NT_SUCCESS(st)) {
+                set_output(request, to_usbd_status(st));
+                return st;
         }
 
-        r.TransferFlags ^= USBD_TRANSFER_DIRECTION_IN; // flip direction
+        auto hdev = device.get<UDECXUSBDEVICE>();
+        auto &dev = *get_device_ctx(hdev);
 
-        auto func_name = urb_function_str(env.function);
-        TraceDbg("%s", func_name);
+        if (dev.id != in->device_id || get_flag(dev.unplugged)) {
+                set_output(request, USBD_STATUS_DEVICE_GONE);
+                return STATUS_DEVICE_NOT_CONNECTED;
+        }
 
-        auto payload = reinterpret_cast<const char*>(env.payload());
-        NTSTATUS st;
+        if (dev.is_isolated() && !session::is_filter_verified(dev)) {
+                Trace(TRACE_LEVEL_ERROR,
+                      "dev %04x, port %d, isolated filter request missing ude_filter verification; detaching",
+                      ptr04x(hdev), dev.port);
+                device::async_detach_and_delete(hdev, false);
+                set_output(request, USBD_STATUS_INTERNAL_HC_ERROR);
+                return STATUS_ACCESS_DENIED;
+        }
 
-        switch (auto &pkt = get_setup_packet(r); env.function) {
-        case URB_FUNCTION_SYNC_RESET_PIPE_AND_CLEAR_STALL:
-        case URB_FUNCTION_SYNC_RESET_PIPE:
-        case URB_FUNCTION_SYNC_CLEAR_STALL:
-                static_assert(is_request_function(URB_FUNCTION_SYNC_RESET_PIPE_AND_CLEAR_STALL));
-                static_assert(is_request_function(URB_FUNCTION_SYNC_RESET_PIPE));
-                static_assert(is_request_function(URB_FUNCTION_SYNC_CLEAR_STALL));
-                st = clear_endpoint_stall(dev, pkt, payload, env.payload_size);
+        if (dev.ep0 == WDF_NO_HANDLE) {
+                set_output(request, USBD_STATUS_INTERNAL_HC_ERROR);
+                return STATUS_INVALID_DEVICE_STATE;
+        }
+
+        switch (in->op) {
+        using vhci::ioctl::filter_usb_op;
+        case filter_usb_op::select_configuration:
+                update_pipe_properties(dev, in->pipes, in->pipe_count);
+                st = device::set_configuration(hdev, request, in->config_value);
                 break;
-        case URB_FUNCTION_SELECT_INTERFACE:
-                static_assert(is_request_function(URB_FUNCTION_SELECT_INTERFACE));
-                st = select_interface(dev, pkt, payload, env.payload_size);
+        case filter_usb_op::select_interface:
+                update_pipe_properties(dev, in->pipes, in->pipe_count);
+                st = device::set_interface(hdev, request, in->interface_number, in->alternate_setting);
                 break;
-        case URB_FUNCTION_SELECT_CONFIGURATION:
-                static_assert(is_request_function(URB_FUNCTION_SELECT_CONFIGURATION));
-                st = select_configuration(dev, pkt, payload, env.payload_size);
+        case filter_usb_op::clear_endpoint_stall:
+                if (in->pipe_count) {
+                        st = STATUS_INVALID_PARAMETER;
+                } else if (auto endp_ref = find_endpoint(dev, in->pipe_handle)) {
+                        st = device::clear_endpoint_stall(endp_ref.get<UDECXUSBENDPOINT>(), request);
+                } else {
+                        Trace(TRACE_LEVEL_ERROR, "PipeHandle %04x not found", ptr04x(in->pipe_handle));
+                        st = STATUS_INVALID_HANDLE;
+                }
                 break;
         default:
                 st = STATUS_INVALID_PARAMETER;
-                Trace(TRACE_LEVEL_ERROR, "Unexpected %s", func_name);
-                NT_ASSERT(!"Unexpected URB Function");
+                Trace(TRACE_LEVEL_ERROR, "Unexpected filter_usb_op %u", static_cast<unsigned>(in->op));
         }
 
-        if (!NT_SUCCESS(st)) {
-                r.Hdr.Status = st == STATUS_INVALID_HANDLE ? USBD_STATUS_INVALID_PIPE_HANDLE : USBD_STATUS_INVALID_PARAMETER;
+        if (st != STATUS_PENDING && !NT_SUCCESS(st)) {
+                set_output(request, to_usbd_status(st));
         }
 
         return st;

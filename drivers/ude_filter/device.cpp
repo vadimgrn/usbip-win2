@@ -4,13 +4,14 @@
 
 #include <ntifs.h>
 #include <initguid.h>
+#include <usb.h>
+#include <usbbusif.h>
 
 #include "device.h"
 #include "trace.h"
 #include "device.tmh"
 
 #include "driver.h"
-#include "request.h"
 
 #include <libdrv/handle_ptr.h>
 #include <libdrv/irp.h>
@@ -66,7 +67,6 @@ PAGED void do_destroy(_Inout_ filter_ext &f)
         destroy_relations(f.previous);
 
         if (!f.is_hub()) {
-                NT_ASSERT(!f.device.usbd_handle); // @see IRP_MN_REMOVE_DEVICE
                 if (f.is_device() && !IsListEmpty(&f.device.hub_entry)) {
                         auto &hub = f.parent->hub;
                         ExAcquireFastMutex(&hub.children_lock);
@@ -396,13 +396,15 @@ _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED NTSTATUS usbip::query_port_isolation(
         _Inout_ filter_ext &hub, _In_ int port, _In_opt_ DEVICE_OBJECT *pdo,
-        _Out_ vhci::isolation_data &data, _Out_ UINT64 &filter_token)
+        _Out_ vhci::isolation_data &data, _Out_opt_ UINT64 *device_id)
 {
         PAGED_CODE();
 
         NT_ASSERT(hub.is_hub());
         data = { .mode = isolation_invalid };
-        filter_token = 0;
+        if (device_id) {
+                *device_id = 0;
+        }
 
         DEVICE_OBJECT *vhci;
         auto st = get_vhci_device(hub, vhci);
@@ -420,11 +422,13 @@ PAGED NTSTATUS usbip::query_port_isolation(
                 //
         } else if (req.size != sizeof(req)) {
                 st = USBIP_ERROR_ABI;
-        } else if (req.port != port || !(req.filter_token & filter::token_high_bit)) {
+        } else if (req.port != port || !req.device_id) {
                 st = USBIP_ERROR_DRIVER_RESPONSE;
         } else {
                 data = req.data;
-                filter_token = req.filter_token;
+                if (device_id) {
+                        *device_id = req.device_id;
+                }
         }
 
         if (!NT_SUCCESS(st)) {
@@ -535,7 +539,7 @@ PAGED void usbip::set_device_isolation(
         NT_ASSERT(!fltr.is_hub());
 
         ExAcquireFastMutex(&fltr.device.iso_lock);
-        fltr.device.port = port;
+        InterlockedExchange(reinterpret_cast<volatile LONG*>(&fltr.device.port), static_cast<LONG>(port));
         fltr.device.iso = iso;
         ExReleaseFastMutex(&fltr.device.iso_lock);
 }
@@ -605,16 +609,6 @@ PAGED NTSTATUS usbip::do_add_device(
         fltr->orig_secure_open = (target->Characteristics & FILE_DEVICE_SECURE_OPEN) != 0;
         fido->Characteristics = target->Characteristics | FILE_DEVICE_SECURE_OPEN;
         fido->Flags |= target->Flags & (DO_BUFFERED_IO | DO_DIRECT_IO | DO_POWER_PAGABLE | DO_POWER_INRUSH);
-
-        if (fltr->is_device()) {
-                auto &dev = fltr->device;
-                st = USBD_CreateHandle(fido, target, USBD_CLIENT_CONTRACT_VERSION_602, unique_ptr::pooltag, &dev.usbd_handle);
-                if (!NT_SUCCESS(st)) {
-                        Trace(TRACE_LEVEL_ERROR, "USBD_CreateHandle %!STATUS!", st);
-                        destroy(*fltr);
-                        return st;
-                }
-        }
 
         Trace(TRACE_LEVEL_INFORMATION, "FiDO %04x, pdo %04x (DeviceType %#lx), target %04x (DeviceType %#lx)",
                 ptr04x(fido), ptr04x(pdo), pdo->DeviceType, ptr04x(target), target->DeviceType);

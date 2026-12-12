@@ -255,7 +255,7 @@ PAGED auto remove_device(_Inout_ filter_ext &fltr, _In_ IRP *irp, _In_ remove_lo
         PAGED_CODE();
         Trace(TRACE_LEVEL_INFORMATION, "%04x", ptr04x(fltr.self));
 
-        lock.release_and_wait(); // all allocated URBs are freed after this, USBD_HANDLE can be closed
+        lock.release_and_wait(); // all in-flight filter IRPs have completed after this
 
         if (fltr.is_hub()) {
                 register_hub_filter(fltr, false);
@@ -265,11 +265,6 @@ PAGED auto remove_device(_Inout_ filter_ext &fltr, _In_ IRP *irp, _In_ remove_lo
                 get_device_isolation(fltr, port, iso);
                 if (iso.mode == vhci::isolation::session) {
                         clear_session_id(fltr.pdo, port);
-                }
-
-                if (auto &h = fltr.device.usbd_handle) {
-                        USBD_CloseHandle(h); // must be called before sending the IRP down the USB driver stack
-                        h = nullptr;
                 }
         }
 
@@ -461,14 +456,14 @@ PAGED auto harden_device_dacl(
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED auto init_isolation_data(
-        _Inout_ filter_ext &fltr, _Out_ ULONG &port, _Out_ vhci::isolation_data &iso, _Out_ UINT64 &filter_token)
+        _Inout_ filter_ext &fltr, _Out_ ULONG &port, _Out_ vhci::isolation_data &iso, _Out_ UINT64 &device_id)
 {
         PAGED_CODE();
         NT_ASSERT(!fltr.is_hub());
 
         port = 0;
         iso = { .mode = isolation_invalid };
-        filter_token = 0;
+        device_id = 0;
 
         if (fltr.is_function()) {
                 get_device_isolation(*fltr.parent, port, iso);
@@ -482,7 +477,7 @@ PAGED auto init_isolation_data(
                 return st;
         }
 
-        st = query_port_isolation(*fltr.parent, static_cast<int>(port), fltr.pdo, iso, filter_token);
+        st = query_port_isolation(*fltr.parent, static_cast<int>(port), fltr.pdo, iso, &device_id);
         if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "query_port_isolation(port=%lu) %!STATUS!", port, st);
         }
@@ -603,9 +598,9 @@ PAGED auto do_apply_isolation(_Inout_ filter_ext &fltr)
 
         ULONG port{};
         vhci::isolation_data iso{ .mode = isolation_invalid };
-        UINT64 filter_token{};
+        UINT64 device_id{};
 
-        auto st = init_isolation_data(fltr, port, iso, filter_token);
+        auto st = init_isolation_data(fltr, port, iso, device_id);
         if (!NT_SUCCESS(st)) {
                 return st;
         }
@@ -655,7 +650,7 @@ PAGED auto do_apply_isolation(_Inout_ filter_ext &fltr)
         if (NT_SUCCESS(st)) {
                 set_device_isolation(fltr, port, iso);
                 if (fltr.is_device()) {
-                        set_filter_token(fltr, filter_token);
+                        set_device_id(fltr, device_id);
                 }
         }
 
@@ -671,10 +666,10 @@ PAGED auto apply_isolation(_Inout_ filter_ext &fltr)
         auto st = do_apply_isolation(fltr);
         if (!NT_SUCCESS(st)) {
                 fltr.self->Characteristics |= FILE_DEVICE_SECURE_OPEN;
-                set_device_isolation(fltr, 0, { .mode = isolation_invalid });
                 if (fltr.is_device()) {
-                        set_filter_token(fltr, 0);
+                        set_device_id(fltr, 0);
                 }
+                set_device_isolation(fltr, 0, { .mode = isolation_invalid });
         }
         return st;
 }
