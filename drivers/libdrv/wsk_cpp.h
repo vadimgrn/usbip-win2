@@ -131,7 +131,8 @@ PAGED NTSTATUS getaddrinfo(
         _In_opt_ UNICODE_STRING *NodeName,
         _In_opt_ UNICODE_STRING *ServiceName,
         _In_opt_ ADDRINFOEXW *Hints,
-        _Inout_ IRP *irp);
+        _Inout_ IRP *irp,
+        _Out_opt_ bool *submitted = nullptr);
 
 _IRQL_requires_same_
 _IRQL_requires_max_(APC_LEVEL)

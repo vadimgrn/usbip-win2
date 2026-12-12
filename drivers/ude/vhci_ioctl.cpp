@@ -683,8 +683,15 @@ PAGED auto getaddrinfo(
         IoSetCompletionRoutine(irp, irp_complete, wi, true, true, true);
 
         NT_ASSERT(!ctx.addrinfo);
-        auto st = wsk::getaddrinfo(ctx.addrinfo, &ext.attr.node_name, &ext.attr.service_name, &hints, irp);
+        bool submitted{};
+        auto st = wsk::getaddrinfo(ctx.addrinfo, &ext.attr.node_name, &ext.attr.service_name, &hints, irp, &submitted);
         TraceDbg("%!STATUS!", st);
+
+        if (!submitted) {
+                IoSetCompletionRoutine(irp, nullptr, nullptr, false, false, false);
+                NT_ASSERT(st != STATUS_PENDING);
+                return st;
+        }
 
         return STATUS_PENDING;
 }
