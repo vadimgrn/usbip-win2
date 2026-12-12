@@ -67,7 +67,8 @@ PAGED NTSTATUS bind(_In_ SOCKET *sock, _In_ SOCKADDR *LocalAddress);
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-NTSTATUS connect(_In_ SOCKET *sock, _In_ SOCKADDR *RemoteAddress, _In_ IRP *irp);
+NTSTATUS connect(
+        _In_ SOCKET *sock, _In_ SOCKADDR *RemoteAddress, _In_ IRP *irp, _Out_opt_ bool *submitted = nullptr);
 
 _IRQL_requires_same_
 _IRQL_requires_max_(APC_LEVEL)
@@ -87,11 +88,13 @@ PAGED NTSTATUS receive(_In_ SOCKET *sock, _In_ WSK_BUF *buffer, _In_ ULONG flags
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-NTSTATUS send(_In_ SOCKET *sock, _In_ WSK_BUF *buffer, _In_ ULONG flags, _In_ IRP *irp);
+NTSTATUS send(
+        _In_ SOCKET *sock, _In_ WSK_BUF *buffer, _In_ ULONG flags, _In_ IRP *irp, _Out_opt_ bool *submitted = nullptr);
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-NTSTATUS receive(_In_ SOCKET *sock, _In_ WSK_BUF *buffer, _In_ ULONG flags, _In_ IRP *irp);
+NTSTATUS receive(
+        _In_ SOCKET *sock, _In_ WSK_BUF *buffer, _In_ ULONG flags, _In_ IRP *irp, _Out_opt_ bool *submitted = nullptr);
 
 _IRQL_requires_same_
 _IRQL_requires_max_(APC_LEVEL)

@@ -154,12 +154,13 @@ void send_pending(_Inout_ device_ctx &dev)
                         auto buf = ctx.wsk_buf;
                         ctx.wsk_buf = WSK_BUF{};
 
-                        auto st = send(dev.sock(), &buf, WSK_FLAG_NODELAY, irp);
+                        bool submitted{};
+                        auto st = send(dev.sock(), &buf, WSK_FLAG_NODELAY, irp, &submitted);
 
                         TraceWSK("req %04x -> wsk irp %04x, %Iu bytes, %!STATUS!",
                                   ptr04x(req), ptr04x(irp), buf.Length, st);
 
-                        if (st == STATUS_NOT_SUPPORTED) { // socket was closed, WskSend was not invoked
+                        if (!submitted) { // socket was closed, WskSend was not invoked
                                 irp->IoStatus.Status = st;
                                 irp->IoStatus.Information = 0;
                                 send_complete(nullptr, irp, &ctx);
