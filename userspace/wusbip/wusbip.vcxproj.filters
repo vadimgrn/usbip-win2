@@ -170,6 +170,7 @@
     <ClCompile Include="app.cpp" />
     <ClCompile Include="wxutils.cpp" />
     <ClCompile Include="tree_comparator.cpp" />
+    <ClCompile Include="elevated_persistent.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="wusbip.h" />
@@ -184,6 +185,7 @@
     <ClInclude Include="app.h" />
     <ClInclude Include="wxutils.h" />
     <ClInclude Include="tree_comparator.h" />
+    <ClInclude Include="elevated_persistent.h" />
   </ItemGroup>
   <ItemGroup>
     <Text Include="readme.txt" />
