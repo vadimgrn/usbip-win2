@@ -6,8 +6,8 @@
   "overrides": [
     {
       "name": "wxwidgets",
-      "version": "3.3.3#1"
+      "version": "3.3.3#2"
     }
   ],
-  "builtin-baseline": "127402f1c75bb3d5ff6bce04b285faa4930a5aca"
+  "builtin-baseline": "3a05e733cb7f1740214b9e3476b6bf5b7a6aaae6"
 }
