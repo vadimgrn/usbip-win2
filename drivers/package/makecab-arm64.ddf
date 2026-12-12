@@ -12,8 +12,10 @@
 .Set DestinationDir= ;
 .Set DestinationDir=usbip2_ude
 arm64\Release\usbip2_ude.sys
+arm64\Release\usbip2_vhci_flt.sys
 arm64\release\usbip2_ude.inf
 arm64\Release\usbip2_ude.pdb
+arm64\Release\usbip2_vhci_flt.pdb
 
 .Set DestinationDir=usbip2_filter
 arm64\Release\usbip2_filter.sys

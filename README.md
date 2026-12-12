@@ -20,6 +20,7 @@
 ## Key features
 - The [UDE](https://learn.microsoft.com/en-us/windows-hardware/drivers/usbcon/developing-windows-drivers-for-emulated-usb-host-controllers-and-devices) driver acts as a USB/IP client
 - A device-specific upper filter driver, `usbip2_filter`, is used as a companion for the UDE driver
+- A WDM bus filter driver, `usbip2_vhci_flt`, tags the emulated root hub so `usbip2_filter` binds only to USBip's virtual root hub
 - [Winsock Kernel NPI](https://docs.microsoft.com/en-us/windows-hardware/drivers/network/introduction-to-winsock-kernel) is used
   - The driver establishes a TCP/IP connection with the server and exchanges data
 - [Zero copy](https://en.wikipedia.org/wiki/Zero-copy) of transfer buffers is implemented for network send and receive operations
@@ -107,7 +108,7 @@ usbip: info: bind device on busid 3-2: complete
 ### Enable Windows Test Signing Mode if drivers are not signed by Microsoft
 - `bcdedit.exe /set testsigning on`
 - Reboot the system to apply.
-- **Do not disable test signing while USBip test-signed drivers are installed**, otherwise all connected USB devices will stop working.
+- **Do not disable test signing while USBip test-signed drivers are installed**, otherwise USBip's virtual host controller will stop working.
 
 ### Install USB/IP
 - **Create a [restore point](https://support.microsoft.com/en-us/windows/create-a-system-restore-point-77e02e2a-3298-c869-9974-ef5658ea3be9)** to undo possible system crashes:
@@ -117,9 +118,7 @@ usbip: info: bind device on busid 3-2: complete
     - Select **Create**.
     - Type a description for the restore point, and then select **Create**.
 - Download the installer from [Releases](https://github.com/vadimgrn/usbip-win2/releases).
-- **All USB 3.0 Hub devices will be restarted during installation:**
-  - This means all connected USB devices will stop working for a short time and then resume working.
-  - Ensure you do not interrupt critical workflows, such as active file transfers, video calls, or audio recordings.
+- Only USBip's virtual host controller (`ROOT\USBIP_WIN2\UDE`) and its virtual root hub are affected during installation/uninstallation; physical USB hubs are not restarted.
 
 ### Use usbip.exe to attach remote device(s)
 - Query available USB devices on the server:
@@ -183,12 +182,14 @@ set NAME=usbip
 
 tracelog.exe -stop %NAME%-flt
 tracelog.exe -stop %NAME%-ude
+tracelog.exe -stop %NAME%-vhci-flt
 
 del /F %NAME%-*.*
 tracepdb.exe -f "C:\Program Files\USBip\*.pdb" -s -p %TEMP%\%NAME%
 
 tracelog.exe -start %NAME%-flt -guid #90c336ed-69fb-43d6-b800-1552d72d200b -f %NAME%-flt.etl -flag 0x3 -level 5
 tracelog.exe -start %NAME%-ude -guid #ed18c9c5-8322-48ae-bf78-d01d898a1562 -f %NAME%-ude.etl -flag 0xF -level 5
+tracelog.exe -start %NAME%-vhci-flt -guid #7c4a9b12-3e51-48d9-9f04-6a2b8c1d5e37 -f %NAME%-vhci-flt.etl -flag 0x3 -level 5
 ```
 - Reproduce the issue.
 - Stop trace sessions and generate plain text logs (run commands as Administrator):
@@ -202,9 +203,11 @@ set TRACE_FORMAT_PREFIX=[%9]%3!04x! %!LEVEL! %!FUNC!:
 
 tracelog.exe -stop %NAME%-flt
 tracelog.exe -stop %NAME%-ude
+tracelog.exe -stop %NAME%-vhci-flt
 
 tracefmt.exe -nosummary -p %TEMP%\%NAME% -o %NAME%-flt.txt %NAME%-flt.etl
 tracefmt.exe -nosummary -p %TEMP%\%NAME% -o %NAME%-ude.txt %NAME%-ude.etl
+tracefmt.exe -nosummary -p %TEMP%\%NAME% -o %NAME%-vhci-flt.txt %NAME%-vhci-flt.etl
 
 rem sed -i "s/TRACE_LEVEL_CRITICAL/CRT/;s/TRACE_LEVEL_ERROR/ERR/;s/TRACE_LEVEL_WARNING/WRN/;s/TRACE_LEVEL_INFORMATION/INF/;s/TRACE_LEVEL_VERBOSE/VRB/" %NAME%-*.txt
 rem sed -i "s/`anonymous namespace':://" %NAME%-*.txt
@@ -249,7 +252,7 @@ dmesg --follow | tee ~/usbip.log
 - Run `verifier.exe` as Administrator.
 - Enable testing:
 ```
-verifier /rc 1 2 4 5 6 8 9 12 18 34  10 11 14 15 16 17 20 24 26 33 35 36 /driver usbip2_filter.sys usbip2_ude.sys
+verifier /rc 1 2 4 5 6 8 9 12 18 34  10 11 14 15 16 17 20 24 26 33 35 36 /driver usbip2_filter.sys usbip2_ude.sys usbip2_vhci_flt.sys
 ```
 - Note: Rule class 26 ("Code integrity checking") enforces the use of `NonPagedPoolNx` instead of `NonPagedPool`.
 - Query driver statistics:
@@ -260,7 +263,7 @@ verifier /query
 ```
 verifier /reset
 ```
-- To run Static Driver Verifier (SDV), set "Treat Warnings As Errors" to "No" for the `libdrv`, `usbip2_filter`, and `usbip2_ude` projects.
+- To run Static Driver Verifier (SDV), set "Treat Warnings As Errors" to "No" for the `libdrv`, `usbip2_filter`, `usbip2_ude`, and `usbip2_vhci_flt` projects.
 
 ### If you like this project
 <a href="https://www.buymeacoffee.com/usbip" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-blue.png" alt="Buy Me A Coffee" style="height: 60px !important;width: 217px !important;" ></a>

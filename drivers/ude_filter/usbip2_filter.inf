@@ -27,9 +27,10 @@ usbip2_filter.sys = 1
 %Manufacturer% = Generic, NT$ARCH$.10.0...18362
 
 [Generic.NT$ARCH$.10.0...18362]
-; HWID of "USB Root Hub (USB 3.0)" located on "USBip 3.X Emulated Host Controller"
+; HWID of "USB Root Hub (USB 3.0)" located on "USBip 3.X Emulated Host Controller",
+; prepended by usbip2_vhci_flt to avoid matching physical USB\ROOT_HUB30 hubs.
 ; See C:\Windows\INF\usbhub3.inf
-%DisplayName% = Generic_Inst, USB\ROOT_HUB30
+%DisplayName% = Generic_Inst, USB\ROOT_HUB30&USBIP_WIN2
 
 [Generic_Inst.NT$ARCH$]
 CopyFiles = @usbip2_filter.sys
@@ -49,7 +50,7 @@ AddService = usbip2_filter,,usbip2_filter_Service_Inst
 DisplayName    = %DisplayName%
 ServiceType    = 1               ; SERVICE_KERNEL_DRIVER
 StartType      = 3               ; SERVICE_DEMAND_START
-ErrorControl   = 2               ; SERVICE_ERROR_SEVERE
+ErrorControl   = 1               ; SERVICE_ERROR_NORMAL
 ServiceBinary  = %13%\usbip2_filter.sys
 AddReg         = usbip2_filter_Service_AddReg
 

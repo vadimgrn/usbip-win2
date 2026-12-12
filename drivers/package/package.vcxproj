@@ -30,6 +30,9 @@
     <ProjectReference Include="..\ude_filter\ude_filter.vcxproj">
       <Project>{f40cf5cc-4395-4958-b248-25a2bf91d735}</Project>
     </ProjectReference>
+    <ProjectReference Include="..\vhci_filter\vhci_filter.vcxproj">
+      <Project>{9b3e5e4a-8d4c-4f12-a3e7-1c2d4e5f6a7b}</Project>
+    </ProjectReference>
   </ItemGroup>
   <ItemGroup>
     <None Include="packages.config" />
