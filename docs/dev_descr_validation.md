@@ -117,7 +117,7 @@ The device's operating speed is determined from port status (`DeviceContext+0x04
 > [!IMPORTANT]
 > Because `udecx.sys!EvtRootHubGetPortStatus` unconditionally reports `PORT_HIGH_SPEED` (`0x0400`) on USB 2.0 virtual ports, `USBHUB3.sys` marks devices attached to UDE ports as **High-Speed** (`Speed = 2`). Consequently:
 > - `bMaxPacketSize0` **MUST be 64**. If a Full-Speed device reported `8`, `16`, or `32`, `USBHUB3.sys` would reject it with error `0x4E`!
-> - Bulk endpoints must have `wMaxPacketSize = 512` (error `0x3C` if 64, as resolved in commit [`bcf42838`](file:///D:/usbip-win2/drivers/ude/wsk_receive.cpp#L120-L122)).
+> - Bulk endpoints must have `wMaxPacketSize = 512` (error `0x3C` if 64), which is fatally enforced only when strict Win8 validation is active (`bcdUSB > 0x0200`, see Section 5; patched in [wsk_receive.cpp](file:///D:/usbip-win2/drivers/ude/wsk_receive.cpp#L125-L129)).
 
 ---
 

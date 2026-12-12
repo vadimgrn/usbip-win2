@@ -87,8 +87,15 @@ constexpr UCHAR to_high_speed_interval(_In_ UCHAR bInterval)
  *    (DescriptorValidationErrorBulkEndpointPacketSizeInvalidAtHighSpeed), returning
  *    STATUS_USB_INVALID_CONFIGURATION_DESCRIPTOR and causing enumeration failure
  *    (Code 43, USB\CONFIGURATION_DESCRIPTOR_VALIDATION_FAILURE). See Issue #151.
- *    Setting wMaxPacketSize = 512 satisfies USBHUB3 validation; transfer buffer lengths
- *    are unaffected because actual transfers use URB.TransferBufferLength.
+ *    However, USBHUB3!HUBDESC_InternalValidateEndpointDescriptor gates fatal enforcement
+ *    on HUBDESC_ShouldEnforceWin8ValidationMutable: error 0x3C is fatal only when
+ *    bcdUSB > 0x0200 (0x0201..0x0210, 0x0300..0x0310, e.g. Issue #151), and is
+ *    non-fatal by default for bcdUSB <= 0x0200.
+ *    Rewriting bulk wMaxPacketSize = 512 unconditionally breaks function drivers that
+ *    size Bulk IN URBs from USBD_PIPE_INFORMATION.MaximumPacketSize (e.g. Issue #199):
+ *    a 512-byte read hangs when the real Full-Speed device sends a 64-byte-aligned
+ *    response without a trailing ZLP. Therefore, bulk wMaxPacketSize = 512 patching
+ *    is gated on bcdUSB > bcdUSB20.
  *
  * 2. Interrupt Endpoints (USB 2.0 Spec 5.7.4):
  *    High-Speed interrupt endpoints must specify bInterval in the range 1-16 (representing
@@ -105,7 +112,7 @@ constexpr UCHAR to_high_speed_interval(_In_ UCHAR bInterval)
  */
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-void patch_ls_fs_config(_In_opt_ USB_CONFIGURATION_DESCRIPTOR *cd)
+void patch_ls_fs_config(_In_opt_ USB_CONFIGURATION_DESCRIPTOR *cd, _In_ int bcdUSB)
 {
         for (USB_ENDPOINT_DESCRIPTOR *cur{};
              (cur = find_next<USB_ENDPOINT_DESCRIPTOR>(cd, cur)); ) {
@@ -116,7 +123,9 @@ void patch_ls_fs_config(_In_opt_ USB_CONFIGURATION_DESCRIPTOR *cd)
 
                 switch (usb_endpoint_type(e)) {
                 case UsbdPipeTypeBulk:
-                        e.wMaxPacketSize = 512; // fixed value for HS
+                        if (bcdUSB > bcdUSB20) {
+                                e.wMaxPacketSize = 512; // fixed value for HS
+                        }
                         break;
                 case UsbdPipeTypeIsochronous: // 2**(bInterval - 1) frames
                         if (!(e.bInterval >= HS_MIN_INTVL && e.bInterval <= HS_MAX_INTVL)) [[unlikely]] {
@@ -388,11 +397,12 @@ void update_storage_flags(_Inout_ UCHAR &storage_flags, _In_ USB_CONFIGURATION_D
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-void post_process(_In_ const device_ctx &dev, _Inout_ USB_DEVICE_DESCRIPTOR &d)
+void post_process(_Inout_ device_ctx &dev, _Inout_ USB_DEVICE_DESCRIPTOR &d)
 {
         NT_ASSERT(is_valid(d));
         log(d);
 
+        dev.bcdUSB = d.bcdUSB; // see patch_ls_fs_config
         auto &attr = dev.attributes();
 
         if (is_maybe_storage_class(d.bDeviceClass)) {
@@ -417,14 +427,14 @@ void post_process(_In_ const device_ctx &dev, _Inout_ USB_CONFIGURATION_DESCRIPT
         update_storage_flags(dev.attributes().hw.storage_flags, d);
 
         if (dev.speed() < USB_SPEED_HIGH) {
-                patch_ls_fs_config(&d);
+                patch_ls_fs_config(&d, dev.bcdUSB);
         }
 }
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 void post_control_transfer(
-        _In_ const device_ctx &dev, _In_ const _URB_CONTROL_TRANSFER &r, _In_ void *TransferBuffer, _In_ ULONG buf_len)
+        _Inout_ device_ctx &dev, _In_ const _URB_CONTROL_TRANSFER &r, _In_ void *TransferBuffer, _In_ ULONG buf_len)
 {
         NT_ASSERT(is_transfer_dir_in(r));
 
@@ -462,7 +472,7 @@ void post_control_transfer(
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 void post_process_transfer_buffer(
-        _In_ const device_ctx &dev, _In_ const URB &urb, _In_ void *TransferBuffer, _In_ ULONG buf_len)
+        _Inout_ device_ctx &dev, _In_ const URB &urb, _In_ void *TransferBuffer, _In_ ULONG buf_len)
 {
 	switch (urb.UrbHeader.Function) {
 	case URB_FUNCTION_CONTROL_TRANSFER_EX:

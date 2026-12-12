@@ -197,6 +197,7 @@ struct device_ctx
         LONG sending;
 
         LONG unplugged; // initiated detach that may still be ongoing, use set_flag/get_flag
+        USHORT bcdUSB; // USB_DEVICE_DESCRIPTOR.bcdUSB
         bool ep0_added;
 };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(device_ctx, get_device_ctx)
