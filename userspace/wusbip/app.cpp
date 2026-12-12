@@ -3,6 +3,7 @@
  */
 
 #include "app.h"
+#include "elevated_persistent.h"
 #include "utils.h"
 #include "wusbip.h"
 
@@ -61,6 +62,11 @@ App::App()
 
 bool App::OnInit()
 {
+        if (argc == 3 && argv[1].IsSameAs(set_persistent_arg, false)) {
+                m_helper_exit_code = static_cast<int>(run_set_persistent_helper(argv[2].wc_str()));
+                return true;
+        }
+
         if (!wxApp::OnInit()) {
                 return false;
         }
@@ -69,6 +75,15 @@ bool App::OnInit()
 
         auto app = set_appearance();
         return init_mainframe(app);
+}
+
+int App::OnRun()
+{
+        if (m_helper_exit_code) {
+                return *m_helper_exit_code;
+        }
+
+        return wxApp::OnRun();
 }
 
 void App::set_names()

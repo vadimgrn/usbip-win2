@@ -116,6 +116,7 @@ private:
 
         void on_save(wxCommandEvent &event) override;
         void on_save_selected(wxCommandEvent &event) override;
+        void on_save_persistent(wxCommandEvent &event);
         void on_load(wxCommandEvent &event) override;
 
         void on_view_zebra_update_ui(wxUpdateUIEvent &event) override;
@@ -164,6 +165,7 @@ private:
                 _In_ const std::function<wxString (const wxString&)> &validator);
 
         void init();
+        void init_file_menu();
         void check_view_appearance(_In_ int appearance);
         void init_tree_list();
         void restore_state();
@@ -207,7 +209,7 @@ private:
         int get_port(_In_ wxTreeListItem dev) const;
         wxTreeListItem get_edit_device();
 
-        void save(_In_ const wxTreeListItems &devices, _In_ bool merge_persistent);
+        void save(_In_ const wxTreeListItems &devices);
         void on_tree_mouse_wheel(_In_ wxMouseEvent &event);
 
         using menu_item_descr = std::tuple<int, wxMenu*, decltype(&MainFrame::on_attach)>;

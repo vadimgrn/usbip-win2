@@ -3,6 +3,7 @@
  */
 
 #include "wusbip.h"
+#include "elevated_persistent.h"
 #include "taskbaricon.h"
 #include "resource.h"
 #include "persist.h"
@@ -29,6 +30,8 @@
 #include <wx/wupdlock.h>
 #include <wx/iconbndl.h>
 #include <wx/bmpbndl.h>
+
+#include <shellapi.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -522,6 +525,23 @@ bool equal_persistent(_In_ const std::vector<device_config> &a, _In_ const std::
         return std::equal(sa.begin(), sa.end(), sb.begin(), full_eq);
 }
 
+wxBitmapBundle get_save_persistent_bitmap()
+{
+        if (!is_current_process_admin()) {
+                SHSTOCKICONINFO sii{ .cbSize = sizeof(sii) };
+                if (SUCCEEDED(SHGetStockIconInfo(SIID_SHIELD, SHGSI_ICON | SHGSI_SMALLICON, &sii)) && sii.hIcon) {
+                        wxIcon icon;
+                        if (icon.CreateFromHICON(sii.hIcon)) {
+                                return wxBitmapBundle::FromBitmap(wxBitmap(icon));
+                        }
+                        DestroyIcon(sii.hIcon);
+                }
+        }
+
+        auto dark = wxSystemSettings::GetAppearance().IsDark();
+        return wxBitmapBundle::FromSVGResource(wxASCII_STR(dark ? "save_svg_dark" : "save_svg"), {16, 16});
+}
+
 std::optional<device_state> read_device_state_overlapped(
         _In_ HANDLE dev,
         _Inout_ std::vector<std::byte> &buf,
@@ -674,6 +694,7 @@ void MainFrame::init()
         }
 
         set_menu_columns_labels();
+        init_file_menu();
         m_comboBoxServer->SetMaxLength(NI_MAXHOST);
 
         auto port = get_tcp_port();
@@ -695,6 +716,22 @@ void MainFrame::init()
  * LIGHT STEEL BLUE
  * MEDIUM ORCHID
  */
+void MainFrame::init_file_menu()
+{
+        auto *item = new wxMenuItem(m_menu_file, wxID_ANY,
+                                    wxString(_("Save persistent")) + wxT('\t') + wxT("CTRL+SHIFT+S"),
+                                    _("Save persistent (Auto) devices"), wxITEM_NORMAL);
+        item->SetBitmaps(get_save_persistent_bitmap());
+
+        if (size_t pos{}; m_menu_file->FindChildItem(wxID_SAVEAS, &pos)) {
+                m_menu_file->Insert(pos + 1, item);
+        } else {
+                m_menu_file->Append(item);
+        }
+
+        m_menu_file->Bind(wxEVT_COMMAND_MENU_SELECTED, &MainFrame::on_save_persistent, this, item->GetId());
+}
+
 void MainFrame::init_tree_list()
 {
         auto &tree = *m_treeListCtrl;
@@ -1855,7 +1892,7 @@ void MainFrame::on_flip_receive_mode(wxCommandEvent&)
         }
 }
 
-void MainFrame::save(_In_ const wxTreeListItems &devices, _In_ bool merge_persistent)
+void MainFrame::save(_In_ const wxTreeListItems &devices)
 {
         auto &cfg = *wxConfig::Get();
         auto path = cfg.GetPath();
@@ -1863,39 +1900,7 @@ void MainFrame::save(_In_ const wxTreeListItems &devices, _In_ bool merge_persis
         cfg.DeleteGroup(g_key_devices);
         cfg.SetPath(g_key_devices);
 
-        std::vector<device_config> persistent;
-        std::set<device_location> saved_locations;
         auto &tree = *m_treeListCtrl;
-
-        auto vhci = vhci::open();
-        DWORD vhci_err = vhci ? ERROR_SUCCESS : GetLastError();
-
-        std::optional<std::vector<device_config>> existing;
-        if (vhci) {
-                existing = vhci::get_persistent(vhci.get());
-                if (!existing) {
-                        vhci_err = GetLastError();
-                }
-        }
-        auto imported = vhci ? vhci::get_imported_devices(vhci.get()) : std::nullopt;
-
-        auto find_imported = [&imported] (const device_location &loc) -> const imported_device*
-        {
-                if (!imported) {
-                        return nullptr;
-                }
-                for (const auto &d: *imported) {
-                        if (d.config.location == loc) {
-                                return &d;
-                        }
-                }
-                return nullptr;
-        };
-
-        std::set<device_config> existing_set;
-        if (existing) {
-                existing_set = as_set(*existing);
-        }
 
         for (int cnt = 0; auto &dev: devices) {
 
@@ -1917,37 +1922,6 @@ void MainFrame::save(_In_ const wxTreeListItems &devices, _In_ bool merge_persis
                         }
                 }
 
-                auto dc = make_device_config(tree, server, dev);
-                if (merge_persistent) {
-                        saved_locations.insert(dc.location);
-                }
-
-                if (is_checked(dev, COL_PERSISTENT)) {
-                        if (auto imp = find_imported(dc.location)) {
-                                if (imp->config.iso_mode == isolation::session) {
-                                        wxLogWarning(_("Port %d (%s/%s) is session-isolated and cannot be saved as persistent."),
-                                                     imp->port, url, tree.GetItemText(dev));
-                                        cfg.SetPath(L"..");
-                                        continue;
-                                }
-                                dc.iso_mode = imp->config.iso_mode;
-                                dc.user = imp->config.user;
-                        } else if (auto it = existing_set.find(dc); it != existing_set.end()) {
-                                dc.iso_mode = it->iso_mode;
-                                dc.user = it->user;
-                        } else if (auto it_iso = m_device_isolation.find(dc.location); it_iso != m_device_isolation.end()) {
-                                if (it_iso->second.mode == isolation::session) {
-                                        wxLogWarning(_("Device %s/%s was session-isolated and cannot be saved as persistent."),
-                                                     url, tree.GetItemText(dev));
-                                        cfg.SetPath(L"..");
-                                        continue;
-                                }
-                                dc.iso_mode = it_iso->second.mode;
-                                dc.user = it_iso->second.user;
-                        }
-                        persistent.push_back(std::move(dc));
-                }
-
                 cfg.SetPath(L"..");
         }
 
@@ -1955,38 +1929,12 @@ void MainFrame::save(_In_ const wxTreeListItems &devices, _In_ bool merge_persis
         cfg.SetPath(path);
 
         set_status_text(wxString::Format(_("%zu device(s) saved"), devices.size()), std::chrono::seconds(30));
-
-        if (!vhci || !existing) {
-                wxLogError(_("Could not save persistent info\nError %lu\n%s"), vhci_err, get_last_error_msg(vhci_err));
-                return;
-        }
-
-        if (merge_persistent) {
-                std::vector<device_config> merged;
-                merged.reserve(existing->size() + persistent.size());
-                for (const auto &d: *existing) {
-                        if (!saved_locations.contains(d.location)) {
-                                merged.push_back(d);
-                        }
-                }
-                for (auto &d: persistent) {
-                        merged.push_back(std::move(d));
-                }
-                persistent = std::move(merged);
-        }
-
-        if (!equal_persistent(persistent, *existing)) {
-                if (!vhci::set_persistent(vhci.get(), persistent)) {
-                        auto err = GetLastError();
-                        wxLogError(_("Could not save persistent info\nError %lu\n%s"), err, get_last_error_msg(err));
-                }
-        }
 }
 
 void MainFrame::on_save(wxCommandEvent&)
 {
         auto devices = get_devices(*m_treeListCtrl);
-        save(devices, false);
+        save(devices);
 }
 
 void MainFrame::on_save_selected(wxCommandEvent&)
@@ -1994,7 +1942,104 @@ void MainFrame::on_save_selected(wxCommandEvent&)
         if (auto devices = get_selected_devices(*m_treeListCtrl); devices.empty()) {
                 wxMessageBox(_("There are no selected devices"), _("Save selected"), wxICON_WARNING);
         } else {
-                save(devices, true);
+                save(devices);
+        }
+}
+
+void MainFrame::on_save_persistent(wxCommandEvent&)
+{
+        auto vhci = vhci::open();
+        auto existing = vhci ? vhci::get_persistent(vhci.get()) : std::nullopt;
+        if (!existing) {
+                auto err = GetLastError();
+                wxLogError(_("Could not save persistent info\nError %lu\n%s"), err, get_last_error_msg(err));
+                return;
+        }
+
+        auto imported = vhci::get_imported_devices(vhci.get());
+
+        auto find_imported = [&imported] (const device_location &loc) -> const imported_device*
+        {
+                if (!imported) {
+                        return nullptr;
+                }
+                for (const auto &d: *imported) {
+                        if (d.config.location == loc) {
+                                return &d;
+                        }
+                }
+                return nullptr;
+        };
+
+        auto existing_set = as_set(*existing);
+        auto &tree = *m_treeListCtrl;
+        std::vector<device_config> persistent;
+
+        for (auto &dev: get_devices(tree)) {
+                if (!is_checked(dev, COL_PERSISTENT)) {
+                        continue;
+                }
+
+                auto server = tree.GetItemParent(dev);
+                auto &url = tree.GetItemText(server);
+                auto dc = make_device_config(tree, server, dev);
+
+                if (auto imp = find_imported(dc.location)) {
+                        if (imp->config.iso_mode == isolation::session) {
+                                wxLogWarning(_("Port %d (%s/%s) is session-isolated and cannot be saved as persistent."),
+                                             imp->port, url, tree.GetItemText(dev));
+                                continue;
+                        }
+                        dc.iso_mode = imp->config.iso_mode;
+                        dc.user = imp->config.user;
+                } else if (auto it = existing_set.find(dc); it != existing_set.end()) {
+                        dc.iso_mode = it->iso_mode;
+                        dc.user = it->user;
+                } else if (auto it_iso = m_device_isolation.find(dc.location); it_iso != m_device_isolation.end()) {
+                        if (it_iso->second.mode == isolation::session) {
+                                wxLogWarning(_("Device %s/%s was session-isolated and cannot be saved as persistent."),
+                                             url, tree.GetItemText(dev));
+                                continue;
+                        }
+                        dc.iso_mode = it_iso->second.mode;
+                        dc.user = it_iso->second.user;
+                }
+
+                persistent.push_back(std::move(dc));
+        }
+
+        if (equal_persistent(persistent, *existing)) {
+                set_status_text(_("Persistent devices are up to date"), std::chrono::seconds(30));
+                return;
+        }
+
+        if (vhci::set_persistent(vhci.get(), persistent)) {
+                set_status_text(wxString::Format(_("%zu persistent device(s) saved"), persistent.size()),
+                                std::chrono::seconds(30));
+                return;
+        }
+
+        auto err = GetLastError();
+        if (err == ERROR_ACCESS_DENIED) {
+                if (auto caller_sid = get_current_user_sid()) {
+                        for (auto &d: persistent) {
+                                if (d.iso_mode == isolation::user && d.user.empty()) {
+                                        d.user = *caller_sid;
+                                }
+                        }
+                        err = save_persistent_elevated(GetHWND(), *caller_sid, persistent);
+                } else {
+                        err = caller_sid.error();
+                }
+        }
+
+        if (err == ERROR_SUCCESS) {
+                set_status_text(wxString::Format(_("%zu persistent device(s) saved"), persistent.size()),
+                                std::chrono::seconds(30));
+        } else if (err == ERROR_CANCELLED) {
+                set_status_text(_("Saving persistent devices canceled"), std::chrono::seconds(10));
+        } else {
+                wxLogError(_("Could not save persistent info\nError %lu\n%s"), err, get_last_error_msg(err));
         }
 }
 
