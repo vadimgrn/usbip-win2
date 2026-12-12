@@ -19,6 +19,16 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 size_t size(_In_opt_ const MDL *mdl);
 
+/*
+ * Owns a single MDL or a chain of partial MDLs [m_mdl .. m_tail] built from a source chain.
+ *
+ * Tracking m_tail explicitly separates owned internal links from externally owned MDLs
+ * temporarily appended via next() (e.g. mdl_hdr -> mdl_buf -> mdl_buf_tail / mdl_isoc):
+ *  - reset() frees only [m_mdl .. m_tail] and never frees externally linked MDLs.
+ *  - next() / next(m) reads or updates m_tail->Next in O(1) without breaking internal links.
+ *  - size() sums only owned bytes [m_mdl .. m_tail], and sysaddr() rejects owned chains
+ *    (m_mdl != m_tail) regardless of any external MDL linked after m_tail.
+ */
 class Mdl
 {
 public:
@@ -60,7 +70,7 @@ public:
 
         _IRQL_requires_same_
         _IRQL_requires_max_(DISPATCH_LEVEL)
-        auto size() const { return m_mdl ? MmGetMdlByteCount(m_mdl) : 0; }
+        ULONG size() const;
 
         _IRQL_requires_same_
         _IRQL_requires_max_(DISPATCH_LEVEL)
@@ -76,11 +86,11 @@ public:
 
         _IRQL_requires_same_
         _IRQL_requires_max_(DISPATCH_LEVEL)
-        void reset() { reset(nullptr, false); }
+        void reset();
 
         _IRQL_requires_same_
         _IRQL_requires_max_(DISPATCH_LEVEL)
-        auto next() const { return m_mdl ? m_mdl->Next : nullptr; }
+        auto next() const { return m_tail ? m_tail->Next : nullptr; }
 
         _IRQL_requires_same_
         _IRQL_requires_max_(DISPATCH_LEVEL)
@@ -96,6 +106,7 @@ public:
 
 private:
         MDL *m_mdl{};
+        MDL *m_tail{}; // last MDL owned by this wrapper; externally linked MDLs follow m_tail
         bool m_mapped{};
 
         _IRQL_requires_same_
@@ -121,14 +132,6 @@ private:
         _IRQL_requires_same_
         _IRQL_requires_max_(DISPATCH_LEVEL)
         void unprepare();
-
-        _IRQL_requires_same_
-        _IRQL_requires_max_(DISPATCH_LEVEL)
-        MDL *release();
-
-        _IRQL_requires_same_
-        _IRQL_requires_max_(DISPATCH_LEVEL)
-        void reset(_In_opt_ MDL *mdl, _In_ bool mapped);
 };
 
 _IRQL_requires_same_

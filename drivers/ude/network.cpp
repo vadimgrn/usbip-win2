@@ -92,7 +92,9 @@ PAGED USBIP_STATUS usbip::recv_op_common(_In_ SOCKET *sock, _In_ UINT16 expected
  * buffers are contractually resident (nonpageable), calling MmProbeAndLockPages at DISPATCH_LEVEL
  * is valid and compliant with WDK rules.
  *
- * Chained MDLs are not supported.
+ * A chained TransferBufferMDL (Windows may pass it even when the URB function is not
+ * *_USING_CHAINED_MDL because GUID_USB_CAPABILITY_CHAINED_MDLS is reported) is described
+ * by a chain of partial MDLs, one per source element, without mapping into linear system VA.
  *
  * @param mdl output Mdl wrapper
  * @param mdl_size pass URB_BUF_LEN to use TransferBufferLength, real value must not exceed TransferBufferLength
@@ -119,24 +121,20 @@ NTSTATUS usbip::make_transfer_buffer_mdl(
 
         if (auto head = r.TransferBufferMDL) { // preferable case because it is locked-down, can be a chain
 
-                auto len = static_cast<ULONG>(libdrv::size(head));
+                auto total_len = libdrv::size(head);
+                auto len = static_cast<ULONG>(total_len > MAXULONG ? MAXULONG : total_len);
 
-                if (len < mdl_size && (head->Next || operation == IoReadAccess)) {
+                if (!len || (len < mdl_size && operation == IoReadAccess)) {
                         Trace(TRACE_LEVEL_ERROR, "MDL size %lu < mdl_size(%lu)", len, mdl_size);
                         return STATUS_BUFFER_TOO_SMALL;
-                } else if (head->Next) { 
-                        Trace(TRACE_LEVEL_ERROR, "chained MDL mapping into linear system VA space is invalid");
-                        return STATUS_NOT_SUPPORTED;
                 }
 
-                // The caller may have asked for more than this MDL covers (e.g. Mm partial-final-cluster
-                // paging IO where cdrom.sys rounded URB.TransferBufferLength up to a sector). Build a partial MDL
+                // The caller may have asked for more than this MDL (chain) covers (e.g. Mm partial-final-cluster
+                // paging IO where cdrom.sys rounded URB.TransferBufferLength up to a sector). Build partial MDL(s)
                 // on what is actually locked down; the caller is responsible for chaining a gap MDL.
                 mdl = Mdl(head, 0, min(len, mdl_size));
 
-                // The partial MDL inherits the parent's locked layout, it requires no
-                // secondary pool updates. Mdl class unprepare() naturally handles locked()
-                // and partial() scenarios cleanly without needing a raw flag mutation here.
+                // partial MDLs inherit the parent's locked layout and require no secondary pool updates
                 return mdl ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
         }
 
