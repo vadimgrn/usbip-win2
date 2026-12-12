@@ -14,6 +14,7 @@
 #include "device.h"
 #include "network.h"
 #include "ioctl.h"
+#include "filter_request.h"
 #include "persistent.h"
 #include "isolation.h"
 #include "volume_isolation.h"
@@ -1453,7 +1454,7 @@ PAGED auto get_port_isolation(_In_ WDFQUEUE queue, _In_ WDFREQUEST request)
         out->size = sizeof(*out);
         out->port = in->port;
         out->pdo = nullptr;
-        out->filter_token = dev.filter_token;
+        out->device_id = dev.id;
         out->data = attr.config.iso;
 
         if (out->data.mode == vhci::isolation::session) {
@@ -1633,11 +1634,10 @@ PAGED void device_control_parallel(
                 auto def_queue = WdfDeviceGetDefaultQueue(vhci);
 
                 st = WdfRequestForwardToIoQueue(Request, def_queue); // -> device_control
-
-                if (NT_SUCCESS(st)) [[likely]] {
-                        st = STATUS_PENDING;
-                } else {
+                if (!NT_SUCCESS(st)) [[unlikely]] {
                         Trace(TRACE_LEVEL_ERROR, "WdfRequestForwardToIoQueue %!STATUS!", st);
+                } else {
+                        st = STATUS_PENDING;
                 }
         }
 
@@ -1720,6 +1720,38 @@ PAGED void device_read(_In_ WDFQUEUE queue, _In_ WDFREQUEST request, _In_ size_t
 _Function_class_(EVT_WDF_IO_QUEUE_IO_INTERNAL_DEVICE_CONTROL)
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
+void internal_device_control_parallel(
+        _In_ WDFQUEUE queue, _In_ WDFREQUEST request,
+        _In_ size_t output_len, _In_ size_t input_len,
+        _In_ ULONG ioctl)
+{
+        auto vhci = WdfIoQueueGetDevice(queue);
+        NTSTATUS st;
+
+        if (ioctl == vhci::ioctl::INTERNAL_FILTER_USB_REQUEST) {
+                TraceDbg("req %04x, %s(%#08lX), OutputBufferLength %Iu, InputBufferLength %Iu",
+                          ptr04x(request), device_control_name(ioctl), ioctl, output_len, input_len);
+
+                st = filter::handle_usb_request(vhci, request);
+        } else {
+                auto def_queue = WdfDeviceGetDefaultQueue(vhci);
+                st = WdfRequestForwardToIoQueue(request, def_queue); // -> internal_device_control
+                if (!NT_SUCCESS(st)) [[unlikely]] {
+                        Trace(TRACE_LEVEL_ERROR, "WdfRequestForwardToIoQueue %!STATUS!", st);
+                } else {
+                        st = STATUS_PENDING;
+                }
+        }
+
+        if (st != STATUS_PENDING) {
+                TraceDbg("%!STATUS!, Information %Iu", st, WdfRequestGetInformation(request));
+                WdfRequestComplete(request, st);
+        }
+}
+
+_Function_class_(EVT_WDF_IO_QUEUE_IO_INTERNAL_DEVICE_CONTROL)
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
 PAGED void internal_device_control(
         _In_ WDFQUEUE queue, _In_ WDFREQUEST request,
         _In_ size_t output_len, _In_ size_t input_len,
@@ -1739,6 +1771,53 @@ PAGED void internal_device_control(
         }
 }
 
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED auto create_queue(
+        _In_ WDFDEVICE vhci,
+        _Inout_ WDF_IO_QUEUE_CONFIG &cfg,
+        _In_ WDF_EXECUTION_LEVEL level,
+        _Out_opt_ WDFQUEUE *out = nullptr)
+{
+        PAGED_CODE();
+
+        WDF_OBJECT_ATTRIBUTES attr;
+        WDF_OBJECT_ATTRIBUTES_INIT(&attr);
+        attr.ExecutionLevel = level;
+        attr.ParentObject = vhci;
+
+        cfg.PowerManaged = WdfFalse;
+
+        auto st = WdfIoQueueCreate(vhci, &cfg, &attr, out);
+        if (!NT_SUCCESS(st)) {
+                Trace(TRACE_LEVEL_ERROR, "WdfIoQueueCreate %!STATUS!", st);
+        }
+        return st;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED auto create_dispatch_queue(
+        _In_ WDFDEVICE vhci,
+        _Inout_ WDF_IO_QUEUE_CONFIG &cfg,
+        _In_ WDF_EXECUTION_LEVEL level,
+        _In_ WDF_REQUEST_TYPE type)
+{
+        PAGED_CODE();
+
+        WDFQUEUE queue{};
+        auto st = create_queue(vhci, cfg, level, &queue);
+        if (!NT_SUCCESS(st)) {
+                return st;
+        }
+
+        st = WdfDeviceConfigureRequestDispatching(vhci, queue, type);
+        if (!NT_SUCCESS(st)) {
+                Trace(TRACE_LEVEL_ERROR, "WdfDeviceConfigureRequestDispatching %!STATUS!", st);
+        }
+        return st;
+}
+
 } // namespace
 
 
@@ -1747,40 +1826,28 @@ _IRQL_requires_(PASSIVE_LEVEL)
 PAGED NTSTATUS usbip::vhci::create_queues(_In_ WDFDEVICE vhci)
 {
         PAGED_CODE();
-        const auto PowerManaged = WdfFalse;
-
-        WDF_OBJECT_ATTRIBUTES attr;
-        WDF_OBJECT_ATTRIBUTES_INIT(&attr);
-        attr.ExecutionLevel = WdfExecutionLevelPassive;
-        attr.ParentObject = vhci;
 
         WDF_IO_QUEUE_CONFIG cfg;
         WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&cfg, WdfIoQueueDispatchSequential); // WdfDeviceGetDefaultQueue
-        cfg.PowerManaged = PowerManaged;
         cfg.EvtIoDeviceControl = device_control;
         cfg.EvtIoInternalDeviceControl = internal_device_control;
         cfg.EvtIoRead = device_read;
 
-        auto st = WdfIoQueueCreate(vhci, &cfg, &attr, nullptr);
+        auto st = create_queue(vhci, cfg, WdfExecutionLevelPassive);
         if (!NT_SUCCESS(st)) {
-                Trace(TRACE_LEVEL_ERROR, "WdfIoQueueCreate %!STATUS!", st);
                 return st;
         }
 
         WDF_IO_QUEUE_CONFIG_INIT(&cfg, WdfIoQueueDispatchParallel);
-        cfg.PowerManaged = PowerManaged;
         cfg.EvtIoDeviceControl = device_control_parallel;
 
-        WDFQUEUE queue{};
-        st = WdfIoQueueCreate(vhci, &cfg, &attr, &queue);
+        st = create_dispatch_queue(vhci, cfg, WdfExecutionLevelPassive, WdfRequestTypeDeviceControl);
         if (!NT_SUCCESS(st)) {
-                Trace(TRACE_LEVEL_ERROR, "WdfIoQueueCreate %!STATUS!", st);
                 return st;
         }
 
-        st = WdfDeviceConfigureRequestDispatching(vhci, queue, WdfRequestTypeDeviceControl);
-        if (!NT_SUCCESS(st)) {
-                Trace(TRACE_LEVEL_ERROR, "WdfDeviceConfigureRequestDispatching %!STATUS!", st);
-        }
-        return st;
+        WDF_IO_QUEUE_CONFIG_INIT(&cfg, WdfIoQueueDispatchParallel);
+        cfg.EvtIoInternalDeviceControl = internal_device_control_parallel;
+
+        return create_dispatch_queue(vhci, cfg, WdfExecutionLevelDispatch, WdfRequestTypeDeviceControlInternal);
 }

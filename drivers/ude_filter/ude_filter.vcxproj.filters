@@ -5,7 +5,6 @@
     <ClCompile Include="device.cpp" />
     <ClCompile Include="pnp.cpp" />
     <ClCompile Include="int_dev_ctrl.cpp" />
-    <ClCompile Include="request.cpp" />
     <ClCompile Include="query_interface.cpp" />
   </ItemGroup>
   <ItemGroup>
@@ -15,7 +14,6 @@
     <ClInclude Include="pnp.h" />
     <ClInclude Include="int_dev_ctrl.h" />
     <ClInclude Include="irp.h" />
-    <ClInclude Include="request.h" />
     <ClInclude Include="query_interface.h" />
   </ItemGroup>
   <ItemGroup>

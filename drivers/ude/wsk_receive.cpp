@@ -758,14 +758,38 @@ WDFREQUEST usbip::ret_command(_In_ const header &hdr, _Inout_ device_ctx &dev)
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
+NTSTATUS ret_submit_non_urb(_In_ WDFREQUEST request, _In_ const header_ret_submit &ret)
+{
+        auto st = ret.status ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS;
+
+        if (auto irp = WdfRequestWdmGetIrp(request)) {
+                auto stack = IoGetCurrentIrpStackLocation(irp);
+                if (stack->MajorFunction == IRP_MJ_INTERNAL_DEVICE_CONTROL &&
+                    DeviceIoControlCode(stack) == vhci::ioctl::INTERNAL_FILTER_USB_REQUEST) {
+
+                        const auto out_sz = vhci::ioctl::filter_usb_request::output_size();
+                        void *buf{};
+                        auto err = WdfRequestRetrieveOutputBuffer(request, out_sz, &buf, nullptr);
+                        if (NT_SUCCESS(err)) {
+                                auto out = static_cast<vhci::ioctl::filter_usb_request*>(buf);
+                                out->size = out_sz;
+                                out->usbd_status = ret.status ? to_windows_status(ret.status) : USBD_STATUS_SUCCESS;
+                                WdfRequestSetInformation(request, out_sz);
+                        }
+                }
+        }
+
+        return st;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS usbip::ret_submit(_Inout_ wsk_context &ctx)
 {
         auto &ret = get_ret_submit(ctx.hdr);
         auto urb = try_get_urb(ctx.request); // IOCTL_INTERNAL_USB_SUBMIT_URB
 
-        return  urb ? ret_submit_urb(ctx, ret, *urb) :
-                ret.status ? STATUS_UNSUCCESSFUL : 
-                STATUS_SUCCESS;
+        return urb ? ret_submit_urb(ctx, ret, *urb) : ret_submit_non_urb(ctx.request, ret);
 }
 
 _IRQL_requires_same_

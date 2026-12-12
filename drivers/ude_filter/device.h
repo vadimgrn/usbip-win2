@@ -9,10 +9,6 @@
 
 #include <usb.h>
 
-extern "C" {
-  #include <usbdlib.h>
-}
-
 namespace usbip
 {
 
@@ -26,12 +22,12 @@ constexpr auto isolation_invalid = static_cast<vhci::isolation>(-1);
  * Device extension for all FiDOs attached by ude_filter across three hierarchy levels:
  * 1. Root Hub FiDO (is_hub()): parent == nullptr (attached to USB\ROOT_HUB30&USBIP_WIN2).
  * 2. Top-level USB Device FiDO (is_device()): parent->is_hub() (attached to USB\VID_... child PDOs
- *    of the root hub). Owns USBD_HANDLE, queries port isolation from VHCI, hooks
- *    USB_BUS_INTERFACE_USBDI_GUID, and performs URB rewriting/post-processing.
+ *    of the root hub). Queries port isolation from VHCI, hooks USB_BUS_INTERFACE_USBDI_GUID,
+ *    and forwards SELECT_CONFIGURATION/SELECT_INTERFACE/RESET_PIPE requests directly to VHCI.
  * 3. Child/Grandchild Function FiDO (is_function()): parent && !parent->is_hub() (attached to
  *    \Driver\usbccgp MI_xx and \Driver\HidUsb HID\... PDOs). Inherits port/isolation from
  *    parent->device and enforces IRP_MJ_CREATE, DEVPKEY_Device_SessionId, and set_device_dacl
- *    without calling USBD_CreateHandle or intercepting URBs a second time.
+ *    without intercepting URBs a second time.
  */
 struct filter_ext
 {
@@ -52,12 +48,11 @@ struct filter_ext
                 } hub; // is_hub()
 
                 struct {
-                        USBD_HANDLE usbd_handle; // valid only for is_device()
                         FAST_MUTEX iso_lock;
                         LIST_ENTRY hub_entry; // linked into parent->hub.children for is_device()
                         vhci::isolation_data iso;
                         ULONG port;
-                        UINT64 filter_token; // valid only for is_device()
+                        UINT64 device_id; // valid only for is_device()
                 } device; // !is_hub() (both is_device() and is_function())
         };
 
@@ -113,7 +108,7 @@ _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED NTSTATUS query_port_isolation(
         _Inout_ filter_ext &hub, _In_ int port, _In_opt_ DEVICE_OBJECT *pdo,
-        _Out_ vhci::isolation_data &data, _Out_ UINT64 &filter_token);
+        _Out_ vhci::isolation_data &data, _Out_opt_ UINT64 *device_id = nullptr);
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -140,19 +135,37 @@ PAGED void set_device_isolation(
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-inline UINT64 get_filter_token(_In_ const filter_ext &fltr)
+inline UINT64 get_device_id(_In_ const filter_ext &fltr)
 {
         NT_ASSERT(fltr.is_device());
         return static_cast<UINT64>(InterlockedCompareExchange64(
-                const_cast<volatile LONG64*>(reinterpret_cast<const volatile LONG64*>(&fltr.device.filter_token)), 0, 0));
+                const_cast<volatile LONG64*>(reinterpret_cast<const volatile LONG64*>(&fltr.device.device_id)), 0, 0));
 }
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-inline void set_filter_token(_Inout_ filter_ext &fltr, _In_ UINT64 token)
+inline void set_device_id(_Inout_ filter_ext &fltr, _In_ UINT64 id)
 {
         NT_ASSERT(fltr.is_device());
-        InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&fltr.device.filter_token), static_cast<LONG64>(token));
+        InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&fltr.device.device_id), static_cast<LONG64>(id));
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+inline ULONG get_device_port(_In_ const filter_ext &fltr)
+{
+        NT_ASSERT(!fltr.is_hub());
+        return static_cast<ULONG>(InterlockedCompareExchange(
+                const_cast<volatile LONG*>(reinterpret_cast<const volatile LONG*>(&fltr.device.port)), 0, 0));
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+inline DEVICE_OBJECT* get_hub_vhci(_In_ const filter_ext &hub)
+{
+        NT_ASSERT(hub.is_hub());
+        return static_cast<DEVICE_OBJECT*>(InterlockedCompareExchangePointer(
+                const_cast<PVOID*>(reinterpret_cast<void* const*>(&hub.hub.vhci)), nullptr, nullptr));
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)

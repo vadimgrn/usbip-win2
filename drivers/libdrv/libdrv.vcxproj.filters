@@ -13,7 +13,6 @@
     <ClCompile Include="select.cpp" />
     <ClCompile Include="wdm_cpp.cpp" />
     <ClCompile Include="lists.cpp" />
-    <ClCompile Include="urb_ptr.cpp" />
     <ClCompile Include="security.cpp" />
     <ClCompile Include="handle_ptr.cpp" />
   </ItemGroup>
@@ -53,7 +52,6 @@
     <ClInclude Include="..\..\include\usbip\ch9.h">
       <Filter>usbip</Filter>
     </ClInclude>
-    <ClInclude Include="urb_ptr.h" />
     <ClInclude Include="..\..\userspace\libusbip\generic_handle_ex.h" />
     <ClInclude Include="wdm_cpp.h" />
     <ClInclude Include="utils.h" />

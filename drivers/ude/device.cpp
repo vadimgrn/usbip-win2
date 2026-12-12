@@ -21,9 +21,6 @@
 #include <libdrv/lists.h>
 #include <libdrv/dbgcommon.h>
 
-#include <ude_filter/request.h>
-#include <bcrypt.h>
-
 namespace
 {
 
@@ -575,15 +572,9 @@ PAGED auto init_device(_In_ UDECXUSBDEVICE device, _Inout_ device_ctx &dev)
 {
         PAGED_CODE();
 
-        auto st = BCryptGenRandom(nullptr, reinterpret_cast<UCHAR*>(&dev.filter_token),
-                                  sizeof(dev.filter_token), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
-
-        if (!NT_SUCCESS(st)) {
-                Trace(TRACE_LEVEL_ERROR, "BCryptGenRandom %!STATUS!", st);
-                return st;
-        }
-
-        dev.filter_token |= filter::token_high_bit;
+        static volatile LONG64 next_device_id;
+        dev.id = static_cast<UINT64>(InterlockedIncrement64(&next_device_id));
+        NT_ASSERT(dev.id);
 
         InitializeListHead(&dev.requests);
         InitializeListHead(&dev.request_completions);
@@ -596,7 +587,7 @@ PAGED auto init_device(_In_ UDECXUSBDEVICE device, _Inout_ device_ctx &dev)
         };
 
         for (auto i: v) {
-                st = create_spin_lock(i, device);
+                auto st = create_spin_lock(i, device);
                 if (!NT_SUCCESS(st)) {
                         return st;
                 }
