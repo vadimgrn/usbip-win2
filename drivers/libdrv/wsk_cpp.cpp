@@ -97,15 +97,26 @@ struct wsk::SOCKET
         template<typename F, typename... Args>
         _IRQL_requires_same_
         _IRQL_requires_max_(DISPATCH_LEVEL)
-        NTSTATUS invoke(F &&f, Args&&... args) 
+        NTSTATUS invoke(_Out_opt_ bool *submitted, F &&f, Args&&... args)
         {
                 libdrv::rundown_guard guard(rundown);
+                if (submitted) {
+                        *submitted = guard.is_acquired();
+                }
 
                 if (!guard) [[unlikely]] {
                         return STATUS_NOT_SUPPORTED;
                 }
 
                 return f(static_cast<Args&&>(args)...);
+        }
+
+        template<typename F, typename... Args>
+        _IRQL_requires_same_
+        _IRQL_requires_max_(DISPATCH_LEVEL)
+        NTSTATUS invoke(F &&f, Args&&... args)
+        {
+                return invoke(static_cast<bool*>(nullptr), static_cast<F&&>(f), static_cast<Args&&>(args)...);
         }
 };
 
@@ -199,18 +210,20 @@ PAGED auto transfer(_In_ SOCKET *sock, _In_ WSK_BUF *buffer, _In_ ULONG flags, _
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-NTSTATUS wsk::send(_In_ SOCKET *sock, _In_ WSK_BUF *buffer, _In_ ULONG flags, _In_ IRP *irp)
+NTSTATUS wsk::send(
+        _In_ SOCKET *sock, _In_ WSK_BUF *buffer, _In_ ULONG flags, _In_ IRP *irp, _Out_opt_ bool *submitted)
 {
         NT_ASSERT(sock);
-        return sock->invoke(sock->Connection->WskSend, sock->Self, buffer, flags, irp);
+        return sock->invoke(submitted, sock->Connection->WskSend, sock->Self, buffer, flags, irp);
 }
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-NTSTATUS wsk::receive(_In_ SOCKET *sock, _In_ WSK_BUF *buffer, _In_ ULONG flags, _In_ IRP *irp)
+NTSTATUS wsk::receive(
+        _In_ SOCKET *sock, _In_ WSK_BUF *buffer, _In_ ULONG flags, _In_ IRP *irp, _Out_opt_ bool *submitted)
 {
         NT_ASSERT(sock);
-        return sock->invoke(sock->Connection->WskReceive, sock->Self, buffer, flags, irp);
+        return sock->invoke(submitted, sock->Connection->WskReceive, sock->Self, buffer, flags, irp);
 }
 
 _IRQL_requires_same_
@@ -535,9 +548,10 @@ PAGED NTSTATUS wsk::bind(_In_ SOCKET *sock, _In_ SOCKADDR *LocalAddress)
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-NTSTATUS wsk::connect(_In_ SOCKET *sock, _In_ SOCKADDR *RemoteAddress, _In_ IRP *irp)
+NTSTATUS wsk::connect(_In_ SOCKET *sock, _In_ SOCKADDR *RemoteAddress, _In_ IRP *irp, _Out_opt_ bool *submitted)
 {
-        return sock->invoke(sock->Connection->WskConnect, sock->Self, RemoteAddress, 0, irp);
+        NT_ASSERT(sock);
+        return sock->invoke(submitted, sock->Connection->WskConnect, sock->Self, RemoteAddress, 0, irp);
 }
 
 _IRQL_requires_same_
