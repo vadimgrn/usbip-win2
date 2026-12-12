@@ -84,6 +84,15 @@ PAGED void do_destroy(_Inout_ filter_ext &f)
 /*
  * Do not check that HardwareID is "USB\ROOT_HUB30" because above usbip2_ude can be nothing else.
  *
+ * Although usbip2_vhci_flt prepends USB\ROOT_HUB30&USBIP_WIN2 only to usbip2_ude's virtual root hub
+ * and usbip2_filter.inf matches only that HWID, this check is retained as defense-in-depth against:
+ * - stale USB\ROOT_HUB30 filter bindings left from pre-usbip2_vhci_flt installs/upgrades (e.g. manual
+ *   pnputil updates, leftover oem*.inf, or deferred CR_REMOVE_VETOED hub restarts),
+ * - manual UpperFilters misconfiguration or another driver exposing USB\ROOT_HUB30&USBIP_WIN2.
+ * Without it, attaching to a physical root hub would attach child FiDOs to every physical USB device
+ * and fail their IRP_MN_START_DEVICE (fail-closed) when apply_isolation() -> get_vhci_device()
+ * returns STATUS_NOT_FOUND.
+ *
  * for (auto cur = IoGetAttachedDeviceReference(pdo); cur; ) { // @see IoGetDeviceAttachmentBaseRef
  *         auto lower = IoGetLowerDeviceObject(cur);
  *         ObDereferenceObject(cur);
@@ -626,8 +635,9 @@ PAGED NTSTATUS usbip::do_add_device(
 }
 
 /*
- * Registered as an upper filter for all USB\ROOT_HUB30 devices, so non-usbip
- * hubs must be skipped with STATUS_SUCCESS to keep physical USB devices working.
+ * Registered as an upper filter for USB\ROOT_HUB30&USBIP_WIN2 (virtual root hubs
+ * whose HardwareID is prepended by usbip2_vhci_flt), with is_above_vhci kept as
+ * defense-in-depth so non-usbip hubs are skipped with STATUS_SUCCESS.
  * For usbip2_ude's virtual root hub (is_above_vhci), return any do_add_device()
  * failure to PnP (fail-closed) so the emulated hub cannot start without
  * usbip2_filter's isolation and URB handling attached.

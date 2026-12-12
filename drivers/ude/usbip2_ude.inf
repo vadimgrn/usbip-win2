@@ -19,25 +19,49 @@ DefaultDestDir = 13 ; Driver package isolation
 
 [SourceDisksFiles]
 usbip2_ude.sys = 1
+usbip2_vhci_flt.sys = 1
 
 [Manufacturer]
-; Windows 10, version 1809 and later
+; Windows 10, version 1903 and later
 ; For Windows 10+ you do not need to redistribute WDF or provide a Coinstaller
-%Manufacturer%=Standard,NT$ARCH$.10.0...17763
+%Manufacturer%=Standard,NT$ARCH$.10.0...18362
 
-[Standard.NT$ARCH$.10.0...17763]
+[Standard.NT$ARCH$.10.0...18362]
 %DisplayName%=ude_Device, ROOT\USBIP_WIN2\UDE
 
 [ude_Device.NT]
-CopyFiles=@usbip2_ude.sys
+CopyFiles=ude_Device_CopyFiles
+
+[ude_Device_CopyFiles]
+usbip2_ude.sys
+usbip2_vhci_flt.sys
 
 [ude_Device.NT.HW]
 Include=machine.inf
 Needs=PciD3ColdSupported.HW
 
+[ude_Device.NT.Filters]
+; this directive is supported in Windows 10 version 1903 and later
+AddFilter = usbip2_vhci_flt,,usbip2_vhci_flt_Filter_Inst
+
+[usbip2_vhci_flt_Filter_Inst]
+FilterPosition = Upper
+
 [ude_Device.NT.Services]
 ; Flags: 0x00000002 (SPSVCINST_ASSOCSERVICE)
 AddService = usbip2_ude,2,ude_Device_Service_Inst
+AddService = usbip2_vhci_flt,,usbip2_vhci_flt_Service_Inst
+
+[usbip2_vhci_flt_Service_Inst]
+DisplayName    = %VhciFilterDisplayName%
+ServiceType    = 1               ; SERVICE_KERNEL_DRIVER
+StartType      = 3               ; SERVICE_DEMAND_START
+ErrorControl   = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\usbip2_vhci_flt.sys ; Driver package isolation
+AddReg         = usbip2_vhci_flt_Service_AddReg
+
+[usbip2_vhci_flt_Service_AddReg]
+HKR, Parameters, VerboseOn, %REG_DWORD%, 1 ; show TRACE_LEVEL_VERBOSE
 
 [ude_Device_Service_Inst]
 DisplayName    = %DisplayName%
@@ -85,4 +109,5 @@ HKR, Parameters, ReattachMaxDelay, %REG_DWORD%, 480 ; seconds
 [Strings]
 Manufacturer = "USBIP-WIN2"
 DisplayName = "USBip 3.X Emulated Host Controller" ; for device and service
+VhciFilterDisplayName = "USBip Upper Filter for VHCI"
 REG_DWORD = 0x00010001 ; FLG_ADDREG_TYPE_DWORD

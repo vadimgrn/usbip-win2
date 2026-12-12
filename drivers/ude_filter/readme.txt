@@ -1,26 +1,30 @@
 This is a device-specific upper filter driver which is required for Emulated Host Controller driver usbip2_ude.
 UDE doesn't propagate correctly SELECT_CONFIGURATION/SELECT_INTERFACE and this is a major issue.
-This driver fixes that.
+This driver fixes that, and also enforces session/user device isolation.
 
-DRIVER_ADD_DEVICE routine will be called by PnP Manager for each PDO with HWID USB\ROOT_HUB30.
-The driver creates Filter Device Object for PDO located on Emulated Host Controller.
-It does not create FDOs for USB Hubs located on other USB Host Controllers.
+usbip2_vhci_flt (upper filter on ROOT\USBIP_WIN2\UDE, packaged in usbip2_ude.inf) attaches
+a lower FiDO to usbip2_ude's virtual root hub PDO and prepends USB\ROOT_HUB30&USBIP_WIN2 to
+BusQueryHardwareIDs. Because usbip2_filter.inf matches only USB\ROOT_HUB30&USBIP_WIN2,
+DRIVER_ADD_DEVICE is invoked only for the emulated root hub; physical USB\ROOT_HUB30 hubs
+are never modified or restarted during installation/uninstallation (avoiding #201
+INACCESSIBLE_BOOT_DEVICE on USB-booted Windows / Windows To Go).
+is_above_vhci() is retained in add_device() as defense-in-depth.
 
 The device stack of "USB Root Hub (USB 3.0)" located on "USBip 3.X Emulated Host Controller":
 \Driver\usbip2_filter
 \Driver\USBHUB3
-\Driver\usbip2_ude
+\Driver\usbip2_ude (PDO, filtered by \Driver\usbip2_vhci_flt)
 
 It catches IRP_MJ_PNP -> IRP_MN_QUERY_DEVICE_RELATIONS for this hub.
-Fow each newly added PDO (which is an emulated usb device) it creates Filter Device Object and catches
+For each newly added PDO (which is an emulated usb device) it creates Filter Device Object and catches
 IRP_MJ_INTERNAL_DEVICE_CONTROL -> IOCTL_INTERNAL_USB_SUBMIT_URB -> URB_FUNCTION_SELECT_CONFIGURATION | URB_FUNCTION_SELECT_INTERFACE.
 
 For each such request it creates _URB_CONTROL_TRANSFER_EX and passes it down.
 In such way usbip2_ude driver receives required information.
 
-###
+### Historical notes (before usbip2_vhci_flt)
 
-The issue of this implementation is that the driver install/delete restarts all hubs:
+Previously, usbip2_filter.inf matched generic USB\ROOT_HUB30, so driver install/delete restarted all hubs:
      dvi:                     Restart required for any devices using this driver.
      dvi:                     Install Device: Configuring device. 11:09:57.122
      dvi:                          Configuration: usbhub3.inf:USB\ROOT_HUB30,Generic.Install.NT

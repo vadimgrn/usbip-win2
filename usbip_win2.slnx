@@ -8,13 +8,18 @@
   </Project>
   <Project Path="drivers/package/package.vcxproj" Id="b7b9ac6f-45cc-4c98-9136-3d6e8f50ad1c">
     <BuildDependency Project="drivers/ude/usbip2_ude.vcxproj" />
+    <BuildDependency Project="drivers/vhci_filter/vhci_filter.vcxproj" />
     <Deploy />
   </Project>
   <Project Path="drivers/ude/usbip2_ude.vcxproj" Id="3a3812ce-3370-4b5f-829d-43433267b154">
+    <BuildDependency Project="drivers/vhci_filter/vhci_filter.vcxproj" />
     <BuildDependency Project="userspace/resources/resources.vcxproj" />
     <Deploy />
   </Project>
   <Project Path="drivers/ude_filter/ude_filter.vcxproj" Id="f40cf5cc-4395-4958-b248-25a2bf91d735">
+    <Deploy />
+  </Project>
+  <Project Path="drivers/vhci_filter/vhci_filter.vcxproj" Id="9b3e5e4a-8d4c-4f12-a3e7-1c2d4e5f6a7b">
     <Deploy />
   </Project>
   <Project Path="userspace/devnode/devnode.vcxproj" Id="7a610672-f2ef-4048-883a-41195d0977dc">

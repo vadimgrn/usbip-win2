@@ -138,6 +138,8 @@ Enables running build and validation commands:
 - **Check if Commit Was Amended Before Modifying Source Code**:
   - Before modifying any source files, **always check if the commit was amended, updated, or rebased by the user** (run `git log -n 1` and `git status`).
   - The user frequently amends commits or updates code directly between turns. Never rely on stale assumptions or cached file contents from prior steps. Always verify the current commit hash and inspect the latest on-disk file state before making edits, so that user modifications are never overwritten or clobbered.
+- **Commit Message Line Length**:
+  - Keep every line in git commit messages (subject line and body lines) at most 80 characters long. Wrap longer paragraphs and bullet points accordingly.
 - **Adhere to `.editorconfig` Settings When Editing or Generating Files**:
   - Always strictly adhere to the formatting rules defined in `.editorconfig` when creating new source files or editing existing files.
   - **End-of-line style (`end_of_line = crlf`)**: All source, header, script, and documentation files must use Windows CRLF (`\r\n`) line endings. Never convert or introduce LF (`\n`) line endings, which causes spurious git diffs, line-ending replacement warnings, or tool failures. When using file modification scripts or tools, ensure CRLF is strictly preserved.

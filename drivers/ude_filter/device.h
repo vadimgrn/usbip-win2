@@ -24,7 +24,7 @@ constexpr auto isolation_invalid = static_cast<vhci::isolation>(-1);
 
 /*
  * Device extension for all FiDOs attached by ude_filter across three hierarchy levels:
- * 1. Root Hub FiDO (is_hub()): parent == nullptr (attached to USB\ROOT_HUB30).
+ * 1. Root Hub FiDO (is_hub()): parent == nullptr (attached to USB\ROOT_HUB30&USBIP_WIN2).
  * 2. Top-level USB Device FiDO (is_device()): parent->is_hub() (attached to USB\VID_... child PDOs
  *    of the root hub). Owns USBD_HANDLE, queries port isolation from VHCI, hooks
  *    USB_BUS_INTERFACE_USBDI_GUID, and performs URB rewriting/post-processing.

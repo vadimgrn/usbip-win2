@@ -290,6 +290,11 @@
     <ProjectReference Include="..\libdrv\libdrv.vcxproj">
       <Project>{27ab4325-4980-4634-9818-ae6bd61de532}</Project>
     </ProjectReference>
+    <ProjectReference Include="..\vhci_filter\vhci_filter.vcxproj">
+      <Project>{9b3e5e4a-8d4c-4f12-a3e7-1c2d4e5f6a7b}</Project>
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+      <LinkLibraryDependencies>false</LinkLibraryDependencies>
+    </ProjectReference>
   </ItemGroup>
   <ItemGroup>
     <None Include="custom_wpp.ini" />
