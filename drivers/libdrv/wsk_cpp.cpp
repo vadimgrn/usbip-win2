@@ -271,14 +271,23 @@ PAGED NTSTATUS wsk::getaddrinfo(
         _In_opt_ UNICODE_STRING *NodeName,
         _In_opt_ UNICODE_STRING *ServiceName,
         _In_opt_ ADDRINFOEXW *Hints,
-        _Inout_ IRP *irp)
+        _Inout_ IRP *irp,
+        _Out_opt_ bool *submitted)
 {
         PAGED_CODE();
         Result = nullptr;
 
+        if (submitted) {
+                *submitted = false;
+        }
+
         auto prov = GetProviderNPI();
         if (!prov) {
                 return STATUS_UNSUCCESSFUL;
+        }
+
+        if (submitted) {
+                *submitted = true;
         }
 
         return prov->Dispatch->WskGetAddressInfo(prov->Client, NodeName, ServiceName,
