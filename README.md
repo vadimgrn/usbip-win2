@@ -2,7 +2,11 @@
   <img src="userspace/wusbip/resources/USBip.svg" width="256" alt="USBip logo"/>
 </p>
 
-[![latest release](https://img.shields.io/github/v/release/vadimgrn/usbip-win2?include_prereleases)](https://github.com/vadimgrn/usbip-win2/releases/latest) [![release date](https://img.shields.io/github/release-date-pre/vadimgrn/usbip-win2)](https://github.com/vadimgrn/usbip-win2/releases/latest) [![downloads](https://img.shields.io/github/downloads-pre/vadimgrn/usbip-win2/latest/total)](https://github.com/vadimgrn/usbip-win2/releases/latest) [![commits since](https://img.shields.io/github/commits-since/vadimgrn/usbip-win2/latest/develop?include_prereleases "commits since")](https://github.com/vadimgrn/usbip-win2/commits/develop) [![commit activity](https://img.shields.io/github/commit-activity/m/vadimgrn/usbip-win2/develop "commit activity")](https://github.com/vadimgrn/usbip-win2/commits/develop) [![license](https://img.shields.io/github/license/vadimgrn/usbip-win2)](https://github.com/vadimgrn/usbip-win2/blob/master/LICENSE.txt)
+[![latest release](https://img.shields.io/github/v/release/vadimgrn/usbip-win2?include_prereleases)](https://github.com/vadimgrn/usbip-win2/releases/latest) [![release date](https://img.shields.io/github/release-date-pre/vadimgrn/usbip-win2)](https://github.com/vadimgrn/usbip-win2/releases/latest) [![winget](https://img.shields.io/winget/v/vadimgrn.usbip-win2)](https://winstall.app/apps/vadimgrn.usbip-win2)<br>
+[![downloads (latest)](https://img.shields.io/github/downloads-pre/vadimgrn/usbip-win2/latest/total?label=downloads%20%28latest%29)](https://github.com/vadimgrn/usbip-win2/releases/latest) [![downloads (total)](https://img.shields.io/github/downloads-pre/vadimgrn/usbip-win2/total?label=downloads%20%28total%29)](https://github.com/vadimgrn/usbip-win2/releases)<br>
+[![last commit](https://img.shields.io/github/last-commit/vadimgrn/usbip-win2/develop)](https://github.com/vadimgrn/usbip-win2/commits/develop) [![commits since](https://img.shields.io/github/commits-since/vadimgrn/usbip-win2/latest/develop?include_prereleases "commits since")](https://github.com/vadimgrn/usbip-win2/commits/develop) [![commit activity](https://img.shields.io/github/commit-activity/m/vadimgrn/usbip-win2/develop "commit activity")](https://github.com/vadimgrn/usbip-win2/commits/develop)<br>
+![platform](https://img.shields.io/badge/Windows-10%2F11%20%28x64%20%7C%20ARM64%29-0078D4) ![C++23](https://img.shields.io/badge/C%2B%2B-23-00599C)<br>
+[![stars](https://img.shields.io/github/stars/vadimgrn/usbip-win2)](https://github.com/vadimgrn/usbip-win2/stargazers) [![license](https://img.shields.io/github/license/vadimgrn/usbip-win2)](https://github.com/vadimgrn/usbip-win2/blob/master/LICENSE.txt)
 
 # USB/IP Client for Windows
 - Fully compatible with the [USB/IP protocol](https://www.kernel.org/doc/html/latest/usb/usbip_protocol.html)
@@ -252,9 +256,10 @@ dmesg --follow | tee ~/usbip.log
 - Run `verifier.exe` as Administrator.
 - Enable testing:
 ```
-verifier /rc 1 2 4 5 6 8 9 12 18 34  10 11 14 15 16 17 20 24 26 33 35 36 /driver usbip2_filter.sys usbip2_ude.sys usbip2_vhci_flt.sys
+verifier /rc 1 2 4 5 6 9 12 18 34  10 24 26 33 36 /driver usbip2_filter.sys usbip2_ude.sys usbip2_vhci_flt.sys
 ```
-- Note: Rule class 26 ("Code integrity checking") enforces the use of `NonPagedPoolNx` instead of `NonPagedPool`.
+- Note: Rule class 26 ("Code integrity checks") enforces the use of `NonPagedPoolNx` instead of `NonPagedPool`.
+- Note: Rule class 33 ("Driver isolation checks", requires 36) logs violations to the System event log (`Microsoft-Windows-Kernel-XDV`) by default; add `/onecheck` to trigger a bugcheck on violation.
 - Query driver statistics:
 ```
 verifier /query
