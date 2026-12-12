@@ -171,6 +171,150 @@ auto validate(_In_ const iso_packet_descriptor &sd, _In_ ULONG64 dd_offset, _In_
         return true;
 }
 
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+auto read_into_mdl(_Inout_ ring_buffer &rb, _In_ MDL *head, _In_ ULONG offset, _In_ ULONG length)
+{
+        for (auto m = head; m && length; m = m->Next) {
+
+                auto mdl_len = MmGetMdlByteCount(m);
+                if (offset >= mdl_len) {
+                        offset -= mdl_len;
+                        continue;
+                }
+
+                auto addr = static_cast<char*>(MmGetSystemAddressForMdlSafe(m, NormalPagePriority | MdlMappingNoExecute));
+                if (!addr) {
+                        Trace(TRACE_LEVEL_ERROR, "MmGetSystemAddressForMdlSafe error");
+                        return STATUS_INSUFFICIENT_RESOURCES;
+                }
+
+                auto chunk = min(mdl_len - offset, length);
+
+                if (auto n = rb.read(addr + offset, chunk); n != chunk) {
+                        Trace(TRACE_LEVEL_ERROR, "read %Iu != chunk %lu", n, chunk);
+                        return STATUS_INVALID_BUFFER_SIZE;
+                }
+
+                length -= chunk;
+                offset = 0;
+        }
+
+        if (length) {
+                Trace(TRACE_LEVEL_ERROR, "MDL chain shorter by %lu byte(s)", length);
+                return STATUS_INVALID_BUFFER_SIZE;
+        }
+
+        return STATUS_SUCCESS;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+auto read_into_urb_buffer(
+        _Inout_ ring_buffer &rb, _In_opt_ MDL *mdl, _In_opt_ void *buf, _In_ ULONG offset, _In_ ULONG length)
+{
+        if (mdl) {
+                return read_into_mdl(rb, mdl, offset, length);
+        }
+
+        NT_ASSERT(buf);
+
+        if (auto n = rb.read(static_cast<UCHAR*>(buf) + offset, length); n != length) {
+                Trace(TRACE_LEVEL_ERROR, "read %Iu != length %lu", n, length);
+                return STATUS_INVALID_BUFFER_SIZE;
+        }
+
+        return STATUS_SUCCESS;
+}
+
+/*
+ * Finds the MDL element in the chain starting at 'head' that contains the 0-based byte offset 'pos'.
+ * Zero-length MDL elements are skipped because 'pos < 0' is always false for unsigned 'pos'.
+ * On success, returns the matching MDL and sets 'offset_in_mdl' to the byte offset within it.
+ * @return nullptr (and zeroes 'offset_in_mdl') if 'pos' is past the end of the chain.
+ */
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+MDL *find_mdl_at(_In_ MDL *head, _In_ ULONG pos, _Out_ ULONG &offset_in_mdl)
+{
+        for (auto m = head; m; m = m->Next) {
+                auto mdl_len = MmGetMdlByteCount(m);
+                if (pos < mdl_len) {
+                        offset_in_mdl = pos;
+                        return m;
+                }
+                pos -= mdl_len;
+        }
+
+        offset_in_mdl = 0;
+        return nullptr;
+}
+
+/*
+ * Moves 'length' bytes within the same MDL chain 'head' from [src_off, src_off + length)
+ * to [dst_off, dst_off + length), where dst_off > src_off.
+ *
+ * Used to unpack compacted isochronous IN packet payloads in place into their final
+ * IsoPacket[i].Offset positions. Because source and destination ranges may overlap and
+ * span multiple MDLs, bytes are copied backward (from highest offset down to lowest) one
+ * contiguous chunk at a time, bounded by the start of the current source and destination
+ * MDL elements. RtlMoveMemory safely handles intra-MDL overlap when dst_mdl == src_mdl.
+ */
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+auto move_mdl_backward(_In_ MDL *head, _In_ ULONG dst_off, _In_ ULONG src_off, _In_ ULONG length)
+{
+        NT_ASSERT(dst_off > src_off);
+
+        while (length) {
+                ULONG dst_pos_in_mdl;
+                auto dst_mdl = find_mdl_at(head, dst_off + length - 1, dst_pos_in_mdl);
+
+                ULONG src_pos_in_mdl;
+                auto src_mdl = find_mdl_at(head, src_off + length - 1, src_pos_in_mdl);
+
+                if (!(dst_mdl && src_mdl)) {
+                        Trace(TRACE_LEVEL_ERROR, "offset out of MDL range");
+                        return STATUS_INVALID_PARAMETER;
+                }
+
+                constexpr ULONG priority = NormalPagePriority | MdlMappingNoExecute;
+
+                auto dst_addr = static_cast<char*>(MmGetSystemAddressForMdlSafe(dst_mdl, priority));
+                auto src_addr = static_cast<char*>(MmGetSystemAddressForMdlSafe(src_mdl, priority));
+
+                if (!(dst_addr && src_addr)) {
+                        Trace(TRACE_LEVEL_ERROR, "MmGetSystemAddressForMdlSafe error");
+                        return STATUS_INSUFFICIENT_RESOURCES;
+                }
+
+                auto dst_avail = dst_pos_in_mdl + 1;
+                auto src_avail = src_pos_in_mdl + 1;
+                auto chunk = min(length, min(dst_avail, src_avail));
+
+                RtlMoveMemory(dst_addr + (dst_avail - chunk), src_addr + (src_avail - chunk), chunk);
+                length -= chunk;
+        }
+
+        return STATUS_SUCCESS;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void *get_contiguous_buffer(_In_opt_ MDL *mdl, _In_opt_ void *buf, _In_ ULONG length)
+{
+        if (!mdl) {
+                return buf;
+        }
+
+        if (MmGetMdlByteCount(mdl) < length) {
+                Trace(TRACE_LEVEL_WARNING, "head MDL size %lu < %lu", MmGetMdlByteCount(mdl), length);
+                return nullptr;
+        }
+
+        return MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority | MdlMappingNoExecute);
+}
+
 /*
  * Buffer from the server has no gaps (compacted), SUM(src->actual_length) == actual_length,
  * src->offset is ignored for that reason.
@@ -188,11 +332,9 @@ auto validate(_In_ const iso_packet_descriptor &sd, _In_ ULONG64 dd_offset, _In_
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 auto fill_isoc_data(
-        _Inout_ _URB_ISOCH_TRANSFER &r, _In_opt_ UCHAR *buffer, _In_ ULONG buf_len,
-        _In_ ULONG actual_length, _In_ const iso_packet_descriptor *src)
+        _Inout_ _URB_ISOCH_TRANSFER &r, _In_ bool dir_in, _In_opt_ MDL *mdl, _In_opt_ UCHAR *buffer,
+        _In_ ULONG buf_len, _In_ ULONG actual_length, _In_ const iso_packet_descriptor *src)
 {
-	bool dir_in = buffer;
-
 	for (auto i = static_cast<LONG64>(r.NumberOfPackets) - 1; i >= 0; --i) { // set dd.Status and dd.Length
                 auto &sd = src[i];
 
@@ -222,7 +364,14 @@ auto fill_isoc_data(
                         Trace(TRACE_LEVEL_ERROR, "Offset %lu < src_offset %lu", dd.Offset, src_offset);
                         return STATUS_INVALID_PARAMETER;
                 } else if (dd.Offset > src_offset) {
-                        RtlMoveMemory(buffer + dd.Offset, buffer + src_offset, sd.actual_length);
+                        if (mdl) {
+                                auto st = move_mdl_backward(mdl, dd.Offset, src_offset, sd.actual_length);
+                                if (!NT_SUCCESS(st)) {
+                                        return st;
+                                }
+                        } else {
+                                RtlMoveMemory(buffer + dd.Offset, buffer + src_offset, sd.actual_length);
+                        }
                 }
         }
 
@@ -240,10 +389,9 @@ auto fill_isoc_data(
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 auto fill_isoc_data(
-        _Inout_ _URB_ISOCH_TRANSFER &r, _In_opt_ UCHAR *buffer, _In_ ULONG buf_len,
-        _In_ size_t actual_length, _In_ ring_buffer_data *data)
+        _Inout_ _URB_ISOCH_TRANSFER &r, _In_ bool dir_in, _In_opt_ MDL *mdl, _In_opt_ UCHAR *buffer,
+        _In_ ULONG buf_len, _In_ size_t actual_length, _In_ ring_buffer_data *data)
 {
-        bool dir_in = buffer;
         auto iso_len = r.NumberOfPackets*sizeof(iso_packet_descriptor);
 
         ring_buffer rb(data);
@@ -285,7 +433,11 @@ auto fill_isoc_data(
                 }
 
                 actual_length -= sd.actual_length;
-                rb.read(buffer + dd.Offset, sd.actual_length);
+
+                auto st = read_into_urb_buffer(rb, mdl, buffer, dd.Offset, sd.actual_length);
+                if (!NT_SUCCESS(st)) {
+                        return st;
+                }
         }
 
         if (dir_in && actual_length) {
@@ -326,37 +478,39 @@ auto isoch_transfer(_In_ wsk_context &ctx, _In_ bool wsk_events, _In_ const head
                 return STATUS_INVALID_PARAMETER;
         }
 
-        UCHAR *buffer{};
-        ULONG buf_len = r.TransferBufferLength;
+        MDL *mdl{};
+        UCHAR *buf{};
+        auto buf_len = r.TransferBufferLength;
 
-        if (!is_transfer_dir_out(ctx.hdr)) { // TransferFlags can have wrong direction
-                ULONG length{};
-                auto st = UdecxUrbRetrieveBuffer(ctx.request, &buffer, &length);
-                if (!NT_SUCCESS(st)) {
-                        Trace(TRACE_LEVEL_ERROR, "UdecxUrbRetrieveBuffer %!STATUS!", st);
-                        return st;
-                }
+        auto dir_in = is_transfer_dir_in(ctx.hdr); // TransferFlags can have wrong direction
 
-                buf_len = min(length, r.TransferBufferLength);
-                if (auto mdl = r.TransferBufferMDL) {
-                        buf_len = min(buf_len, static_cast<ULONG>(libdrv::size(mdl)));
+        if (!dir_in) {
+                //
+        } else if (r.TransferBufferMDL) {
+                mdl = r.TransferBufferMDL;
+                if (auto mdl_len = libdrv::size(mdl); mdl_len < buf_len) {
+                        buf_len = static_cast<ULONG>(mdl_len);
                 }
+        } else if (r.TransferBuffer) {
+                buf = static_cast<UCHAR*>(r.TransferBuffer);
+        } else if (ret.actual_length) {
+                Trace(TRACE_LEVEL_ERROR, "TransferBuffer and TransferBufferMDL are NULL");
+                return STATUS_INVALID_PARAMETER;
         }
 
         if (!(ret.actual_length >= 0 && static_cast<ULONG>(ret.actual_length) <= buf_len)) { // compacted
-                Trace(TRACE_LEVEL_ERROR, "actual_length(%d) out of range [0..%lu]",
-                                          ret.actual_length, buf_len);
+                Trace(TRACE_LEVEL_ERROR, "actual_length(%d) out of range [0..%lu]", ret.actual_length, buf_len);
                 return STATUS_INVALID_PARAMETER;
         }
 
         if (wsk_events) {
-                return fill_isoc_data(r, buffer, buf_len, ret.actual_length, ctx.dev->recv_buf);
+                return fill_isoc_data(r, dir_in, mdl, buf, buf_len, ret.actual_length, ctx.dev->recv_buf);
         }
 
         NT_ASSERT(r.NumberOfPackets == number_of_packets(ctx));
         byteswap(ctx.isoc, cnt);
 
-        return fill_isoc_data(r, buffer, buf_len, ret.actual_length, ctx.isoc);
+        return fill_isoc_data(r, dir_in, mdl, buf, buf_len, ret.actual_length, ctx.isoc);
 }
 
 _IRQL_requires_same_
@@ -433,12 +587,11 @@ void post_process(_In_ const device_ctx &dev, _Inout_ USB_CONFIGURATION_DESCRIPT
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-void post_control_transfer(
-        _Inout_ device_ctx &dev, _In_ const _URB_CONTROL_TRANSFER &r, _In_ void *TransferBuffer, _In_ ULONG buf_len)
+void post_control_transfer(_Inout_ device_ctx &dev, _In_ const _URB_CONTROL_TRANSFER &r, _In_ ULONG buf_len)
 {
         NT_ASSERT(is_transfer_dir_in(r));
 
-        auto dsc = static_cast<USB_COMMON_DESCRIPTOR*>(TransferBuffer);
+        USB_COMMON_DESCRIPTOR *dsc;
         auto dsc_len = min(r.TransferBufferLength, buf_len);
 
         auto ok = (r.TransferFlags & USBD_DEFAULT_PIPE_TRANSFER) &&
@@ -446,6 +599,13 @@ void post_control_transfer(
                   dsc_len >= sizeof(*dsc);
 
         if (!ok) {
+                return;
+        }
+
+        dsc = static_cast<USB_COMMON_DESCRIPTOR*>(
+                get_contiguous_buffer(r.TransferBufferMDL, r.TransferBuffer, dsc_len));
+
+        if (!dsc) {
                 return;
         }
 
@@ -471,15 +631,36 @@ void post_control_transfer(
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-void post_process_transfer_buffer(
-        _Inout_ device_ctx &dev, _In_ const URB &urb, _In_ void *TransferBuffer, _In_ ULONG buf_len)
+void post_process_transfer_buffer(_Inout_ device_ctx &dev, _In_ const URB &urb, _In_ ULONG buf_len)
 {
 	switch (urb.UrbHeader.Function) {
 	case URB_FUNCTION_CONTROL_TRANSFER_EX:
 	case URB_FUNCTION_CONTROL_TRANSFER: // structures are binary compatible, see urbtransfer.cpp
 		static_assert(sizeof(urb.UrbControlTransfer) == sizeof(urb.UrbControlTransferEx));
-		post_control_transfer(dev, urb.UrbControlTransfer, TransferBuffer, buf_len);
+		post_control_transfer(dev, urb.UrbControlTransfer, buf_len);
 	}
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+auto read_transfer_buffer(
+        _Inout_ ring_buffer_data *data, _In_ const UrbTransfer &r, _In_ ULONG length, _In_ ULONG gap)
+{
+        ring_buffer rb(data);
+
+        if (length) {
+                auto st = read_into_urb_buffer(rb, r.TransferBufferMDL, r.TransferBuffer, 0, length);
+                if (!NT_SUCCESS(st)) {
+                        return st;
+                }
+        }
+
+        if (gap && rb.skip(gap) != gap) {
+                Trace(TRACE_LEVEL_ERROR, "skip %lu failed", gap);
+                return STATUS_INVALID_BUFFER_SIZE;
+        }
+
+        return STATUS_SUCCESS;
 }
 
 _IRQL_requires_same_
@@ -500,41 +681,45 @@ auto ret_submit_urb(_Inout_ wsk_context &ctx, _In_ const header_ret_submit &ret,
                 return STATUS_INVALID_PARAMETER;
         }
 
-        UCHAR *TransferBuffer{};
-        ULONG buf_len{};
-
-        auto st = UdecxUrbRetrieveBuffer(ctx.request, &TransferBuffer, &buf_len);
-        if (!NT_SUCCESS(st)) {
-                return st == STATUS_INVALID_PARAMETER ? STATUS_SUCCESS : st; // OK if URB has no transfer buffer
+        if (!has_transfer_buffer(urb)) {
+                return STATUS_SUCCESS;
         }
 
         auto &urb_xfer = AsUrbTransfer(urb);
-        if (auto mdl = urb_xfer.TransferBufferMDL) {
-                buf_len = min(buf_len, static_cast<ULONG>(libdrv::size(mdl)));
-        }
+        auto TransferBufferLength = urb_xfer.TransferBufferLength;
 
-        auto TransferBufferLength = urb_xfer.TransferBufferLength; // ignore Length from UdecxUrbRetrieveBuffer
-
-        st = assign(TransferBufferLength, ret.actual_length); // DIR_OUT or !actual_length
+        auto st = assign(TransferBufferLength, ret.actual_length); // DIR_OUT or !actual_length
         if (!NT_SUCCESS(st)) {
                 return st;
         }
         UdecxUrbSetBytesCompleted(ctx.request, TransferBufferLength);
 
-        if (TransferBufferLength && is_transfer_dir_in(ctx.hdr)) { // TransferFlags can have wrong direction
-                auto copy_len = min(TransferBufferLength, buf_len);
-                if (wsk_events) {
-                        ring_buffer rb(dev.recv_buf);
-                        if (auto n = rb.read(TransferBuffer, copy_len); n != copy_len) {
-                                Trace(TRACE_LEVEL_ERROR, "read %Iu != copy_len %lu", n, copy_len);
-                                return STATUS_INVALID_BUFFER_SIZE;
-                        }
-                        if (auto gap = TransferBufferLength - copy_len; gap && rb.skip(gap) != gap) {
-                                Trace(TRACE_LEVEL_ERROR, "skip %lu failed", gap);
-                                return STATUS_INVALID_BUFFER_SIZE;
-                        }
+        if (!(TransferBufferLength && is_transfer_dir_in(ctx.hdr))) { // TransferFlags can have wrong direction
+                return STATUS_SUCCESS;
+        }
+
+        auto mdl = urb_xfer.TransferBufferMDL;
+        auto copy_len = TransferBufferLength;
+
+        if (mdl) {
+                if (auto mdl_len = libdrv::size(mdl); mdl_len < copy_len) {
+                        copy_len = static_cast<ULONG>(mdl_len);
                 }
-                post_process_transfer_buffer(dev, urb, TransferBuffer, copy_len);
+        } else if (!urb_xfer.TransferBuffer) {
+                Trace(TRACE_LEVEL_ERROR, "TransferBuffer and TransferBufferMDL are NULL");
+                return STATUS_INVALID_PARAMETER;
+        }
+
+        if (wsk_events) {
+                auto gap = TransferBufferLength - copy_len;
+                st = read_transfer_buffer(dev.recv_buf, urb_xfer, copy_len, gap);
+                if (!NT_SUCCESS(st)) {
+                        return st;
+                }
+        }
+
+        if (copy_len) {
+                post_process_transfer_buffer(dev, urb, copy_len);
         }
 
         return STATUS_SUCCESS;

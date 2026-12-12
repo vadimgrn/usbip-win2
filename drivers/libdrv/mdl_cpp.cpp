@@ -11,22 +11,20 @@
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 libdrv::Mdl::Mdl(_In_opt_ __drv_aliasesMem void *VirtualAddress, _In_ ULONG Length) :
-        m_mdl(IoAllocateMdl(VirtualAddress, Length, false, false, nullptr)) {}
+        m_mdl(IoAllocateMdl(VirtualAddress, Length, false, false, nullptr)),
+        m_tail(m_mdl) {}
 
 /*
- * Impossible to build partial MDL for a chain, only for THIS SourceMdl.
+ * Builds a partial MDL (or chain of partial MDLs, one per element) covering [Offset, Offset + Length)
+ * from SourceMdl, which may be a single MDL or a chain.
+ * IoBuildPartialMdl only operates on a single SourceMdl element and ignores SourceMdl->Next.
  */
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-libdrv::Mdl::Mdl(_In_ MDL *SourceMdl, _In_ ULONG Offset, _In_ ULONG Length) : m_mdl(nullptr)
+libdrv::Mdl::Mdl(_In_ MDL *SourceMdl, _In_ ULONG Offset, _In_ ULONG Length)
 {
         if (!SourceMdl) {
                 NT_ASSERT(!"SourceMdl is NULL");
-                return;
-        }
-
-        if (SourceMdl->Next) {
-                NT_ASSERT(!"SourceMdl is a chain, IoBuildPartialMdl requires a single MDL");
                 return;
         }
 
@@ -35,27 +33,55 @@ libdrv::Mdl::Mdl(_In_ MDL *SourceMdl, _In_ ULONG Offset, _In_ ULONG Length) : m_
                 return;
         }
 
-        if (static_cast<ULONG64>(Offset) + Length > MmGetMdlByteCount(SourceMdl)) {
+        if (static_cast<ULONG64>(Offset) + Length > libdrv::size(SourceMdl)) {
                 NT_ASSERT(!"Offset/Length exceed SourceMdl size");
                 return;
         }
 
-        auto addr = reinterpret_cast<char*>(MmGetMdlVirtualAddress(SourceMdl)) + Offset;
-        m_mdl = IoAllocateMdl(addr, Length, false, false, nullptr);
+        for (auto src = SourceMdl; src && Length; src = src->Next) {
 
-        if (m_mdl) {
-                NT_ASSERT(!partial());
-                IoBuildPartialMdl(SourceMdl, m_mdl, addr, Length);
-                NT_ASSERT(partial());
+                auto byte_cnt = MmGetMdlByteCount(src);
+                if (Offset >= byte_cnt) { // skips preceding and zero-length elements
+                        Offset -= byte_cnt;
+                        continue;
+                }
+
+                auto len = min(byte_cnt - Offset, Length);
+                auto addr = reinterpret_cast<char*>(MmGetMdlVirtualAddress(src)) + Offset;
+
+                auto part = IoAllocateMdl(addr, len, false, false, nullptr);
+                if (!part) {
+                        reset();
+                        return;
+                }
+
+                NT_ASSERT(!(part->MdlFlags & MDL_PARTIAL));
+                IoBuildPartialMdl(src, part, addr, len);
+                NT_ASSERT(part->MdlFlags & MDL_PARTIAL);
+
+                if (m_tail) {
+                        m_tail->Next = part;
+                } else {
+                        m_mdl = part;
+                }
+                m_tail = part;
+
+                Length -= len;
+                Offset = 0;
         }
+
+        NT_ASSERT(!Length);
 }
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 libdrv::Mdl::Mdl(_Inout_ Mdl&& m) :
-        m_mdl(m.release()),
+        m_mdl(m.m_mdl),
+        m_tail(m.m_tail),
         m_mapped(m.m_mapped)
 {
+        m.m_mdl = nullptr;
+        m.m_tail = nullptr;
         m.m_mapped = false;
 }
 
@@ -72,30 +98,59 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 void libdrv::Mdl::swap(_Inout_ Mdl &other)
 {
         ::swap(m_mdl, other.m_mdl);
+        ::swap(m_tail, other.m_tail);
         ::swap(m_mapped, other.m_mapped);
 }
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-MDL* libdrv::Mdl::release()
+void libdrv::Mdl::reset()
 {
-        auto m = m_mdl;
+        if (!m_mdl) {
+                NT_ASSERT(!m_tail);
+                NT_ASSERT(!m_mapped);
+                return;
+        }
+
+        NT_ASSERT(m_tail);
+        unprepare();
+
+        for (auto m = m_mdl; m; ) {
+                auto next = m->Next;
+                auto end = m == m_tail;
+                IoFreeMdl(m); // calls MmPrepareMdlForReuse
+                if (end) {
+                        break;
+                }
+                m = next;
+        }
+
         m_mdl = nullptr;
-        return m;
+        m_tail = nullptr;
 }
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-void libdrv::Mdl::reset(_In_opt_ MDL *mdl, _In_ bool mapped)
+ULONG libdrv::Mdl::size() const
 {
-        if (m_mdl) {
-                NT_ASSERT(m_mdl != mdl);
-                unprepare();
-                IoFreeMdl(m_mdl); // calls MmPrepareMdlForReuse
+        if (!m_mdl) {
+                return 0;
         }
 
-        m_mdl = mdl;
-        m_mapped = mapped;
+        if (m_mdl == m_tail) {
+                return MmGetMdlByteCount(m_mdl);
+        }
+
+        ULONG total = 0;
+
+        for (auto m = m_mdl; m; m = m->Next) {
+                total += MmGetMdlByteCount(m);
+                if (m == m_tail) {
+                        break;
+                }
+        }
+
+        return total;
 }
 
 _IRQL_requires_same_
@@ -108,6 +163,8 @@ NTSTATUS libdrv::Mdl::lock(_In_ LOCK_OPERATION Operation)
         if (partial() || nonpaged()) {
                 return STATUS_INVALID_PARAMETER;
         }
+
+        NT_ASSERT(m_mdl == m_tail);
 
         if (locked()) { 
                 return STATUS_ALREADY_COMPLETE;
@@ -127,9 +184,9 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 void libdrv::Mdl::next(_In_opt_ MDL *m)
 { 
-        if (m_mdl) {
-                NT_ASSERT(m_mdl != m);
-                m_mdl->Next = m;
+        if (m_tail) {
+                NT_ASSERT(m_tail != m);
+                m_tail->Next = m;
         }
 }
 
@@ -144,6 +201,8 @@ NTSTATUS libdrv::Mdl::prepare_nonpaged()
         if (partial() || locked()) {
                 return STATUS_INVALID_PARAMETER;
         }
+
+        NT_ASSERT(m_mdl == m_tail);
 
         if (nonpaged()) {
                 return STATUS_ALREADY_COMPLETE;
@@ -204,6 +263,11 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 void* libdrv::Mdl::sysaddr(_In_ ULONG Priority)
 { 
         if (!m_mdl) {
+                return nullptr;
+        }
+
+        if (m_mdl != m_tail) {
+                NT_ASSERT(!"Cannot map chained MDL into contiguous system VA");
                 return nullptr;
         }
 

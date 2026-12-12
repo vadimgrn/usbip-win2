@@ -44,7 +44,7 @@ PAGED auto make_mdl_chain(_In_ wsk_context &ctx, _In_ [[maybe_unused]] bool has_
 
 	if (!ctx.is_isoc) { // IN
 		head = ctx.mdl_buf.get();
-		NT_ASSERT(static_cast<bool>(head->Next) == has_buf_tail);
+		NT_ASSERT(static_cast<bool>(ctx.mdl_buf.next()) == has_buf_tail);
 	} else if (auto &chain = ctx.mdl_buf) { // isoch IN
 		auto t = tail(chain);
 		t->Next = ctx.mdl_isoc.get();
@@ -107,15 +107,12 @@ PAGED auto validate_urb_payload(_In_ WDFREQUEST request, _In_ const header &hdr,
                 return STATUS_INVALID_PARAMETER;
         }
 
-        UCHAR *buf;
-        ULONG TransferBufferLength;
-        auto st = UdecxUrbRetrieveBuffer(request, &buf, &TransferBufferLength); // URB must have transfer buffer
-        if (!NT_SUCCESS(st)) {
-                Trace(TRACE_LEVEL_ERROR, "UdecxUrbRetrieveBuffer(%s) %!STATUS!", urb_function_str(urb.UrbHeader.Function), st);
-                return st;
+        if (!has_transfer_buffer(urb)) {
+                Trace(TRACE_LEVEL_ERROR, "URB %s has no transfer buffer", urb_function_str(urb.UrbHeader.Function));
+                return STATUS_INVALID_PARAMETER;
         }
 
-        TransferBufferLength = AsUrbTransfer(urb).TransferBufferLength; // ignore Length from UdecxUrbRetrieveBuffer
+        auto TransferBufferLength = AsUrbTransfer(urb).TransferBufferLength;
         bool fail;
 
         if (isoc) { // always has payload
@@ -179,9 +176,6 @@ PAGED auto prepare_transfer_mdl(
  * Ensure that URB has TransferBuffer and its size is sufficient.
  * Do others checks when payload will be read.
  *
- * UdecxUrbRetrieveBuffer can return Length that less than URB.TransferBufferLength,
- * TransferBufferLength must be used instead.
- * 
  * recv_payload -> prepare_wsk_mdl, there is payload to receive.
  * Payload layout:
  * a) DIR_IN: any type of transfer, [transfer_buffer] OR|AND [usbip_iso_packet_descriptor...]
