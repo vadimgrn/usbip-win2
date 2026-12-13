@@ -188,120 +188,67 @@ auto load_license()
 /*
  * COL_SERIAL, COL_RECEIVE_MODE, COL_ISOLATION are present in saved and persistent.
  */
-enum columns : unsigned int {
-        saved_read_only = 1,
-        saved_notes = 2,
-        saved_serial = 4,
-        saved_recv_mode = 8,
-        saved_isolation = 16,
-        saved_read_write = saved_notes | saved_serial | saved_recv_mode | saved_isolation,
-        saved_all = saved_read_only | saved_read_write,
+constexpr auto g_saved_rw_flags = mkflags({COL_NOTES, COL_SERIAL, COL_RECEIVE_MODE, COL_ISOLATION});
+constexpr auto g_saved_ro_flags = get_saved_flags() & ~g_saved_rw_flags;
+constexpr auto g_pers_all_flags = mkflags({COL_PERSISTENT, COL_SERIAL, COL_RECEIVE_MODE, COL_ISOLATION});
 
-        pers_persistent = 32,
-        pers_serial = 64,
-        pers_recv_mode = 128,
-        pers_isolation = 256,
-        pers_all = pers_persistent | pers_serial | pers_recv_mode | pers_isolation
-};
+static_assert(!(get_saved_flags() & mkflag(COL_PERSISTENT)));
 
-constexpr auto get_saved_rw_pairs()
+auto update_from_saved(
+        _Inout_ device_columns &dc, _In_ unsigned int flags,
+        _In_ unsigned int mask, _In_ const std::set<device_columns> &saved)
 {
-        return std::to_array<std::pair<columns, column_pos_t>>({
-                { columns::saved_notes, COL_NOTES },
-                { columns::saved_serial, COL_SERIAL },
-                { columns::saved_recv_mode, COL_RECEIVE_MODE },
-                { columns::saved_isolation, COL_ISOLATION },
-        });
-}
+        wxASSERT(mask && !(mask & ~get_saved_flags()));
 
-constexpr auto get_saved_rw_flags()
-{
-        unsigned int flags{};
-
-        for (auto [dummy, col]: get_saved_rw_pairs()) {
-                flags |= mkflag(col);
-        }
-
-        return flags;
-}
-
-auto set_saved_read_only(_Inout_ device_columns &dc, _In_ const device_columns &saved)
-{
-        unsigned int flags{};
-        constexpr auto rw_flags = get_saved_rw_flags();
-
-        for (auto [dummy, col]: get_saved_keys()) {
-                if (auto flag = mkflag(col); !(flag & rw_flags)) {
-                        dc[col] = saved[col];
-                        flags |= flag;
+        if (auto i = saved.find(dc); i != saved.end()) {
+                for (auto [dummy, col]: get_saved_keys()) {
+                        if (auto bit = mkflag(col); mask & bit) {
+                                dc[col] = (*i)[col];
+                                flags |= bit;
+                        }
                 }
         }
 
         return flags;
 }
 
-auto update_from_registry(
-        _Inout_ device_columns &dc, _In_ unsigned int flags, _In_ unsigned int columns,
-        _In_ const std::set<device_config> &persistent)
+auto update_from_persistent(
+        _Inout_ device_columns &dc, _In_ unsigned int flags,
+        _In_ unsigned int mask, _In_ const std::set<device_config> &persistent)
 {
+        wxASSERT(mask && !(mask & ~g_pers_all_flags));
+
         if (persistent.empty()) {
                 return flags;
         }
-
-        wxASSERT(columns & columns::pers_all);
-        static_assert(!(get_saved_flags() & mkflag(COL_PERSISTENT)));
 
         auto key = make_device_config(dc);
 
         if (auto pd = persistent.find(key); pd != persistent.end()) {
 
-                if (columns & columns::pers_persistent) {
+                if (mask & mkflag(COL_PERSISTENT)) {
                         dc[COL_PERSISTENT] = g_persistent_mark;
                         wxASSERT(!(flags & mkflag(COL_PERSISTENT)));
                         flags |= mkflag(COL_PERSISTENT);
                 }
 
-                if (columns & columns::pers_serial) {
+                if (mask & mkflag(COL_SERIAL)) {
                         dc[COL_SERIAL] = wxString::FromUTF8(pd->serial);
                         flags |= mkflag(COL_SERIAL);
                 }
 
-                if (columns & columns::pers_recv_mode) {
+                if (mask & mkflag(COL_RECEIVE_MODE)) {
                         dc[COL_RECEIVE_MODE] = to_string(pd->recv_mode);
                         wxASSERT(flags & mkflag(COL_RECEIVE_MODE));
                 }
 
-                if (columns & columns::pers_isolation) {
+                if (mask & mkflag(COL_ISOLATION)) {
                         dc[COL_ISOLATION] = to_string(pd->iso_mode);
                         wxASSERT(flags & mkflag(COL_ISOLATION));
                 }
         }
 
         return flags;
-}
-
-auto update_from_registry(
-        _Inout_ device_columns &dc, _In_ unsigned int flags, _In_ unsigned int columns,
-        _In_ const std::set<device_columns> &saved, _In_ const std::set<device_config> &persistent)
-{
-        wxASSERT(columns & columns::saved_all);
-
-        if (auto i = saved.find(dc); i != saved.end()) {
-
-                if (columns & columns::saved_read_only) {
-                        flags |= set_saved_read_only(dc, *i);
-                }
-
-                for (auto [col_bit, col] : get_saved_rw_pairs()) {
-                        if (columns & col_bit) {
-                                dc[col] = (*i)[col];
-                                wxASSERT((col == COL_RECEIVE_MODE || col == COL_ISOLATION) == bool(flags & mkflag(col)));
-                                flags |= mkflag(col);
-                        }
-                }
-        }
-
-        return update_from_registry(dc, flags, columns, persistent);
 }
 
 using predicate_f = std::function<bool(const wxTreeListCtrl&, wxTreeListItem)>;
@@ -1117,11 +1064,9 @@ void MainFrame::on_device_state(_In_ DeviceStateEvent &event)
         if (added) { // COL_SERIAL, COL_RECEIVE_MODE are actual
                 auto saved = as_set(get_saved());
                 auto persistent = get_persistent();
-                auto cols = columns::saved_notes | columns::pers_persistent;
-                if (is_empty(st.device)) {
-                        cols |= columns::saved_read_only;
-                }
-                flags = update_from_registry(dc, flags, cols, saved, persistent);
+                auto saved_mask = mkflag(COL_NOTES) | (is_empty(st.device) ? g_saved_ro_flags : 0U);
+                flags = update_from_saved(dc, flags, saved_mask, saved);
+                flags = update_from_persistent(dc, flags, mkflag(COL_PERSISTENT), persistent);
         }
 
         if (!added) {
@@ -1761,8 +1706,8 @@ void MainFrame::add_devices(
                 auto [item, added] = find_or_add_device(dc);
 
                 if (added) {
-                        constexpr auto cols = columns::saved_read_write | columns::pers_all;
-                        flags = update_from_registry(dc, flags, cols, saved, persistent);
+                        flags = update_from_saved(dc, flags, g_saved_rw_flags, saved);
+                        flags = update_from_persistent(dc, flags, g_pers_all_flags, persistent);
 
                         if (auto pd = persistent.find(state.device.config); pd != persistent.end()) {
                                 m_device_isolation[state.device.config.location] = { pd->iso_mode, pd->user };
@@ -2162,7 +2107,7 @@ void MainFrame::on_load(wxCommandEvent&)
                         flags |= state_flag;
                 }
 
-                flags = update_from_registry(dc, flags, columns::pers_all, persistent);
+                flags = update_from_persistent(dc, flags, g_pers_all_flags, persistent);
 
                 auto key = make_device_config(dc);
                 if (auto pd = persistent.find(key); pd != persistent.end()) {
@@ -2212,8 +2157,8 @@ void MainFrame::on_reload(wxCommandEvent &event)
 
                 auto [dc, flags] = make_device_columns(st); // COL_SERIAL, COL_RECEIVE_MODE are actual
 
-                constexpr auto cols = columns::saved_notes | columns::pers_persistent;
-                flags = update_from_registry(dc, flags, cols, saved, persistent);
+                flags = update_from_saved(dc, flags, mkflag(COL_NOTES), saved);
+                flags = update_from_persistent(dc, flags, mkflag(COL_PERSISTENT), persistent);
 
                 update_device(item, dc, flags);
         }
