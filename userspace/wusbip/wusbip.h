@@ -92,6 +92,8 @@ private:
         int m_status_text_pushes{};
         wxTimer m_status_bar_timer{this};
 
+        static usbip::receive_mode get_receive_mode(_In_ int item_id) noexcept;
+        static usbip::isolation get_isolation_mode(_In_ int item_id) noexcept;
         static wxWithImages::Images get_tree_images();
 
         void on_close(wxCloseEvent &event) override;
@@ -104,8 +106,12 @@ private:
         void on_has_devices_update_ui(wxUpdateUIEvent &event) override;
         void on_has_selected_devices_update_ui(wxUpdateUIEvent &event) override;
         void on_has_any_selected_devices_update_ui(wxUpdateUIEvent &event) override;
-        void on_flip_auto(wxCommandEvent &event) override;
-        void on_flip_receive_mode(wxCommandEvent &event) override;
+        void on_persistent(wxCommandEvent &event) override;
+        void on_persistent_update_ui(wxUpdateUIEvent &event) override;
+        void on_receive_mode(wxCommandEvent &event) override;
+        void on_receive_mode_update_ui(wxUpdateUIEvent &event) override;
+        void on_isolation(wxCommandEvent &event) override;
+        void on_isolation_update_ui(wxUpdateUIEvent &event) override;
         void on_item_context_menu(wxTreeListEvent &event) override;
         void on_view_reset(wxCommandEvent &event) override;
         void on_help_about_lib(wxCommandEvent&) override;
@@ -188,7 +194,8 @@ private:
         void attach(_In_ bool once);
 
         DWORD attach(_In_ const wxString &url, _In_ const wxString &busid,
-                     _In_ const wxString &serial, _In_ const wxString &recv_mode, _In_ bool once);
+                     _In_ const wxString &serial, _In_ const wxString &recv_mode,
+                     _In_ const wxString &iso_mode, _In_ bool once);
 
         void post_refresh();
         void post_exit();

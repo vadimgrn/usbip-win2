@@ -42,8 +42,12 @@ class Frame : public wxFrame
 		enum
 		{
 			ID_EDIT_NOTES = 6000,
-			ID_FLIP_AUTO,
-			ID_FLIP_RECEIVE_MODE,
+			ID_PERSISTENT,
+			ID_RECV_ZERO_COPY,
+			ID_RECV_LOW_LATENCY,
+			ID_ISOLATION_NONE,
+			ID_ISOLATION_SESSION,
+			ID_ISOLATION_USER,
 			ID_EDIT_SERIAL,
 			ID_EDIT_GEN_SERIAL,
 			ID_ATTACH,
@@ -98,8 +102,12 @@ class Frame : public wxFrame
 		virtual void on_has_any_selected_devices_update_ui( wxUpdateUIEvent& event ) = 0;
 		virtual void on_edit_notes( wxCommandEvent& event ) = 0;
 		virtual void on_edit_device_update_ui( wxUpdateUIEvent& event ) = 0;
-		virtual void on_flip_auto( wxCommandEvent& event ) = 0;
-		virtual void on_flip_receive_mode( wxCommandEvent& event ) = 0;
+		virtual void on_persistent( wxCommandEvent& event ) = 0;
+		virtual void on_persistent_update_ui( wxUpdateUIEvent& event ) = 0;
+		virtual void on_receive_mode( wxCommandEvent& event ) = 0;
+		virtual void on_receive_mode_update_ui( wxUpdateUIEvent& event ) = 0;
+		virtual void on_isolation( wxCommandEvent& event ) = 0;
+		virtual void on_isolation_update_ui( wxUpdateUIEvent& event ) = 0;
 		virtual void on_edit_serial( wxCommandEvent& event ) = 0;
 		virtual void on_edit_gen_serial( wxCommandEvent& event ) = 0;
 		virtual void on_view_column( wxCommandEvent& event ) = 0;

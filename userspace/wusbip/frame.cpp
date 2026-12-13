@@ -107,23 +107,33 @@ Frame::Frame( wxWindow* parent, wxWindowID id, const wxString& title, const wxPo
 	#endif
 	m_menu_edit->Append( m_edit_notes );
 
-	wxMenuItem* m_flip_auto;
-	m_flip_auto = new wxMenuItem( m_menu_edit, ID_FLIP_AUTO, wxString( _("Flip Auto") ) + wxT('\t') + wxT("CTRL+P"), _("Flip Auto (aka Persistent) for selected devices"), wxITEM_NORMAL );
-	#ifdef __WXMSW__
-	m_flip_auto->SetBitmaps( wxNullBitmap );
-	#elif (defined( __WXGTK__ ) || defined( __WXOSX__ ))
-	m_flip_auto->SetBitmap( wxNullBitmap );
-	#endif
-	m_menu_edit->Append( m_flip_auto );
+	wxMenuItem* m_persistent;
+	m_persistent = new wxMenuItem( m_menu_edit, ID_PERSISTENT, wxString( _("Persistent") ) + wxT('\t') + wxT("CTRL+P"), _("Persistent (Auto) for selected devices"), wxITEM_CHECK );
+	m_menu_edit->Append( m_persistent );
 
-	wxMenuItem* m_flip_receive_mode;
-	m_flip_receive_mode = new wxMenuItem( m_menu_edit, ID_FLIP_RECEIVE_MODE, wxString( _("Flip Receive Mode") ) , _("Flip Receive Mode for selected devices"), wxITEM_NORMAL );
-	#ifdef __WXMSW__
-	m_flip_receive_mode->SetBitmaps( wxNullBitmap );
-	#elif (defined( __WXGTK__ ) || defined( __WXOSX__ ))
-	m_flip_receive_mode->SetBitmap( wxNullBitmap );
-	#endif
-	m_menu_edit->Append( m_flip_receive_mode );
+	m_menu_edit->AppendSeparator();
+
+	wxMenuItem* m_recv_zero_copy;
+	m_recv_zero_copy = new wxMenuItem( m_menu_edit, ID_RECV_ZERO_COPY, wxString( _("Zero Copy") ) , _("Zero-copy receive mode (storage, webcams, etc.)"), wxITEM_RADIO );
+	m_menu_edit->Append( m_recv_zero_copy );
+
+	wxMenuItem* m_recv_low_latency;
+	m_recv_low_latency = new wxMenuItem( m_menu_edit, ID_RECV_LOW_LATENCY, wxString( _("Low Latency") ) , _("Low-latency receive mode (HID keyboard, mouse, etc.)"), wxITEM_RADIO );
+	m_menu_edit->Append( m_recv_low_latency );
+
+	m_menu_edit->AppendSeparator();
+
+	wxMenuItem* m_isolation_none;
+	m_isolation_none = new wxMenuItem( m_menu_edit, ID_ISOLATION_NONE, wxString( _("No Isolation") ) , _("No device isolation"), wxITEM_RADIO );
+	m_menu_edit->Append( m_isolation_none );
+
+	wxMenuItem* m_isolation_session;
+	m_isolation_session = new wxMenuItem( m_menu_edit, ID_ISOLATION_SESSION, wxString( _("Session Isolation") ) , _("Isolate device to this session"), wxITEM_RADIO );
+	m_menu_edit->Append( m_isolation_session );
+
+	wxMenuItem* m_isolation_user;
+	m_isolation_user = new wxMenuItem( m_menu_edit, ID_ISOLATION_USER, wxString( _("User Isolation") ) , _("Isolate device to this user"), wxITEM_RADIO );
+	m_menu_edit->Append( m_isolation_user );
 
 	m_menu_edit->AppendSeparator();
 
@@ -207,6 +217,10 @@ Frame::Frame( wxWindow* parent, wxWindowID id, const wxString& title, const wxPo
 	wxMenuItem* m_view_receive_mode;
 	m_view_receive_mode = new wxMenuItem( m_menu_columns, wxID_ANY, wxString( _("?") ) , wxEmptyString, wxITEM_CHECK );
 	m_menu_columns->Append( m_view_receive_mode );
+
+	wxMenuItem* m_view_isolation;
+	m_view_isolation = new wxMenuItem( m_menu_columns, wxID_ANY, wxString( _("?") ) , wxEmptyString, wxITEM_CHECK );
+	m_menu_columns->Append( m_view_isolation );
 
 	m_menu_view->Append( m_menu_columnsItem );
 
@@ -499,6 +513,7 @@ Frame::Frame( wxWindow* parent, wxWindowID id, const wxString& title, const wxPo
 	m_treeListCtrl->AppendColumn( _("DeviceId"), wxCOL_WIDTH_AUTOSIZE, wxALIGN_CENTER, wxCOL_HIDDEN|wxCOL_REORDERABLE|wxCOL_RESIZABLE|wxCOL_SORTABLE );
 	m_treeListCtrl->AppendColumn( _("Serial Number"), wxCOL_WIDTH_AUTOSIZE, wxALIGN_LEFT, wxCOL_REORDERABLE|wxCOL_RESIZABLE|wxCOL_SORTABLE );
 	m_treeListCtrl->AppendColumn( _("Receive Mode"), wxCOL_WIDTH_AUTOSIZE, wxALIGN_LEFT, wxCOL_REORDERABLE|wxCOL_RESIZABLE|wxCOL_SORTABLE );
+	m_treeListCtrl->AppendColumn( _("Isolation"), wxCOL_WIDTH_AUTOSIZE, wxALIGN_LEFT, wxCOL_REORDERABLE|wxCOL_RESIZABLE|wxCOL_SORTABLE );
 	m_treeListCtrl->AppendColumn( _("SourceId"), wxCOL_WIDTH_AUTOSIZE, wxALIGN_CENTER, wxCOL_HIDDEN );
 
 
@@ -523,10 +538,18 @@ Frame::Frame( wxWindow* parent, wxWindowID id, const wxString& title, const wxPo
 	this->Connect( m_copy_rows->GetId(), wxEVT_UPDATE_UI, wxUpdateUIEventHandler( Frame::on_has_any_selected_devices_update_ui ) );
 	m_menu_edit->Bind(wxEVT_COMMAND_MENU_SELECTED, wxCommandEventHandler( Frame::on_edit_notes ), this, m_edit_notes->GetId());
 	this->Connect( m_edit_notes->GetId(), wxEVT_UPDATE_UI, wxUpdateUIEventHandler( Frame::on_edit_device_update_ui ) );
-	m_menu_edit->Bind(wxEVT_COMMAND_MENU_SELECTED, wxCommandEventHandler( Frame::on_flip_auto ), this, m_flip_auto->GetId());
-	this->Connect( m_flip_auto->GetId(), wxEVT_UPDATE_UI, wxUpdateUIEventHandler( Frame::on_has_selected_devices_update_ui ) );
-	m_menu_edit->Bind(wxEVT_COMMAND_MENU_SELECTED, wxCommandEventHandler( Frame::on_flip_receive_mode ), this, m_flip_receive_mode->GetId());
-	this->Connect( m_flip_receive_mode->GetId(), wxEVT_UPDATE_UI, wxUpdateUIEventHandler( Frame::on_has_selected_devices_update_ui ) );
+	m_menu_edit->Bind(wxEVT_COMMAND_MENU_SELECTED, wxCommandEventHandler( Frame::on_persistent ), this, m_persistent->GetId());
+	this->Connect( m_persistent->GetId(), wxEVT_UPDATE_UI, wxUpdateUIEventHandler( Frame::on_persistent_update_ui ) );
+	m_menu_edit->Bind(wxEVT_COMMAND_MENU_SELECTED, wxCommandEventHandler( Frame::on_receive_mode ), this, m_recv_zero_copy->GetId());
+	this->Connect( m_recv_zero_copy->GetId(), wxEVT_UPDATE_UI, wxUpdateUIEventHandler( Frame::on_receive_mode_update_ui ) );
+	m_menu_edit->Bind(wxEVT_COMMAND_MENU_SELECTED, wxCommandEventHandler( Frame::on_receive_mode ), this, m_recv_low_latency->GetId());
+	this->Connect( m_recv_low_latency->GetId(), wxEVT_UPDATE_UI, wxUpdateUIEventHandler( Frame::on_receive_mode_update_ui ) );
+	m_menu_edit->Bind(wxEVT_COMMAND_MENU_SELECTED, wxCommandEventHandler( Frame::on_isolation ), this, m_isolation_none->GetId());
+	this->Connect( m_isolation_none->GetId(), wxEVT_UPDATE_UI, wxUpdateUIEventHandler( Frame::on_isolation_update_ui ) );
+	m_menu_edit->Bind(wxEVT_COMMAND_MENU_SELECTED, wxCommandEventHandler( Frame::on_isolation ), this, m_isolation_session->GetId());
+	this->Connect( m_isolation_session->GetId(), wxEVT_UPDATE_UI, wxUpdateUIEventHandler( Frame::on_isolation_update_ui ) );
+	m_menu_edit->Bind(wxEVT_COMMAND_MENU_SELECTED, wxCommandEventHandler( Frame::on_isolation ), this, m_isolation_user->GetId());
+	this->Connect( m_isolation_user->GetId(), wxEVT_UPDATE_UI, wxUpdateUIEventHandler( Frame::on_isolation_update_ui ) );
 	m_menu_edit->Bind(wxEVT_COMMAND_MENU_SELECTED, wxCommandEventHandler( Frame::on_edit_serial ), this, m_edit_serial->GetId());
 	this->Connect( m_edit_serial->GetId(), wxEVT_UPDATE_UI, wxUpdateUIEventHandler( Frame::on_edit_device_update_ui ) );
 	m_menu_edit->Bind(wxEVT_COMMAND_MENU_SELECTED, wxCommandEventHandler( Frame::on_edit_gen_serial ), this, m_edit_gen_serial->GetId());
@@ -553,6 +576,8 @@ Frame::Frame( wxWindow* parent, wxWindowID id, const wxString& title, const wxPo
 	this->Connect( m_view_serial->GetId(), wxEVT_UPDATE_UI, wxUpdateUIEventHandler( Frame::on_view_column_update_ui ) );
 	m_menu_columns->Bind(wxEVT_COMMAND_MENU_SELECTED, wxCommandEventHandler( Frame::on_view_column ), this, m_view_receive_mode->GetId());
 	this->Connect( m_view_receive_mode->GetId(), wxEVT_UPDATE_UI, wxUpdateUIEventHandler( Frame::on_view_column_update_ui ) );
+	m_menu_columns->Bind(wxEVT_COMMAND_MENU_SELECTED, wxCommandEventHandler( Frame::on_view_column ), this, m_view_isolation->GetId());
+	this->Connect( m_view_isolation->GetId(), wxEVT_UPDATE_UI, wxUpdateUIEventHandler( Frame::on_view_column_update_ui ) );
 	m_view_appearance->Bind(wxEVT_COMMAND_MENU_SELECTED, wxCommandEventHandler( Frame::on_view_appearance ), this, m_appearance_system->GetId());
 	m_view_appearance->Bind(wxEVT_COMMAND_MENU_SELECTED, wxCommandEventHandler( Frame::on_view_appearance ), this, m_appearance_light->GetId());
 	m_view_appearance->Bind(wxEVT_COMMAND_MENU_SELECTED, wxCommandEventHandler( Frame::on_view_appearance ), this, m_appearance_dark->GetId());
@@ -613,10 +638,15 @@ Frame::~Frame()
 	this->Disconnect( wxID_SELECTALL, wxEVT_UPDATE_UI, wxUpdateUIEventHandler( Frame::on_has_devices_update_ui ) );
 	this->Disconnect( wxID_COPY, wxEVT_UPDATE_UI, wxUpdateUIEventHandler( Frame::on_has_any_selected_devices_update_ui ) );
 	this->Disconnect( ID_EDIT_NOTES, wxEVT_UPDATE_UI, wxUpdateUIEventHandler( Frame::on_edit_device_update_ui ) );
-	this->Disconnect( ID_FLIP_AUTO, wxEVT_UPDATE_UI, wxUpdateUIEventHandler( Frame::on_has_selected_devices_update_ui ) );
-	this->Disconnect( ID_FLIP_RECEIVE_MODE, wxEVT_UPDATE_UI, wxUpdateUIEventHandler( Frame::on_has_selected_devices_update_ui ) );
+	this->Disconnect( ID_PERSISTENT, wxEVT_UPDATE_UI, wxUpdateUIEventHandler( Frame::on_persistent_update_ui ) );
+	this->Disconnect( ID_RECV_ZERO_COPY, wxEVT_UPDATE_UI, wxUpdateUIEventHandler( Frame::on_receive_mode_update_ui ) );
+	this->Disconnect( ID_RECV_LOW_LATENCY, wxEVT_UPDATE_UI, wxUpdateUIEventHandler( Frame::on_receive_mode_update_ui ) );
+	this->Disconnect( ID_ISOLATION_NONE, wxEVT_UPDATE_UI, wxUpdateUIEventHandler( Frame::on_isolation_update_ui ) );
+	this->Disconnect( ID_ISOLATION_SESSION, wxEVT_UPDATE_UI, wxUpdateUIEventHandler( Frame::on_isolation_update_ui ) );
+	this->Disconnect( ID_ISOLATION_USER, wxEVT_UPDATE_UI, wxUpdateUIEventHandler( Frame::on_isolation_update_ui ) );
 	this->Disconnect( ID_EDIT_SERIAL, wxEVT_UPDATE_UI, wxUpdateUIEventHandler( Frame::on_edit_device_update_ui ) );
 	this->Disconnect( ID_EDIT_GEN_SERIAL, wxEVT_UPDATE_UI, wxUpdateUIEventHandler( Frame::on_edit_device_update_ui ) );
+	this->Disconnect( wxID_ANY, wxEVT_UPDATE_UI, wxUpdateUIEventHandler( Frame::on_view_column_update_ui ) );
 	this->Disconnect( wxID_ANY, wxEVT_UPDATE_UI, wxUpdateUIEventHandler( Frame::on_view_column_update_ui ) );
 	this->Disconnect( wxID_ANY, wxEVT_UPDATE_UI, wxUpdateUIEventHandler( Frame::on_view_column_update_ui ) );
 	this->Disconnect( wxID_ANY, wxEVT_UPDATE_UI, wxUpdateUIEventHandler( Frame::on_view_column_update_ui ) );

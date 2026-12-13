@@ -22,6 +22,10 @@ using namespace usbip;
 constexpr auto &recv_zero_copy = L"zero-copy";
 constexpr auto &recv_low_latency = L"low-latency";
 
+constexpr auto &iso_none = L"none";
+constexpr auto &iso_session = L"session";
+constexpr auto &iso_user = L"user";
+
 /*
  * @see get_cmp_key
  */
@@ -82,9 +86,51 @@ auto usbip::to_receive_mode(_In_ const wxString &mode) -> receive_mode
                 receive_mode::low_latency : receive_mode::zero_copy;
 }
 
+const wxString& usbip::to_string(_In_ isolation mode)
+{
+        static const wxString none(_("none"));
+        static const wxString session(_("session"));
+        static const wxString user(_("user"));
+
+        switch (mode) {
+        case isolation::session:
+                return session;
+        case isolation::user:
+                return user;
+        case isolation::none:
+        default:
+                return none;
+        }
+}
+
+const wchar_t* usbip::to_config_string(_In_ isolation mode) noexcept
+{
+        switch (mode) {
+        case isolation::session:
+                return iso_session;
+        case isolation::user:
+                return iso_user;
+        case isolation::none:
+        default:
+                return iso_none;
+        }
+}
+
+auto usbip::to_isolation(_In_ const wxString &mode) -> isolation
+{
+        if (mode == iso_session || mode == to_string(isolation::session)) {
+                return isolation::session;
+        }
+        if (mode == iso_user || mode == to_string(isolation::user)) {
+                return isolation::user;
+        }
+        return isolation::none;
+}
+
 auto usbip::make_device_config(
         _In_ const wxString &url, _In_ const wxString &busid,
-        _In_ const wxString &serial, _In_ const wxString &recv_mode) -> device_config
+        _In_ const wxString &serial, _In_ const wxString &recv_mode,
+        _In_ const wxString &iso_mode) -> device_config
 {
         wxString hostname;
         wxString service;
@@ -97,14 +143,15 @@ auto usbip::make_device_config(
                         .busid = busid.utf8_string()
                 },
                 .serial = serial.utf8_string(),
-                .recv_mode = to_receive_mode(recv_mode)
+                .recv_mode = to_receive_mode(recv_mode),
+                .iso_mode = to_isolation(iso_mode)
         };
 }
 
 auto usbip::make_device_config(_In_ const device_columns &dc) -> device_config
 {
         auto &url = get_url(dc);
-        return make_device_config(url, dc[COL_BUSID], dc[COL_SERIAL], dc[COL_RECEIVE_MODE]);
+        return make_device_config(url, dc[COL_BUSID], dc[COL_SERIAL], dc[COL_RECEIVE_MODE], dc[COL_ISOLATION]);
 }
 
 auto usbip::make_device_columns(_In_ const imported_device &dev) ->
@@ -114,7 +161,8 @@ auto usbip::make_device_columns(_In_ const imported_device &dev) ->
         auto& [dc, flags] = res;
 
         dc[COL_RECEIVE_MODE] = to_string(dev.config.recv_mode);
-        flags |= mkflag(COL_RECEIVE_MODE);
+        dc[COL_ISOLATION] = to_string(dev.config.iso_mode);
+        flags |= mkflags({COL_RECEIVE_MODE, COL_ISOLATION});
 
         if (!dev.config.serial.empty()) {
                 dc[COL_SERIAL] = wxString::FromUTF8(dev.config.serial);

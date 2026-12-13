@@ -9,12 +9,14 @@
 
 namespace usbip::vhci
 {
+enum class isolation : unsigned char;
 enum class receive_mode : unsigned char;
 }
 
 namespace usbip
 {
 
+using vhci::isolation;
 using vhci::receive_mode;
 struct device_config;
 struct device_location;
@@ -33,7 +35,8 @@ enum column_pos_t { // columns order in the tree
         COL_DEVID,
         COL_SERIAL,
         COL_RECEIVE_MODE,
-        COL_LAST_VISIBLE = COL_RECEIVE_MODE,
+        COL_ISOLATION,
+        COL_LAST_VISIBLE = COL_ISOLATION,
         COL_SOURCE_ID, // hidden
 
         UPD_COL_FIRST = COL_PORT,
@@ -78,10 +81,15 @@ const wxString& to_string(_In_ receive_mode mode);
 const wchar_t* to_config_string(_In_ receive_mode mode) noexcept;
 receive_mode to_receive_mode(_In_ const wxString &mode);
 
+const wxString& to_string(_In_ isolation mode);
+const wchar_t* to_config_string(_In_ isolation mode) noexcept;
+isolation to_isolation(_In_ const wxString &mode);
+
 device_config make_device_config(_In_ const device_columns &dc);
 
 device_config make_device_config(
-        _In_ const wxString &url, _In_ const wxString &busid, _In_ const wxString &serial, _In_ const wxString &recv_mode);
+        _In_ const wxString &url, _In_ const wxString &busid, _In_ const wxString &serial,
+        _In_ const wxString &recv_mode, _In_ const wxString &iso_mode);
 
 std::pair<device_columns, unsigned int> make_device_columns(_In_ const imported_device &dev);
 std::pair<device_columns, unsigned int> make_device_columns(_In_ const device_state &st);

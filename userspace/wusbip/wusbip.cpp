@@ -76,6 +76,7 @@ consteval auto get_saved_keys()
                 { L"product", COL_PRODUCT },
                 { L"serial", COL_SERIAL },
                 { L"receive_mode", COL_RECEIVE_MODE },
+                { L"isolation", COL_ISOLATION },
                 { L"notes", COL_NOTES },
         });
 }
@@ -121,11 +122,12 @@ void log(_In_ const device_state &st)
         auto &loc = d.config.location;
 
         wxString recv_mode = to_config_string(d.config.recv_mode);
+        wxString iso_mode = to_config_string(d.config.iso_mode);
 
-        auto s = std::format("{}:{}/{} {}, port {}, devid {:x}, speed {}, vid {:x}, pid {:x}, serial '{}', {}, source {:x}",
+        auto s = std::format("{}:{}/{} {}, port {}, devid {:x}, speed {}, vid {:x}, pid {:x}, serial '{}', {}, {}, source {:x}",
                               loc.hostname, loc.service, loc.busid, vhci::get_state_str(st.state), d.port, d.devid,
                               static_cast<int>(d.speed), d.vendor, d.product, d.config.serial,
-                              recv_mode.utf8_string(), st.source_id);
+                              recv_mode.utf8_string(), iso_mode.utf8_string(), st.source_id);
 
         wxLogVerbose(L"%s", wxString::FromUTF8(s));
 }
@@ -137,7 +139,7 @@ void log(_In_ const wxTreeListCtrl &tree, _In_ wxTreeListItem dev, _In_ const wx
 
         auto s = wxString::Format(
                         L"%s:%s/%s, port '%s', devid '%s', speed '%s', vendor '%s', product '%s', "
-                        L"serial '%s', state '%s', auto '%s', mode '%s', notes '%s', source '%s'",
+                        L"serial '%s', state '%s', auto '%s', mode '%s', iso '%s', notes '%s', source '%s'",
                         prefix, url,
                         tree.GetItemText(dev, COL_BUSID),
                         tree.GetItemText(dev, COL_PORT),
@@ -149,6 +151,7 @@ void log(_In_ const wxTreeListCtrl &tree, _In_ wxTreeListItem dev, _In_ const wx
                         tree.GetItemText(dev, COL_STATE),
                         tree.GetItemText(dev, COL_PERSISTENT),
                         tree.GetItemText(dev, COL_RECEIVE_MODE),
+                        tree.GetItemText(dev, COL_ISOLATION),
                         tree.GetItemText(dev, COL_NOTES),
                         tree.GetItemText(dev, COL_SOURCE_ID));
 
@@ -183,20 +186,22 @@ auto load_license()
 }
 
 /*
- * COL_SERIAL, COL_RECEIVE_MODE are present in saved and persistent.
+ * COL_SERIAL, COL_RECEIVE_MODE, COL_ISOLATION are present in saved and persistent.
  */
 enum columns : unsigned int {
         saved_read_only = 1,
         saved_notes = 2,
         saved_serial = 4,
         saved_recv_mode = 8,
-        saved_read_write = saved_notes | saved_serial | saved_recv_mode,
+        saved_isolation = 16,
+        saved_read_write = saved_notes | saved_serial | saved_recv_mode | saved_isolation,
         saved_all = saved_read_only | saved_read_write,
 
-        pers_persistent = 16,
-        pers_serial = 32,
-        pers_recv_mode = 64,
-        pers_all = pers_persistent | pers_serial | pers_recv_mode
+        pers_persistent = 32,
+        pers_serial = 64,
+        pers_recv_mode = 128,
+        pers_isolation = 256,
+        pers_all = pers_persistent | pers_serial | pers_recv_mode | pers_isolation
 };
 
 constexpr auto get_saved_rw_pairs()
@@ -205,6 +210,7 @@ constexpr auto get_saved_rw_pairs()
                 { columns::saved_notes, COL_NOTES },
                 { columns::saved_serial, COL_SERIAL },
                 { columns::saved_recv_mode, COL_RECEIVE_MODE },
+                { columns::saved_isolation, COL_ISOLATION },
         });
 }
 
@@ -264,6 +270,11 @@ auto update_from_registry(
                         dc[COL_RECEIVE_MODE] = to_string(pd->recv_mode);
                         wxASSERT(flags & mkflag(COL_RECEIVE_MODE));
                 }
+
+                if (columns & columns::pers_isolation) {
+                        dc[COL_ISOLATION] = to_string(pd->iso_mode);
+                        wxASSERT(flags & mkflag(COL_ISOLATION));
+                }
         }
 
         return flags;
@@ -284,7 +295,7 @@ auto update_from_registry(
                 for (auto [col_bit, col] : get_saved_rw_pairs()) {
                         if (columns & col_bit) {
                                 dc[col] = (*i)[col];
-                                wxASSERT((col == COL_RECEIVE_MODE) == bool(flags & mkflag(col)));
+                                wxASSERT((col == COL_RECEIVE_MODE || col == COL_ISOLATION) == bool(flags & mkflag(col)));
                                 flags |= mkflag(col);
                         }
                 }
@@ -349,7 +360,8 @@ auto make_device_config(
 
         return usbip::make_device_config(url, busid,
                         tree.GetItemText(device, COL_SERIAL),
-                        tree.GetItemText(device, COL_RECEIVE_MODE));
+                        tree.GetItemText(device, COL_RECEIVE_MODE),
+                        tree.GetItemText(device, COL_ISOLATION));
 }
 
 /*
@@ -407,6 +419,9 @@ auto get_saved()
 
                 auto recv_mode = to_receive_mode(dev[COL_RECEIVE_MODE]);
                 dev[COL_RECEIVE_MODE] = to_string(recv_mode);
+
+                auto iso_mode = to_isolation(dev[COL_ISOLATION]);
+                dev[COL_ISOLATION] = to_string(iso_mode);
 
                 result.push_back(std::move(dev));
         }
@@ -590,6 +605,31 @@ std::optional<device_state> read_device_state_overlapped(
         return vhci::get_device_state(buf.data(), actual);
 }
 
+template<typename ToMode, typename ItemToMode>
+void update_mode_radio_ui(
+        _In_ const wxTreeListCtrl &tree,
+        _Inout_ wxUpdateUIEvent &event,
+        _In_ column_pos_t col,
+        _In_ ToMode to_mode,
+        _In_ ItemToMode item_to_mode)
+{
+        auto v = get_selected_devices(tree);
+        event.Enable(!v.empty());
+
+        if (v.empty()) {
+                return;
+        }
+
+        auto first = to_mode(tree.GetItemText(v.front(), col));
+        auto same = std::all_of(v.begin() + 1, v.end(), [&tree, col, &to_mode, first] (const auto &dev) {
+                return to_mode(tree.GetItemText(dev, col)) == first;
+        });
+
+        if (same && item_to_mode(event.GetId()) == first) {
+                event.Check(true);
+        }
+}
+
 } // namespace
 
 
@@ -713,7 +753,7 @@ void MainFrame::init()
 void MainFrame::init_file_menu()
 {
         auto *item = new wxMenuItem(m_menu_file, wxID_ANY,
-                                    wxString(_("Save persistent")) + wxT('\t') + wxT("CTRL+SHIFT+S"),
+                                    wxString(_("Save persistent")) + wxT('\t') + wxT("CTRL+ALT+S"),
                                     _("Save persistent (Auto) devices"), wxITEM_NORMAL);
         item->SetBitmaps(get_save_persistent_bitmap());
 
@@ -1343,7 +1383,8 @@ void MainFrame::on_close_to_tray(wxCommandEvent &event)
 
 DWORD MainFrame::attach(
         _In_ const wxString &url, _In_ const wxString &busid,
-        _In_ const wxString &serial, _In_ const wxString &recv_mode, _In_ bool once)
+        _In_ const wxString &serial, _In_ const wxString &recv_mode,
+        _In_ const wxString &iso_mode, _In_ bool once)
 {
         wxString hostname;
         wxString service;
@@ -1361,18 +1402,20 @@ DWORD MainFrame::attach(
                         },
                         .serial = serial.utf8_string(),
                         .recv_mode = to_receive_mode(recv_mode),
+                        .iso_mode = to_isolation(iso_mode),
                 },
                 .once = once
         };
 
-        if (auto it = m_device_isolation.find(args.config.location);
-            it != m_device_isolation.end() && it->second.mode != isolation::none) {
-                args.config.iso_mode = it->second.mode;
-                args.config.user = it->second.user;
-        } else if (auto persistent = get_persistent(); !persistent.empty()) {
-                if (auto pd = persistent.find(args.config); pd != persistent.end()) {
-                        args.config.iso_mode = pd->iso_mode;
-                        args.config.user = pd->user;
+        if (args.config.iso_mode == isolation::user) {
+                if (auto it = m_device_isolation.find(args.config.location);
+                    it != m_device_isolation.end() && it->second.mode == isolation::user) {
+                        args.config.user = it->second.user;
+                } else if (auto persistent = get_persistent(); !persistent.empty()) {
+                        if (auto pd = persistent.find(args.config);
+                            pd != persistent.end() && pd->iso_mode == isolation::user) {
+                                args.config.user = pd->user;
+                        }
                 }
         }
 
@@ -1444,6 +1487,7 @@ void MainFrame::attach(_In_ bool once)
                 wxString busid;
                 wxString serial;
                 wxString recv_mode;
+                wxString iso_mode;
         };
 
         std::vector<attach_item> items;
@@ -1454,11 +1498,12 @@ void MainFrame::attach(_In_ bool once)
                         tree.GetItemText(server),
                         tree.GetItemText(dev),
                         tree.GetItemText(dev, COL_SERIAL),
-                        tree.GetItemText(dev, COL_RECEIVE_MODE));
+                        tree.GetItemText(dev, COL_RECEIVE_MODE),
+                        tree.GetItemText(dev, COL_ISOLATION));
         }
 
         for (const auto &item: items) {
-                if (auto err = attach(item.url, item.busid, item.serial, item.recv_mode, once)) {
+                if (auto err = attach(item.url, item.busid, item.serial, item.recv_mode, item.iso_mode, once)) {
                         if (!(err == ERROR_OPERATION_ABORTED || err == ERROR_CANCELLED)) {
                                 wxLogError(_("Could not attach %s/%s\nError %lu\n%s"),
                                               item.url, item.busid, err, get_last_error_msg(err));
@@ -1709,13 +1754,23 @@ void MainFrame::add_devices(
                 wxASSERT(flags & mkflag(COL_RECEIVE_MODE));
                 wxASSERT(dc[COL_RECEIVE_MODE] == to_string(receive_mode::zero_copy));
 
+                wxASSERT(state.device.config.iso_mode == isolation::none);
+                wxASSERT(flags & mkflag(COL_ISOLATION));
+                wxASSERT(dc[COL_ISOLATION] == to_string(isolation::none));
+
                 auto [item, added] = find_or_add_device(dc);
 
                 if (added) {
                         constexpr auto cols = columns::saved_read_write | columns::pers_all;
                         flags = update_from_registry(dc, flags, cols, saved, persistent);
+
+                        if (auto pd = persistent.find(state.device.config); pd != persistent.end()) {
+                                m_device_isolation[state.device.config.location] = { pd->iso_mode, pd->user };
+                        } else {
+                                m_device_isolation.erase(state.device.config.location);
+                        }
                 } else {
-                        flags &= ~mkflags({COL_STATE, COL_RECEIVE_MODE, COL_SOURCE_ID}); // clear
+                        flags &= ~mkflags({COL_STATE, COL_RECEIVE_MODE, COL_ISOLATION, COL_SOURCE_ID}); // clear
                 }
 
                 update_device(item, dc, flags);
@@ -1826,24 +1881,87 @@ int MainFrame::get_port(_In_ wxTreeListItem dev) const
         return str.ToInt(&port) ? port : 0;
 }
 
-void MainFrame::on_flip_auto(wxCommandEvent&)
+void MainFrame::on_persistent_update_ui(wxUpdateUIEvent &event)
 {
-        for (auto &dev: get_selected_devices(*m_treeListCtrl)) {
-                auto ok = is_checked(dev, COL_PERSISTENT);
-                set_checked(dev, COL_PERSISTENT, !ok);
+        auto v = get_selected_devices(*m_treeListCtrl);
+        auto enabled = !v.empty();
+
+        event.Enable(enabled);
+        event.Check(enabled && std::all_of(v.begin(), v.end(), [this] (const auto &dev) {
+                return is_checked(dev, COL_PERSISTENT);
+        }));
+}
+
+void MainFrame::on_persistent(wxCommandEvent&)
+{
+        auto v = get_selected_devices(*m_treeListCtrl);
+        if (v.empty()) {
+                return;
+        }
+
+        auto check = !std::all_of(v.begin(), v.end(), [this] (const auto &dev) {
+                return is_checked(dev, COL_PERSISTENT);
+        });
+
+        for (auto &dev: v) {
+                set_checked(dev, COL_PERSISTENT, check);
         }
 }
 
-void MainFrame::on_flip_receive_mode(wxCommandEvent&)
+receive_mode MainFrame::get_receive_mode(_In_ int item_id) noexcept
 {
+        switch (item_id) {
+        case ID_RECV_LOW_LATENCY:
+                return receive_mode::low_latency;
+        case ID_RECV_ZERO_COPY:
+        default:
+                return receive_mode::zero_copy;
+        }
+}
+
+void MainFrame::on_receive_mode_update_ui(wxUpdateUIEvent &event)
+{
+        update_mode_radio_ui(*m_treeListCtrl, event, COL_RECEIVE_MODE, to_receive_mode, get_receive_mode);
+}
+
+void MainFrame::on_receive_mode(wxCommandEvent &event)
+{
+        auto &val = to_string(get_receive_mode(event.GetId()));
+
         for (auto &tree = *m_treeListCtrl; auto &dev: get_selected_devices(tree)) {
-                auto &mode = tree.GetItemText(dev, COL_RECEIVE_MODE);
-
-                auto r = to_receive_mode(mode) == receive_mode::zero_copy ?
-                                receive_mode::low_latency : receive_mode::zero_copy;
-
-                auto &val = to_string(r);
                 tree.SetItemText(dev, COL_RECEIVE_MODE, val);
+        }
+}
+
+isolation MainFrame::get_isolation_mode(_In_ int item_id) noexcept
+{
+        switch (item_id) {
+        case ID_ISOLATION_SESSION:
+                return isolation::session;
+        case ID_ISOLATION_USER:
+                return isolation::user;
+        case ID_ISOLATION_NONE:
+        default:
+                return isolation::none;
+        }
+}
+
+void MainFrame::on_isolation_update_ui(wxUpdateUIEvent &event)
+{
+        update_mode_radio_ui(*m_treeListCtrl, event, COL_ISOLATION, to_isolation, get_isolation_mode);
+}
+
+void MainFrame::on_isolation(wxCommandEvent &event)
+{
+        auto mode = get_isolation_mode(event.GetId());
+        auto &val = to_string(mode);
+
+        for (auto &tree = *m_treeListCtrl; auto &dev: get_selected_devices(tree)) {
+                tree.SetItemText(dev, COL_ISOLATION, val);
+
+                auto server = tree.GetItemParent(dev);
+                auto dc = make_device_config(tree, server, dev);
+                m_device_isolation[dc.location] = { mode, {} };
         }
 }
 
@@ -1870,6 +1988,10 @@ void MainFrame::save(_In_ const wxTreeListItems &devices)
 
                         if (auto &value = tree.GetItemText(dev, col); col == COL_RECEIVE_MODE) {
                                 auto m = to_receive_mode(value);
+                                auto s = to_config_string(m);
+                                cfg.Write(key, s);
+                        } else if (col == COL_ISOLATION) {
+                                auto m = to_isolation(value);
                                 auto s = to_config_string(m);
                                 cfg.Write(key, s);
                         } else {
@@ -1930,6 +2052,15 @@ void MainFrame::on_save_persistent(wxCommandEvent&)
         auto &tree = *m_treeListCtrl;
         std::vector<device_config> persistent;
 
+        std::optional<std::expected<std::string, DWORD>> caller_sid;
+        auto resolve_caller_sid = [&caller_sid] () -> const std::expected<std::string, DWORD>&
+        {
+                if (!caller_sid) {
+                        caller_sid = get_current_user_sid();
+                }
+                return *caller_sid;
+        };
+
         for (auto &dev: get_devices(tree)) {
                 if (!is_checked(dev, COL_PERSISTENT)) {
                         continue;
@@ -1939,25 +2070,33 @@ void MainFrame::on_save_persistent(wxCommandEvent&)
                 auto &url = tree.GetItemText(server);
                 auto dc = make_device_config(tree, server, dev);
 
-                if (auto imp = find_imported(dc.location)) {
-                        if (imp->config.iso_mode == isolation::session) {
-                                wxLogWarning(_("Port %d (%s/%s) is session-isolated and cannot be saved as persistent."),
-                                             imp->port, url, tree.GetItemText(dev));
-                                continue;
+                if (dc.iso_mode == isolation::session) {
+                        wxLogWarning(_("Device %s/%s is session-isolated and cannot be saved as persistent."),
+                                     url, tree.GetItemText(dev));
+                        continue;
+                }
+
+                if (dc.iso_mode == isolation::user) {
+                        if (auto it_iso = m_device_isolation.find(dc.location);
+                            it_iso != m_device_isolation.end() && it_iso->second.mode == isolation::user) {
+                                dc.user = it_iso->second.user;
+                        } else if (auto imp = find_imported(dc.location);
+                                   imp && imp->config.iso_mode == isolation::user) {
+                                dc.user = imp->config.user;
+                        } else if (auto it = existing_set.find(dc);
+                                   it != existing_set.end() && it->iso_mode == isolation::user) {
+                                dc.user = it->user;
                         }
-                        dc.iso_mode = imp->config.iso_mode;
-                        dc.user = imp->config.user;
-                } else if (auto it = existing_set.find(dc); it != existing_set.end()) {
-                        dc.iso_mode = it->iso_mode;
-                        dc.user = it->user;
-                } else if (auto it_iso = m_device_isolation.find(dc.location); it_iso != m_device_isolation.end()) {
-                        if (it_iso->second.mode == isolation::session) {
-                                wxLogWarning(_("Device %s/%s was session-isolated and cannot be saved as persistent."),
-                                             url, tree.GetItemText(dev));
-                                continue;
+
+                        if (dc.user.empty()) {
+                                if (const auto &sid = resolve_caller_sid()) {
+                                        dc.user = *sid;
+                                } else {
+                                        wxLogError(_("Could not save persistent info\nError %lu\n%s"),
+                                                   sid.error(), get_last_error_msg(sid.error()));
+                                        return;
+                                }
                         }
-                        dc.iso_mode = it_iso->second.mode;
-                        dc.user = it_iso->second.user;
                 }
 
                 persistent.push_back(std::move(dc));
@@ -1976,15 +2115,10 @@ void MainFrame::on_save_persistent(wxCommandEvent&)
 
         auto err = GetLastError();
         if (err == ERROR_ACCESS_DENIED) {
-                if (auto caller_sid = get_current_user_sid()) {
-                        for (auto &d: persistent) {
-                                if (d.iso_mode == isolation::user && d.user.empty()) {
-                                        d.user = *caller_sid;
-                                }
-                        }
-                        err = save_persistent_elevated(GetHWND(), *caller_sid, persistent);
+                if (const auto &sid = resolve_caller_sid()) {
+                        err = save_persistent_elevated(GetHWND(), *sid, persistent);
                 } else {
-                        err = caller_sid.error();
+                        err = sid.error();
                 }
         }
 
@@ -2029,6 +2163,13 @@ void MainFrame::on_load(wxCommandEvent&)
                 }
 
                 flags = update_from_registry(dc, flags, columns::pers_all, persistent);
+
+                auto key = make_device_config(dc);
+                if (auto pd = persistent.find(key); pd != persistent.end()) {
+                        m_device_isolation[key.location] = { pd->iso_mode, pd->user };
+                } else {
+                        m_device_isolation.erase(key.location);
+                }
 
                 update_device(dev, dc, flags);
                 ++cnt;
@@ -2109,8 +2250,14 @@ std::unique_ptr<wxMenu> MainFrame::create_tree_popup_menu()
                 { wxID_SAVEAS, m_menu_file, &MainFrame::on_save_selected },
                 separator,
                 { ID_EDIT_NOTES, m_menu_edit, &MainFrame::on_edit_notes },
-                { ID_FLIP_AUTO, m_menu_edit, &MainFrame::on_flip_auto },
-                { ID_FLIP_RECEIVE_MODE, m_menu_edit, &MainFrame::on_flip_receive_mode },
+                { ID_PERSISTENT, m_menu_edit, &MainFrame::on_persistent },
+                separator,
+                { ID_RECV_ZERO_COPY, m_menu_edit, &MainFrame::on_receive_mode },
+                { ID_RECV_LOW_LATENCY, m_menu_edit, &MainFrame::on_receive_mode },
+                separator,
+                { ID_ISOLATION_NONE, m_menu_edit, &MainFrame::on_isolation },
+                { ID_ISOLATION_SESSION, m_menu_edit, &MainFrame::on_isolation },
+                { ID_ISOLATION_USER, m_menu_edit, &MainFrame::on_isolation },
                 separator,
                 { ID_EDIT_SERIAL, m_menu_edit, &MainFrame::on_edit_serial },
                 { ID_EDIT_GEN_SERIAL, m_menu_edit, &MainFrame::on_edit_gen_serial },

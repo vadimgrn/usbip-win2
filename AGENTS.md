@@ -202,4 +202,9 @@ Enables running build and validation commands:
   - **Do NOT use CRT string functions (`str*` / `wcs*` / `*_s`) in userspace code**: Avoid C runtime string manipulation, formatting, and length routines such as `strcpy`, `strncpy`, `strncpy_s`, `wcscpy`, `wcsncpy`, `wcsncpy_s`, `strcat`, `strncat`, `strlen`, `strnlen`, `wcsnlen_s`, `sprintf`, `snprintf`, etc.
   - **Use `<strsafe.h>` for raw/fixed-size C-string buffers**: When copying, concatenating, formatting, or measuring raw or fixed-size `char`/`wchar_t` buffers, use safe Windows SDK routines from `<strsafe.h>` (e.g., `StringCchCopy`, `StringCchCopyA`, `StringCchCopyW`, `StringCchLength`, `StringCchPrintf`, etc.) and check the returned `HRESULT` with `FAILED(hr)` / `SUCCEEDED(hr)`.
   - **Prefer C++ string types where appropriate**: For owned or view-based strings (`std::string`, `std::wstring`, `std::string_view`, `std::wstring_view`), prefer standard C++ member functions (`find`, `substr`, `std::format`) over C-string helpers.
+- **`wusbip` UI Editing (`wxFormBuilder` and `userspace/wusbip/wusbip.fbp`)**:
+  - `userspace/wusbip/wusbip.fbp` is the wxFormBuilder UI project that generates `userspace/wusbip/frame.h` and `userspace/wusbip/frame.cpp` (see `userspace/wusbip/wusbip.fbp.txt`).
+  - Do **NOT** manually edit `frame.h` or `frame.cpp`, and avoid programmatically patching wxFormBuilder-managed menus or controls that belong in the UI project.
+  - Always apply UI changes in `userspace/wusbip/wusbip.fbp` and regenerate `frame.h` / `frame.cpp` via `wxFormBuilder.exe -g userspace/wusbip/wusbip.fbp`.
+  - If `wxFormBuilder.exe` is not found (e.g., not in `PATH`), ask the user for its location rather than editing generated files directly.
 

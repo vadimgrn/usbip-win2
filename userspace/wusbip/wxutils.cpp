@@ -48,7 +48,9 @@ wxMenuItem* clone_menu_item(_In_ wxMenu &dest, _In_ int item_id, _In_ const wxMe
                 clone = dest.Append(item_id, item->GetItemLabel(), item->GetHelp(), item->GetKind());
                 clone->Enable(item->IsEnabled());
                 for (auto checked: {false, true}) {
-                        clone->SetBitmap(item->GetBitmap(checked), checked);
+                        if (auto bmp = item->GetBitmapBundle(checked); bmp.IsOk()) {
+                                clone->SetBitmap(bmp, checked);
+                        }
                 }
         } else {
                 wxFAIL_MSG("FindItem");
