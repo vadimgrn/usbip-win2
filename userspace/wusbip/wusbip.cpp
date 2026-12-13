@@ -14,7 +14,6 @@
 #include "app.h"
 
 #include <libusbip/persistent.h>
-#include <libusbip/volume_isolation.h>
 #include <libusbip/src/file_ver.h>
 
 #include <wx/event.h>
@@ -34,7 +33,6 @@
 #include <shellapi.h>
 
 #include <algorithm>
-#include <cstddef>
 #include <format>
 #include <set>
 
@@ -498,60 +496,6 @@ wxBitmapBundle get_save_persistent_bitmap()
         return wxBitmapBundle::FromSVGResource(wxASCII_STR(dark ? "save_svg_dark" : "save_svg"), {16, 16});
 }
 
-std::optional<device_state> read_device_state_overlapped(
-        _In_ HANDLE dev,
-        _Inout_ std::vector<std::byte> &buf,
-        _In_ HANDLE io_evt,
-        _In_ HANDLE stop_evt,
-        _In_ const std::stop_token &stoken)
-{
-        if (stoken.stop_requested()) {
-                SetLastError(ERROR_OPERATION_ABORTED);
-                return std::nullopt;
-        }
-
-        if (!ResetEvent(io_evt)) {
-                return std::nullopt;
-        }
-
-        DWORD actual{};
-        OVERLAPPED ov { .hEvent = io_evt };
-
-        if (!ReadFile(dev, buf.data(), static_cast<DWORD>(buf.size()), &actual, &ov)) {
-                if (GetLastError() != ERROR_IO_PENDING) {
-                        return std::nullopt;
-                }
-
-                HANDLE handles[] { stop_evt, io_evt };
-                switch (WaitForMultipleObjects(static_cast<DWORD>(std::size(handles)), handles, false, INFINITE)) {
-                case WAIT_OBJECT_0:
-                        vhci::cancel_io(dev, &ov);
-                        GetOverlappedResult(dev, &ov, &actual, true);
-                        SetLastError(ERROR_OPERATION_ABORTED);
-                        return std::nullopt;
-                case WAIT_OBJECT_0 + 1:
-                        if (!GetOverlappedResult(dev, &ov, &actual, false)) {
-                                return std::nullopt;
-                        }
-                        break;
-                default: {
-                        auto err = GetLastError();
-                        vhci::cancel_io(dev, &ov);
-                        GetOverlappedResult(dev, &ov, &actual, true);
-                        SetLastError(err);
-                        return std::nullopt;
-                }
-                }
-        }
-
-        if (!actual) {
-                SetLastError(ERROR_HANDLE_EOF);
-                return std::nullopt;
-        }
-
-        return vhci::get_device_state(buf.data(), actual);
-}
-
 template<typename ToMode, typename ItemToMode>
 void update_mode_radio_ui(
         _In_ const wxTreeListCtrl &tree,
@@ -575,6 +519,18 @@ void update_mode_radio_ui(
         if (same && item_to_mode(event.GetId()) == first) {
                 event.Check(true);
         }
+}
+
+DWORD ensure_caller_sid(_Inout_ std::optional<std::string> &caller_sid)
+{
+        if (!caller_sid) {
+                if (auto sid = get_current_user_sid()) {
+                        caller_sid = std::move(*sid);
+                } else {
+                        return sid.error();
+                }
+        }
+        return ERROR_SUCCESS;
 }
 
 } // namespace
@@ -601,8 +557,25 @@ wxDEFINE_EVENT(EVT_DEVICE_STATE, DeviceStateEvent);
 MainFrame* MainFrame::create(_In_ Handle read, _In_ int appearance)
 {
         auto frame = new MainFrame(std::move(read), appearance);
-        frame->start_volume_thread();
-        frame->start_read_thread();
+
+        frame->m_volume_isolator.start([frame] (int port, DWORD err) {
+                frame->CallAfter([port, err] {
+                        wxLogError(_("Storage volume isolation failed on port %d\nError %lu\n%s"),
+                                   port, err, get_last_error_msg(err));
+                });
+        });
+
+        frame->m_state_reader.start(
+                [frame] (device_state st) {
+                        frame->QueueEvent(new DeviceStateEvent(std::move(st)));
+                },
+                [frame] (const char *op, DWORD err) {
+                        frame->CallAfter([op, err] {
+                                wxLogError(_("%s error %lu\n%s"),
+                                           wxString::FromAscii(op), err, get_last_error_msg(err));
+                        });
+                });
+
         return frame;
 }
 
@@ -613,9 +586,8 @@ MainFrame::MainFrame(_In_ Handle read, _In_ int appearance) :
                 m_menu_view->FindItem(wxID_ZOOM_IN),
                 m_menu_view->FindItem(wxID_ZOOM_OUT),
                 m_menu_view->FindItem(wxID_ZOOM_100))),
-        m_read(std::move(read))
+        m_state_reader(std::move(read))
 {
-        wxASSERT(m_read);
         check_view_appearance(appearance);
 
         init();
@@ -625,22 +597,15 @@ MainFrame::MainFrame(_In_ Handle read, _In_ int appearance) :
 
 MainFrame::~MainFrame()
 {
-        break_and_join_read_loop();
+        stop_workers();
         enable_library_log(false);
         m_treeListCtrl->SetItemComparator(nullptr);
 }
 
-void MainFrame::break_and_join_read_loop()
+void MainFrame::stop_workers()
 {
-        if (m_read_thread.joinable()) {
-                m_read_thread.request_stop();
-                m_read_thread.join();
-        }
-        if (m_vol_thread.joinable()) {
-                m_vol_thread.request_stop();
-                m_vol_cv.notify_all();
-                m_vol_thread.join();
-        }
+        m_state_reader.stop();
+        m_volume_isolator.stop();
 }
 
 void MainFrame::check_view_appearance(_In_ int appearance)
@@ -775,7 +740,7 @@ void MainFrame::on_close(wxCloseEvent &event)
                 iconize_to_tray();
                 event.Veto();
         } else {
-                break_and_join_read_loop();
+                stop_workers();
                 event.Skip();
         }
 }
@@ -814,180 +779,27 @@ void MainFrame::iconize_to_tray()
         }
 }
 
-void MainFrame::start_read_thread()
+void MainFrame::notify_device_state(_In_ const device_state &st)
 {
-        wxASSERT(!m_read_thread.joinable());
-
-        auto f = [this] (std::stop_token stoken)
-        {
-                auto io_evt = create_cancel_event();
-                auto stop_evt = create_cancel_event();
-                if (!(io_evt && stop_evt)) {
-                        auto err = GetLastError();
-                        wxLogError(_("create_cancel_event error %lu\n%s"), err, get_last_error_msg(err));
-                        return;
-                }
-
-                std::stop_callback stop_cb(stoken, [evt = stop_evt.get()] noexcept { SetEvent(evt); });
-                std::vector<std::byte> buf(vhci::get_device_state_size());
-
-                while (!stoken.stop_requested()) {
-                        auto state = read_device_state_overlapped(m_read.get(), buf, io_evt.get(), stop_evt.get(), stoken);
-                        if (!state || stoken.stop_requested()) {
-                                break;
-                        }
-                        QueueEvent(new DeviceStateEvent(std::move(*state)));
-                }
-
-                if (auto err = GetLastError(); !(err == ERROR_OPERATION_ABORTED || stoken.stop_requested())) {
-                        wxLogError(_("vhci::read_device_state error %lu\n%s"), err, get_last_error_msg(err));
-                }
-        };
-
-        m_read_thread = std::jthread(std::move(f));
-}
-
-void MainFrame::start_volume_thread()
-{
-        wxASSERT(!m_vol_thread.joinable());
-
-        auto f = [this] (std::stop_token stoken)
-        {
-                while (!stoken.stop_requested()) {
-                        int port{};
-                        ULONG source_id{};
-                        {
-                                std::unique_lock lck(m_vol_mtx);
-                                if (!m_vol_cv.wait(lck, stoken, [this] { return !m_vol_queue.empty(); })) {
-                                        break;
-                                }
-                                auto item = m_vol_queue.front();
-                                m_vol_queue.pop_front();
-                                port = item.first;
-                                source_id = item.second;
-
-                                if (auto it = m_isolated_volumes.find(port);
-                                    it != m_isolated_volumes.end() && it->second.first == source_id) {
-                                        continue;
-                                }
-                                if (!m_vol_in_progress.try_emplace(port, source_id).second) {
-                                        continue;
-                                }
-                        }
-
-                        auto erase_in_progress = [this, port, source_id] () {
-                                std::scoped_lock lck(m_vol_mtx);
-                                auto it = m_vol_in_progress.find(port);
-                                if (it != m_vol_in_progress.end() && it->second == source_id) {
-                                        m_vol_in_progress.erase(it);
-                                        return true;
-                                }
-                                return false;
-                        };
-
-                        auto vhci = vhci::open();
-                        if (!vhci) {
-                                erase_in_progress();
-                                continue;
-                        }
-
-                        auto vols = isolate_port_volumes(vhci.get(), port, 4000, stoken);
-                        if (stoken.stop_requested()) {
-                                erase_in_progress();
-                                break;
-                        }
-
-                        if (!vols) {
-                                auto err = GetLastError();
-                                if (err != WAIT_TIMEOUT && err != ERROR_CANCELLED && erase_in_progress()) {
-                                        vhci::detach(vhci.get(), port);
-                                        CallAfter([port, err] {
-                                                wxLogError(_("Storage volume isolation failed on port %d\nError %lu\n%s"),
-                                                           port, err, get_last_error_msg(err));
-                                        });
-                                } else {
-                                        erase_in_progress();
-                                }
-                                continue;
-                        }
-
-                        bool still_active{};
-                        {
-                                std::scoped_lock lck(m_vol_mtx);
-                                if (auto it = m_vol_in_progress.find(port);
-                                    it != m_vol_in_progress.end() && it->second == source_id) {
-                                        m_vol_in_progress.erase(it);
-                                        m_isolated_volumes[port] = { source_id, std::move(*vols) };
-                                        still_active = true;
-                                }
-                        }
-                        if (!still_active) {
-                                cleanup_isolated_volumes(*vols);
-                        }
-                }
-        };
-
-        m_vol_thread = std::jthread(std::move(f));
-}
-
-void MainFrame::enqueue_volume_isolation(_In_ int port, _In_ ULONG source_id)
-{
-        if (port <= 0) {
-                return;
+        if (st.state == state::plugged || st.state == state::connecting || st.state == state::connected) {
+                m_device_isolation[st.device.config.location] = {
+                        st.device.config.iso_mode,
+                        st.device.config.user
+                };
         }
 
-        {
-                std::scoped_lock lck(m_vol_mtx);
-                if (auto it = m_isolated_volumes.find(port); it != m_isolated_volumes.end()) {
-                        if (!it->second.first) {
-                                it->second.first = source_id;
-                                return;
-                        }
-                        if (it->second.first == source_id) {
-                                return;
-                        }
-                }
-                if (auto it = m_vol_in_progress.find(port); it != m_vol_in_progress.end()) {
-                        if (!it->second) {
-                                it->second = source_id;
-                                return;
-                        }
-                        if (it->second == source_id) {
-                                return;
-                        }
-                }
-                if (std::ranges::contains(m_vol_queue, std::pair{port, source_id})) {
-                        return;
-                }
-                m_vol_queue.emplace_back(port, source_id);
-        }
-        m_vol_cv.notify_one();
-}
-
-void MainFrame::cleanup_cached_volumes(_In_ int port, _In_ ULONG source_id)
-{
-        if (port <= 0) {
-                return;
+        if (st.state == state::plugged && st.device.port > 0) {
+                m_volume_isolator.enqueue(st.device.port, st.source_id);
+        } else if ((st.state == state::disconnected || st.state == state::unplugged) && st.device.port > 0) {
+                m_volume_isolator.cleanup(st.device.port, st.source_id);
         }
 
-        std::vector<isolated_volume> vols;
-        {
-                std::scoped_lock lck(m_vol_mtx);
-                std::erase_if(m_vol_queue, [port, source_id] (const auto &item) {
-                        return item.first == port && (!source_id || !item.second || item.second == source_id);
-                });
-                if (auto it = m_vol_in_progress.find(port);
-                    it != m_vol_in_progress.end() && (!source_id || !it->second || it->second == source_id)) {
-                        m_vol_in_progress.erase(it);
-                }
-                if (auto it = m_isolated_volumes.find(port);
-                    it != m_isolated_volumes.end() && (!source_id || !it->second.first || it->second.first == source_id)) {
-                        vols = std::move(it->second.second);
-                        m_isolated_volumes.erase(it);
+        if (m_taskbar_icon && m_taskbar_icon->IsIconInstalled()) {
+                if (std::chrono::steady_clock::now() - m_start_time > std::chrono::seconds(2)) {
+                        auto s = wxString::FromAscii(vhci::get_state_str(st.state)) + L' ' + make_device_url(st.device.config.location);
+                        m_taskbar_icon->show_balloon(s);
                 }
         }
-
-        cleanup_isolated_volumes(vols);
 }
 
 /*
@@ -1006,26 +818,7 @@ void MainFrame::on_device_state(_In_ DeviceStateEvent &event)
 
         auto &st = event.get();
         log(st);
-
-        if (st.state == state::plugged || st.state == state::connecting || st.state == state::connected) {
-                m_device_isolation[st.device.config.location] = {
-                        st.device.config.iso_mode,
-                        st.device.config.user
-                };
-        }
-
-        if (st.state == state::plugged && st.device.port > 0) {
-                enqueue_volume_isolation(st.device.port, st.source_id);
-        } else if ((st.state == state::disconnected || st.state == state::unplugged) && st.device.port > 0) {
-                cleanup_cached_volumes(st.device.port, st.source_id);
-        }
-
-        if (m_taskbar_icon && m_taskbar_icon->IsIconInstalled()) {
-                if (std::chrono::steady_clock::now() - m_start_time > std::chrono::seconds(2)) {
-                        auto s = wxString::FromAscii(vhci::get_state_str(st.state)) + L' ' + make_device_url(st.device.config.location);
-                        m_taskbar_icon->show_balloon(s);
-                }
-        }
+        notify_device_state(st);
 
         auto [dev, added] = find_or_add_device(st.device.config.location);
 
@@ -1326,6 +1119,41 @@ void MainFrame::on_close_to_tray(wxCommandEvent &event)
         m_close_to_tray = checked;
 }
 
+std::optional<std::string> MainFrame::find_cached_isolation_user(_In_ const device_location &loc) const
+{
+        if (auto it = m_device_isolation.find(loc);
+            it != m_device_isolation.end() && it->second.mode == isolation::user) {
+                return it->second.user;
+        }
+        return std::nullopt;
+}
+
+std::string MainFrame::resolve_isolation_user(
+        _In_ const device_config &dc,
+        _In_opt_ const std::vector<imported_device> *imported,
+        _In_opt_ const std::set<device_config> *persistent) const
+{
+        if (auto user = find_cached_isolation_user(dc.location)) {
+                return *user;
+        }
+
+        if (imported) {
+                for (const auto &d: *imported) {
+                        if (d.config.location == dc.location && d.config.iso_mode == isolation::user) {
+                                return d.config.user;
+                        }
+                }
+        }
+
+        if (persistent) {
+                if (auto it = persistent->find(dc); it != persistent->end() && it->iso_mode == isolation::user) {
+                        return it->user;
+                }
+        }
+
+        return {};
+}
+
 DWORD MainFrame::attach(
         _In_ const wxString &url, _In_ const wxString &busid,
         _In_ const wxString &serial, _In_ const wxString &recv_mode,
@@ -1353,14 +1181,10 @@ DWORD MainFrame::attach(
         };
 
         if (args.config.iso_mode == isolation::user) {
-                if (auto it = m_device_isolation.find(args.config.location);
-                    it != m_device_isolation.end() && it->second.mode == isolation::user) {
-                        args.config.user = it->second.user;
+                if (auto user = find_cached_isolation_user(args.config.location)) {
+                        args.config.user = std::move(*user);
                 } else if (auto persistent = get_persistent(); !persistent.empty()) {
-                        if (auto pd = persistent.find(args.config);
-                            pd != persistent.end() && pd->iso_mode == isolation::user) {
-                                args.config.user = pd->user;
-                        }
+                        args.config.user = resolve_isolation_user(args.config, nullptr, &persistent);
                 }
         }
 
@@ -1371,43 +1195,7 @@ DWORD MainFrame::attach(
                 err = port > 0 ? ERROR_SUCCESS : GetLastError();
 
                 if (!err) {
-                        bool claim{};
-                        {
-                                std::scoped_lock lck(m_vol_mtx);
-                                std::erase_if(m_vol_queue, [port] (const auto &item) { return item.first == port; });
-                                claim = !m_isolated_volumes.contains(port) && m_vol_in_progress.try_emplace(port, 0UL).second;
-                        }
-
-                        if (claim) {
-                                if (auto vols = isolate_port_volumes(vhci, port, 4000, stoken)) {
-                                        bool still_active{};
-                                        {
-                                                std::scoped_lock lck(m_vol_mtx);
-                                                if (auto it = m_vol_in_progress.find(port); it != m_vol_in_progress.end()) {
-                                                        auto sid = it->second;
-                                                        m_vol_in_progress.erase(it);
-                                                        m_isolated_volumes[port] = { sid, std::move(*vols) };
-                                                        still_active = true;
-                                                }
-                                        }
-                                        if (!still_active) {
-                                                cleanup_isolated_volumes(*vols);
-                                        }
-                                } else {
-                                        auto iso_err = GetLastError();
-                                        bool removed{};
-                                        {
-                                                std::scoped_lock lck(m_vol_mtx);
-                                                removed = m_vol_in_progress.erase(port) > 0;
-                                        }
-                                        if (iso_err != WAIT_TIMEOUT && iso_err != ERROR_CANCELLED) {
-                                                err = iso_err;
-                                                if (removed) {
-                                                        vhci::detach(vhci, port);
-                                                }
-                                        }
-                                }
-                        }
+                        err = m_volume_isolator.isolate_sync(vhci, port, stoken);
                 }
         };
 
@@ -1968,43 +1756,14 @@ void MainFrame::on_save_selected(wxCommandEvent&)
         }
 }
 
-void MainFrame::on_save_persistent(wxCommandEvent&)
+std::expected<std::vector<device_config>, DWORD> MainFrame::collect_persistent_devices(
+        _In_ HANDLE vhci,
+        _In_ const std::set<device_config> &existing,
+        _Inout_ std::optional<std::string> &caller_sid)
 {
-        auto vhci = vhci::open();
-        auto existing = vhci ? vhci::get_persistent(vhci.get()) : std::nullopt;
-        if (!existing) {
-                auto err = GetLastError();
-                wxLogError(_("Could not save persistent info\nError %lu\n%s"), err, get_last_error_msg(err));
-                return;
-        }
-
-        auto imported = vhci::get_imported_devices(vhci.get());
-
-        auto find_imported = [&imported] (const device_location &loc) -> const imported_device*
-        {
-                if (!imported) {
-                        return nullptr;
-                }
-                for (const auto &d: *imported) {
-                        if (d.config.location == loc) {
-                                return &d;
-                        }
-                }
-                return nullptr;
-        };
-
-        auto existing_set = as_set(*existing);
+        auto imported = vhci::get_imported_devices(vhci);
         auto &tree = *m_treeListCtrl;
         std::vector<device_config> persistent;
-
-        std::optional<std::expected<std::string, DWORD>> caller_sid;
-        auto resolve_caller_sid = [&caller_sid] () -> const std::expected<std::string, DWORD>&
-        {
-                if (!caller_sid) {
-                        caller_sid = get_current_user_sid();
-                }
-                return *caller_sid;
-        };
 
         for (auto &dev: get_devices(tree)) {
                 if (!is_checked(dev, COL_PERSISTENT)) {
@@ -2022,57 +1781,77 @@ void MainFrame::on_save_persistent(wxCommandEvent&)
                 }
 
                 if (dc.iso_mode == isolation::user) {
-                        if (auto it_iso = m_device_isolation.find(dc.location);
-                            it_iso != m_device_isolation.end() && it_iso->second.mode == isolation::user) {
-                                dc.user = it_iso->second.user;
-                        } else if (auto imp = find_imported(dc.location);
-                                   imp && imp->config.iso_mode == isolation::user) {
-                                dc.user = imp->config.user;
-                        } else if (auto it = existing_set.find(dc);
-                                   it != existing_set.end() && it->iso_mode == isolation::user) {
-                                dc.user = it->user;
-                        }
+                        dc.user = resolve_isolation_user(dc, imported ? &*imported : nullptr, &existing);
 
                         if (dc.user.empty()) {
-                                if (const auto &sid = resolve_caller_sid()) {
-                                        dc.user = *sid;
-                                } else {
-                                        wxLogError(_("Could not save persistent info\nError %lu\n%s"),
-                                                   sid.error(), get_last_error_msg(sid.error()));
-                                        return;
+                                if (auto err = ensure_caller_sid(caller_sid)) {
+                                        return std::unexpected(err);
                                 }
+                                dc.user = *caller_sid;
                         }
                 }
 
                 persistent.push_back(std::move(dc));
         }
 
-        if (equal_persistent(persistent, *existing)) {
+        return persistent;
+}
+
+DWORD MainFrame::commit_persistent_devices(
+        _In_ HANDLE vhci,
+        _In_ const std::vector<device_config> &persistent,
+        _Inout_ std::optional<std::string> &caller_sid)
+{
+        if (vhci::set_persistent(vhci, persistent)) {
+                return ERROR_SUCCESS;
+        }
+
+        auto err = GetLastError();
+        if (err != ERROR_ACCESS_DENIED) {
+                return err;
+        }
+
+        if (auto sid_err = ensure_caller_sid(caller_sid)) {
+                return sid_err;
+        }
+
+        return save_persistent_elevated(GetHWND(), *caller_sid, persistent);
+}
+
+void MainFrame::on_save_persistent(wxCommandEvent&)
+{
+        auto vhci = vhci::open();
+        auto existing = vhci ? vhci::get_persistent(vhci.get()) : std::nullopt;
+        if (!existing) {
+                auto err = GetLastError();
+                wxLogError(_("Could not save persistent info\nError %lu\n%s"), err, get_last_error_msg(err));
+                return;
+        }
+
+        auto existing_set = as_set(*existing);
+        std::optional<std::string> caller_sid;
+
+        auto persistent = collect_persistent_devices(vhci.get(), existing_set, caller_sid);
+        if (!persistent) {
+                auto err = persistent.error();
+                wxLogError(_("Could not save persistent info\nError %lu\n%s"), err, get_last_error_msg(err));
+                return;
+        }
+
+        if (equal_persistent(*persistent, *existing)) {
                 set_status_text(_("Persistent devices are up to date"), std::chrono::seconds(30));
                 return;
         }
 
-        if (vhci::set_persistent(vhci.get(), persistent)) {
-                set_status_text(wxString::Format(_("%zu persistent device(s) saved"), persistent.size()),
+        switch (auto err = commit_persistent_devices(vhci.get(), *persistent, caller_sid)) {
+        case ERROR_SUCCESS:
+                set_status_text(wxString::Format(_("%zu persistent device(s) saved"), persistent->size()),
                                 std::chrono::seconds(30));
-                return;
-        }
-
-        auto err = GetLastError();
-        if (err == ERROR_ACCESS_DENIED) {
-                if (const auto &sid = resolve_caller_sid()) {
-                        err = save_persistent_elevated(GetHWND(), *sid, persistent);
-                } else {
-                        err = sid.error();
-                }
-        }
-
-        if (err == ERROR_SUCCESS) {
-                set_status_text(wxString::Format(_("%zu persistent device(s) saved"), persistent.size()),
-                                std::chrono::seconds(30));
-        } else if (err == ERROR_CANCELLED) {
+                break;
+        case ERROR_CANCELLED:
                 set_status_text(_("Saving persistent devices canceled"), std::chrono::seconds(10));
-        } else {
+                break;
+        default:
                 wxLogError(_("Could not save persistent info\nError %lu\n%s"), err, get_last_error_msg(err));
         }
 }

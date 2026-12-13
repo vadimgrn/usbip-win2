@@ -298,6 +298,7 @@
   <ItemGroup>
     <ClCompile Include="app.cpp" />
     <ClCompile Include="device_columns.cpp" />
+    <ClCompile Include="device_state_reader.cpp" />
     <ClCompile Include="elevated_persistent.cpp" />
     <ClCompile Include="frame.cpp" />
     <ClCompile Include="log.cpp" />
@@ -305,6 +306,7 @@
     <ClCompile Include="taskbaricon.cpp" />
     <ClCompile Include="tree_comparator.cpp" />
     <ClCompile Include="utils.cpp" />
+    <ClCompile Include="volume_isolator.cpp" />
     <ClCompile Include="wusbip.cpp" />
     <ClCompile Include="font.cpp" />
     <ClCompile Include="wxutils.cpp" />
@@ -312,6 +314,7 @@
   <ItemGroup>
     <ClInclude Include="app.h" />
     <ClInclude Include="device_columns.h" />
+    <ClInclude Include="device_state_reader.h" />
     <ClInclude Include="elevated_persistent.h" />
     <ClInclude Include="frame.h" />
     <ClInclude Include="log.h" />
@@ -320,6 +323,7 @@
     <ClInclude Include="taskbaricon.h" />
     <ClInclude Include="tree_comparator.h" />
     <ClInclude Include="utils.h" />
+    <ClInclude Include="volume_isolator.h" />
     <ClInclude Include="wusbip.h" />
     <ClInclude Include="font.h" />
     <ClInclude Include="wxutils.h" />

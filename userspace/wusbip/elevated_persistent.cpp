@@ -49,6 +49,52 @@ constexpr bool has_invalid_chars(_In_ std::string_view s) noexcept
         return s.find_first_of(";=\r\n\0"sv) != std::string_view::npos;
 }
 
+bool append_device_line(_Inout_ std::string &out, _In_ const device_config &dev)
+{
+        const auto &loc = dev.location;
+        if (loc.hostname.empty() || has_invalid_chars(loc.hostname) ||
+            loc.service.empty() || has_invalid_chars(loc.service) ||
+            loc.busid.empty() || has_invalid_chars(loc.busid) ||
+            has_invalid_chars(dev.serial) || has_invalid_chars(dev.user)) {
+                return false;
+        }
+
+        switch (dev.iso_mode) {
+        case isolation::none:
+                if (!dev.user.empty()) {
+                        return false;
+                }
+                break;
+        case isolation::user:
+                if (!has_sid_prefix(dev.user)) {
+                        return false;
+                }
+                break;
+        case isolation::session:
+        default:
+                return false;
+        }
+
+        out += std::format("host={};port={};busid={}", loc.hostname, loc.service, loc.busid);
+
+        if (!dev.serial.empty()) {
+                out += std::format(";serial={}", dev.serial);
+        }
+
+        if (dev.recv_mode == receive_mode::low_latency) {
+                out += ";recv_mode=low-latency";
+        } else if (dev.recv_mode != receive_mode::zero_copy) {
+                return false;
+        }
+
+        if (dev.iso_mode == isolation::user) {
+                out += std::format(";isolate=user;user={}", dev.user);
+        }
+
+        out.push_back('\n');
+        return true;
+}
+
 std::expected<std::string, DWORD> serialize_payload(
         _In_ std::string_view caller_sid, _In_ const std::vector<device_config> &devices)
 {
@@ -59,63 +105,101 @@ std::expected<std::string, DWORD> serialize_payload(
         std::string out = std::format("caller_sid={}\n", caller_sid);
 
         for (const auto &dev: devices) {
-                const auto &loc = dev.location;
-                if (loc.hostname.empty() || has_invalid_chars(loc.hostname) ||
-                    loc.service.empty() || has_invalid_chars(loc.service) ||
-                    loc.busid.empty() || has_invalid_chars(loc.busid) ||
-                    has_invalid_chars(dev.serial) || has_invalid_chars(dev.user)) {
+                if (!append_device_line(out, dev)) {
                         return std::unexpected(ERROR_INVALID_PARAMETER);
                 }
-
-                switch (dev.iso_mode) {
-                case isolation::none:
-                        if (!dev.user.empty()) {
-                                return std::unexpected(ERROR_INVALID_PARAMETER);
-                        }
-                        break;
-                case isolation::user:
-                        if (!has_sid_prefix(dev.user)) {
-                                return std::unexpected(ERROR_INVALID_PARAMETER);
-                        }
-                        break;
-                case isolation::session:
-                default:
-                        return std::unexpected(ERROR_INVALID_PARAMETER);
-                }
-
-                out += std::format("host={};port={};busid={}", loc.hostname, loc.service, loc.busid);
-
-                if (!dev.serial.empty()) {
-                        out += std::format(";serial={}", dev.serial);
-                }
-
-                if (dev.recv_mode == receive_mode::low_latency) {
-                        out += ";recv_mode=low-latency";
-                } else if (dev.recv_mode != receive_mode::zero_copy) {
-                        return std::unexpected(ERROR_INVALID_PARAMETER);
-                }
-
-                if (dev.iso_mode == isolation::user) {
-                        out += std::format(";isolate=user;user={}", dev.user);
-                }
-
-                out.push_back('\n');
         }
 
         return out;
 }
 
+struct parsed_fields
+{
+        bool host{};
+        bool port{};
+        bool busid{};
+        bool serial{};
+        bool recv_mode{};
+        bool isolate{};
+        bool user{};
+};
+
+bool assign_once(_Inout_ bool &seen, _Inout_ std::string &dst, _In_ std::string_view val)
+{
+        if (seen) {
+                return false;
+        }
+        dst.assign(val);
+        seen = true;
+        return true;
+}
+
+bool parse_recv_mode(_Inout_ bool &seen, _Inout_ receive_mode &dst, _In_ std::string_view val) noexcept
+{
+        if (seen) {
+                return false;
+        }
+        if (val == "zero-copy") {
+                dst = receive_mode::zero_copy;
+        } else if (val == "low-latency") {
+                dst = receive_mode::low_latency;
+        } else {
+                return false;
+        }
+        seen = true;
+        return true;
+}
+
+bool parse_isolation(_Inout_ bool &seen, _Inout_ isolation &dst, _In_ std::string_view val) noexcept
+{
+        if (seen) {
+                return false;
+        }
+        if (val == "none") {
+                dst = isolation::none;
+        } else if (val == "user") {
+                dst = isolation::user;
+        } else {
+                return false;
+        }
+        seen = true;
+        return true;
+}
+
+bool parse_device_token(
+        _Inout_ device_config &dev,
+        _Inout_ parsed_fields &seen,
+        _In_ std::string_view key,
+        _In_ std::string_view val)
+{
+        if (key == "host") {
+                return assign_once(seen.host, dev.location.hostname, val);
+        }
+        if (key == "port") {
+                return assign_once(seen.port, dev.location.service, val);
+        }
+        if (key == "busid") {
+                return assign_once(seen.busid, dev.location.busid, val);
+        }
+        if (key == "serial") {
+                return assign_once(seen.serial, dev.serial, val);
+        }
+        if (key == "recv_mode") {
+                return parse_recv_mode(seen.recv_mode, dev.recv_mode, val);
+        }
+        if (key == "isolate") {
+                return parse_isolation(seen.isolate, dev.iso_mode, val);
+        }
+        if (key == "user") {
+                return assign_once(seen.user, dev.user, val);
+        }
+        return false;
+}
+
 bool parse_device_line(_In_ std::string_view line, _Out_ device_config &dev)
 {
         dev = {};
-
-        bool has_host{};
-        bool has_port{};
-        bool has_busid{};
-        bool has_serial{};
-        bool has_recv_mode{};
-        bool has_isolate{};
-        bool has_user{};
+        parsed_fields seen;
 
         for (const auto part: line | std::views::split(';')) {
                 std::string_view token(part.begin(), part.end());
@@ -130,66 +214,12 @@ bool parse_device_line(_In_ std::string_view line, _Out_ device_config &dev)
                         return false;
                 }
 
-                if (key == "host") {
-                        if (has_host) {
-                                return false;
-                        }
-                        dev.location.hostname.assign(val);
-                        has_host = true;
-                } else if (key == "port") {
-                        if (has_port) {
-                                return false;
-                        }
-                        dev.location.service.assign(val);
-                        has_port = true;
-                } else if (key == "busid") {
-                        if (has_busid) {
-                                return false;
-                        }
-                        dev.location.busid.assign(val);
-                        has_busid = true;
-                } else if (key == "serial") {
-                        if (has_serial) {
-                                return false;
-                        }
-                        dev.serial.assign(val);
-                        has_serial = true;
-                } else if (key == "recv_mode") {
-                        if (has_recv_mode) {
-                                return false;
-                        }
-                        if (val == "zero-copy") {
-                                dev.recv_mode = receive_mode::zero_copy;
-                        } else if (val == "low-latency") {
-                                dev.recv_mode = receive_mode::low_latency;
-                        } else {
-                                return false;
-                        }
-                        has_recv_mode = true;
-                } else if (key == "isolate") {
-                        if (has_isolate) {
-                                return false;
-                        }
-                        if (val == "none") {
-                                dev.iso_mode = isolation::none;
-                        } else if (val == "user") {
-                                dev.iso_mode = isolation::user;
-                        } else {
-                                return false;
-                        }
-                        has_isolate = true;
-                } else if (key == "user") {
-                        if (has_user) {
-                                return false;
-                        }
-                        dev.user.assign(val);
-                        has_user = true;
-                } else {
+                if (!parse_device_token(dev, seen, key, val)) {
                         return false;
                 }
         }
 
-        if (!(has_host && has_port && has_busid)) {
+        if (!(seen.host && seen.port && seen.busid)) {
                 return false;
         }
 
@@ -367,6 +397,35 @@ struct local_mem_deleter
         }
 };
 
+std::expected<std::vector<device_config>, DWORD> merge_persistent_devices(
+        _In_ const std::vector<device_config> &existing,
+        _In_ std::vector<device_config> desired,
+        _In_ std::string_view caller_sid)
+{
+        std::vector<device_config> merged;
+        merged.reserve(existing.size() + desired.size());
+
+        std::set<device_location> foreign_locations;
+        for (const auto &d: existing) {
+                if (d.iso_mode == isolation::user && !equal_ascii_ci(d.user, caller_sid)) {
+                        foreign_locations.insert(d.location);
+                        merged.push_back(d);
+                }
+        }
+
+        for (const auto &d: desired) {
+                if (foreign_locations.contains(d.location)) {
+                        return std::unexpected(ERROR_ACCESS_DENIED);
+                }
+        }
+
+        for (auto &d: desired) {
+                merged.push_back(std::move(d));
+        }
+
+        return merged;
+}
+
 } // namespace
 
 
@@ -491,26 +550,10 @@ DWORD usbip::run_set_persistent_helper(_In_ const wchar_t *payload_path)
                 return GetLastError();
         }
 
-        std::vector<device_config> merged;
-        merged.reserve(existing->size() + desired.size());
-
-        std::set<device_location> foreign_locations;
-        for (const auto &d: *existing) {
-                if (d.iso_mode == isolation::user && !equal_ascii_ci(d.user, caller_sid)) {
-                        foreign_locations.insert(d.location);
-                        merged.push_back(d);
-                }
+        auto merged = merge_persistent_devices(*existing, std::move(desired), caller_sid);
+        if (!merged) {
+                return merged.error();
         }
 
-        for (const auto &d: desired) {
-                if (foreign_locations.contains(d.location)) {
-                        return ERROR_ACCESS_DENIED;
-                }
-        }
-
-        for (auto &d: desired) {
-                merged.push_back(std::move(d));
-        }
-
-        return vhci::set_persistent(vhci.get(), merged) ? ERROR_SUCCESS : GetLastError();
+        return vhci::set_persistent(vhci.get(), *merged) ? ERROR_SUCCESS : GetLastError();
 }

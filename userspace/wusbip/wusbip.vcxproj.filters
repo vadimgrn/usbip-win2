@@ -171,6 +171,8 @@
     <ClCompile Include="wxutils.cpp" />
     <ClCompile Include="tree_comparator.cpp" />
     <ClCompile Include="elevated_persistent.cpp" />
+    <ClCompile Include="volume_isolator.cpp" />
+    <ClCompile Include="device_state_reader.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="wusbip.h" />
@@ -186,6 +188,8 @@
     <ClInclude Include="wxutils.h" />
     <ClInclude Include="tree_comparator.h" />
     <ClInclude Include="elevated_persistent.h" />
+    <ClInclude Include="volume_isolator.h" />
+    <ClInclude Include="device_state_reader.h" />
   </ItemGroup>
   <ItemGroup>
     <Text Include="readme.txt" />

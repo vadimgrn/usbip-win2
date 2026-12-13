@@ -6,17 +6,18 @@
 
 #include "frame.h"
 #include "device_columns.h"
+#include "device_state_reader.h"
 #include "tree_comparator.h"
+#include "volume_isolator.h"
 
 #include <libusbip/vhci.h>
 #include <libusbip/remote.h>
-#include <libusbip/volume_isolation.h>
 
-#include <condition_variable>
-#include <deque>
+#include <expected>
 #include <map>
-#include <mutex>
-#include <thread>
+#include <optional>
+#include <set>
+#include <string>
 #include <tuple>
 #include <utility>
 #include <chrono>
@@ -78,15 +79,9 @@ private:
                 }
         };
 
-        usbip::Handle m_read;
-        std::jthread m_read_thread;
-        std::mutex m_vol_mtx;
-        std::condition_variable_any m_vol_cv;
-        std::deque<std::pair<int, ULONG>> m_vol_queue;
-        std::map<int, ULONG> m_vol_in_progress;
-        std::map<int, std::pair<ULONG, std::vector<usbip::isolated_volume>>> m_isolated_volumes;
+        DeviceStateReader m_state_reader;
+        VolumeIsolator m_volume_isolator;
         std::map<usbip::device_location, saved_isolation, location_less> m_device_isolation;
-        std::jthread m_vol_thread;
         std::chrono::steady_clock::time_point m_start_time{std::chrono::steady_clock::now()};
 
         int m_status_text_pushes{};
@@ -176,11 +171,24 @@ private:
         void init_tree_list();
         void restore_state();
 
-        void start_read_thread();
-        void start_volume_thread();
-        void enqueue_volume_isolation(_In_ int port, _In_ ULONG source_id);
-        void cleanup_cached_volumes(_In_ int port, _In_ ULONG source_id);
-        void break_and_join_read_loop();
+        void stop_workers();
+        void notify_device_state(_In_ const usbip::device_state &st);
+
+        std::optional<std::string> find_cached_isolation_user(_In_ const usbip::device_location &loc) const;
+        std::string resolve_isolation_user(
+                _In_ const usbip::device_config &dc,
+                _In_opt_ const std::vector<usbip::imported_device> *imported,
+                _In_opt_ const std::set<usbip::device_config> *persistent) const;
+
+        std::expected<std::vector<usbip::device_config>, DWORD> collect_persistent_devices(
+                _In_ HANDLE vhci,
+                _In_ const std::set<usbip::device_config> &existing,
+                _Inout_ std::optional<std::string> &caller_sid);
+
+        DWORD commit_persistent_devices(
+                _In_ HANDLE vhci,
+                _In_ const std::vector<usbip::device_config> &persistent,
+                _Inout_ std::optional<std::string> &caller_sid);
 
         wxTreeListItem find_or_add_server(_In_ const wxString &url);
 

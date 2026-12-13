@@ -120,7 +120,7 @@ void App::delete_appearance()
 }
 
 /*
- * wxEVT_CLOSE_WINDOW will not be sent to MainFrame, but m_read_thread must be joined.
+ * wxEVT_CLOSE_WINDOW will not be sent to MainFrame, but worker threads must be joined.
  * @see MainFrame::on_close
  */
 void App::on_end_session(_In_ wxCloseEvent&)
