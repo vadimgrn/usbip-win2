@@ -134,8 +134,15 @@ jobs:
       - name: Collect artifacts
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          New-Item -ItemType Directory -Path dist\tools -Force | Out-Null
           Copy-Item x64\Release\* dist -Recurse -Force -ErrorAction SilentlyContinue
+          foreach ($t in 'tracelog.exe','tracefmt.exe','tracepdb.exe','traceprt.dll') {
+            $f = Get-ChildItem C:\ewdk -Recurse -Filter $t -ErrorAction SilentlyContinue |
+                 Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1
+            if (-not $f) { $f = Get-ChildItem C:\ewdk -Recurse -Filter $t -ErrorAction SilentlyContinue | Select-Object -First 1 }
+            if ($f) { Copy-Item $f.FullName dist\tools -Force; Write-Host "tool: $($f.FullName)" }
+          }
+          Get-ChildItem x64 -Recurse -Filter *.tmf -ErrorAction SilentlyContinue | Copy-Item -Destination dist\tools -Force -ErrorAction SilentlyContinue
           Get-ChildItem dist | Select-Object Name,Length
 
       - name: Upload artifact
