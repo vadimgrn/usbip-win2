@@ -50,8 +50,10 @@ jobs:
           if (-not (Test-Path (Join-Path $vct 'Microsoft.Cpp.Default.props'))) { throw "VCTargets dir wrong: $vct" }
           $msvcDir = Get-ChildItem (Join-Path $vsdir 'VC\Tools\MSVC') -Directory | Select-Object -Last 1
           if (-not $msvcDir) { throw "MSVC toolset dir not found" }
-          $sdk = 'C:\ewdk\Program Files (x86)\Windows Kits\10'
-          if (-not (Test-Path $sdk)) { Get-ChildItem 'C:\ewdk\Program Files (x86)' -ErrorAction SilentlyContinue; throw "Windows Kits dir not found in EWDK" }
+          $kits = Get-ChildItem C:\ewdk -Directory -Recurse -Depth 4 -Filter 'Windows Kits' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $kits) { Get-ChildItem C:\ewdk -Directory -Recurse -Depth 3 -ErrorAction SilentlyContinue | Select-Object FullName; throw "Windows Kits dir not found in EWDK" }
+          $sdk = Join-Path $kits.FullName '10'
+          if (-not (Test-Path (Join-Path $sdk 'Include'))) { Get-ChildItem $kits.FullName; throw "SDK Include dir not found under $sdk" }
           $sdkVer = (Get-ChildItem (Join-Path $sdk 'Include') -Directory | Select-Object -Last 1).Name
           "MSBUILD=$msb" | Out-File -FilePath $env:GITHUB_ENV -Append
           "VCTARGETS=$vct" | Out-File -FilePath $env:GITHUB_ENV -Append
