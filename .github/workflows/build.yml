@@ -60,10 +60,32 @@ jobs:
           set "VCTargetsPath=%VCTARGETS%"
           set "VSINSTALLDIR=%VSDIR%"
           set "VCINSTALLDIR=%VSDIR%\VC"
-          "%MSBUILD%" -restore -p:RestorePackagesConfig=true -p:SolutionDir="%GITHUB_WORKSPACE%\" drivers\package\package.vcxproj -p:Configuration=Release -p:Platform=x64 -m -v:m -flp:"LogFile=build.log;verbosity=normal"
+          set "SolutionDir=%GITHUB_WORKSPACE%\"
+          "%MSBUILD%" -restore -p:RestorePackagesConfig=true -p:Configuration=Release -p:Platform=x64 -m -v:m drivers\package\package.vcxproj -flp:"LogFile=build.log;verbosity=normal"
           set MSB_ERR=%ERRORLEVEL%
           type build.log
           exit /b %MSB_ERR%
+
+      - name: Generate signing cert and sign drivers
+        shell: pwsh
+        run: |
+          $pwd = ConvertTo-SecureString -String 'usbip' -Force -AsPlainText
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=USBip-CI' `
+            -KeyExportPolicy Exportable -KeySpec Signature -KeyLength 2048 `
+            -NotAfter (Get-Date).AddYears(3) -CertStoreLocation Cert:\CurrentUser\My
+          Export-PfxCertificate -Cert $cert -FilePath sign.pfx -Password $pwd | Out-Null
+          Export-Certificate -Cert $cert -FilePath usbip-ci.cer | Out-Null
+          $signtool = Get-ChildItem "C:\ewdk\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -like "*\x64\*" } | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) {
+            $signtool = Get-ChildItem "C:\ewdk" -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $signtool) { throw "signtool.exe not found in EWDK" }
+          Write-Host "signtool: $signtool"
+          & $signtool sign /f sign.pfx /p usbip /fd sha256 (Get-ChildItem x64\Release\*.sys).FullName
+          & $signtool sign /f sign.pfx /p usbip /fd sha256 (Get-ChildItem x64\Release\*.cat).FullName
+          & $signtool verify /pa (Get-ChildItem x64\Release\*.sys).FullName
+          Copy-Item sign.pfx, usbip-ci.cer dist -Force
 
       - name: Collect artifacts
         shell: pwsh
