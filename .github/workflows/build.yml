@@ -18,16 +18,25 @@ jobs:
         run: |
           curl.exe -L -o EWDK.iso "https://go.microsoft.com/fwlink/?linkid=2335681"
           7z x -y EWDK.iso -oC:\ewdk > $null
-          Get-ChildItem C:\ewdk | Select-Object -First 20 -ExpandProperty Name
+          Get-ChildItem C:\ewdk | Select-Object -ExpandProperty Name
+
+      - name: Locate MSBuild in EWDK
+        shell: pwsh
+        run: |
+          $msb = Get-ChildItem "C:\ewdk\Program Files\Microsoft Visual Studio" -Recurse -Filter MSBuild.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -like "*\MSBuild\Current\Bin\MSBuild.exe" } |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $msb) { Get-ChildItem C:\ewdk -Directory; throw "MSBuild.exe not found in EWDK" }
+          "MSBUILD=$msb" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "MSBuild found: $msb"
 
       - name: Build driver projects (Release x64)
         shell: cmd
         run: |
           cd /d C:\ewdk
           call LaunchBuildEnv.cmd
-          call SetupVSEnv
           cd /d %GITHUB_WORKSPACE%
-          msbuild -restore -p:RestorePackagesConfig=true -p:SolutionDir="%GITHUB_WORKSPACE%\" drivers\package\package.vcxproj -p:Configuration=Release -p:Platform=x64 -m -v:m -flp:"LogFile=build.log;verbosity=normal"
+          "%MSBUILD%" -restore -p:RestorePackagesConfig=true -p:SolutionDir="%GITHUB_WORKSPACE%\" drivers\package\package.vcxproj -p:Configuration=Release -p:Platform=x64 -m -v:m -flp:"LogFile=build.log;verbosity=normal"
           set MSB_ERR=%ERRORLEVEL%
           type build.log
           exit /b %MSB_ERR%
