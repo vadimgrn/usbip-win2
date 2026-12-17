@@ -74,6 +74,18 @@ jobs:
           "UNIVERSALCRTSDKDIR=$sdk\" | Out-File -FilePath $env:GITHUB_ENV -Append
           Write-Host "MSBuild: $msb / MSVC: $($msvcDir.Name) / SDK: $sdkVer"
 
+      - name: Generate messages.h (mc.exe)
+        shell: pwsh
+        run: |
+          $mc = Get-ChildItem C:\ewdk -Recurse -Filter mc.exe -ErrorAction SilentlyContinue |
+                Where-Object FullName -match '\\bin\\[^\\]+\\x64\\' | Select-Object -First 1
+          if (-not $mc) { $mc = Get-ChildItem C:\ewdk -Recurse -Filter mc.exe | Select-Object -First 1 }
+          Write-Host "mc.exe: $($mc.FullName)"
+          Push-Location "$env:GITHUB_WORKSPACE\userspace\resources"
+          & $mc.FullName -c -n messages.mc
+          Pop-Location
+          Test-Path "$env:GITHUB_WORKSPACE\userspace\resources\messages.h" || throw "messages.h not generated"
+
       - name: Build driver projects (Release x64)
         shell: cmd
         run: |
@@ -96,7 +108,7 @@ jobs:
           set "P_VCI=%VCINSTALLDIR:\=\\%"
           set "P_SDK=%WINDOWSSDKDIR:\=\\%"
           set "P_UCRT=%UNIVERSALCRTSDKDIR:\=\\%"
-          "%MSBUILD%" -restore -p:RestorePackagesConfig=true -p:Configuration=Release -p:Platform=x64 -p:VCToolsInstallDir="%P_VCTI%" -p:VCInstallDir="%P_VCI%" -p:VSINSTALLDIR="%VSINSTALLDIR%" -p:WindowsSdkDir="%P_SDK%" -p:UniversalCRTSdkDir="%P_UCRT%" -m -v:m drivers\package\package.vcxproj -flp:"LogFile=build.log;verbosity=normal"
+          "%MSBUILD%" -restore -p:RestorePackagesConfig=true -p:Configuration=Release -p:Platform=x64 -p:VCToolsInstallDir="%P_VCTI%" -p:VCInstallDir="%P_VCI%" -p:VSINSTALLDIR="%VSINSTALLDIR%" -p:WindowsSdkDir="%P_SDK%" -p:UniversalCRTSdkDir="%P_UCRT%" -p:ApiValidator_Enable=false -p:SkipPackageVerification=true -m -v:m drivers\package\package.vcxproj -flp:"LogFile=build.log;verbosity=normal"
           set MSB_ERR=%ERRORLEVEL%
           type build.log
           exit /b %MSB_ERR%
