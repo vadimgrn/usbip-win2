@@ -36,6 +36,13 @@ jobs:
           }
           Get-ChildItem C:\ewdk | Select-Object -ExpandProperty Name
 
+      - name: Save EWDK cache
+        if: steps.ewdkcache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: C:\ewdk
+          key: ewdk-26100.6584-v1
+
       - name: Locate MSBuild in EWDK
         shell: pwsh
         run: |
@@ -54,7 +61,7 @@ jobs:
           if (-not $kits) { Get-ChildItem C:\ewdk -Directory -Recurse -Depth 3 -ErrorAction SilentlyContinue | Select-Object FullName; throw "Windows Kits dir not found in EWDK" }
           $sdk = Join-Path $kits.FullName '10'
           if (-not (Test-Path (Join-Path $sdk 'Include'))) { Get-ChildItem $kits.FullName; throw "SDK Include dir not found under $sdk" }
-          $sdkVer = (Get-ChildItem (Join-Path $sdk 'Include') -Directory | Select-Object -Last 1).Name
+          $sdkVer = (Get-ChildItem (Join-Path $sdk 'Include') -Directory | Where-Object { $_.Name -like '10.*' } | Sort-Object Name | Select-Object -Last 1).Name
           "MSBUILD=$msb" | Out-File -FilePath $env:GITHUB_ENV -Append
           "VCTARGETS=$vct" | Out-File -FilePath $env:GITHUB_ENV -Append
           "VSINSTALLDIR=$vsdir" | Out-File -FilePath $env:GITHUB_ENV -Append
@@ -71,8 +78,25 @@ jobs:
         shell: cmd
         run: |
           set "VCTargetsPath=%VCTARGETS%"
+          set "WindowsSDKVersion=%WINDOWSSDKVERSION%"
+          set "VCToolsVersion=%VCTOOLSVERSION%"
+          set "UCRTVersion=%UCRTVERSION%"
           set "SolutionDir=%GITHUB_WORKSPACE%\"
-          "%MSBUILD%" -restore -p:RestorePackagesConfig=true -p:Configuration=Release -p:Platform=x64 -m -v:m drivers\package\package.vcxproj -flp:"LogFile=build.log;verbosity=normal"
+          echo === ENV DIAG ===
+          echo VCTARGETS=%VCTARGETS%
+          echo VSINSTALLDIR=%VSINSTALLDIR%
+          echo VCINSTALLDIR=%VCINSTALLDIR%
+          echo VCTOOLSINSTALLDIR=%VCTOOLSINSTALLDIR%
+          echo WINDOWSSDKDIR=%WINDOWSSDKDIR%
+          echo WINDOWSSDKVERSION=%WINDOWSSDKVERSION%
+          dir /b "%MSBUILD_DIR%\*.rsp" 2>nul
+          type "%MSBUILD_DIR%\MSBuild.rsp" 2>nul
+          rem Double backslashes so MSBuild's CRT argv parser keeps them (and keeps the closing quote)
+          set "P_VCTI=%VCTOOLSINSTALLDIR:\=\\%"
+          set "P_VCI=%VCINSTALLDIR:\=\\%"
+          set "P_SDK=%WINDOWSSDKDIR:\=\\%"
+          set "P_UCRT=%UNIVERSALCRTSDKDIR:\=\\%"
+          "%MSBUILD%" -restore -p:RestorePackagesConfig=true -p:Configuration=Release -p:Platform=x64 -p:VCToolsInstallDir="%P_VCTI%" -p:VCInstallDir="%P_VCI%" -p:VSINSTALLDIR="%VSINSTALLDIR%" -p:WindowsSdkDir="%P_SDK%" -p:UniversalCRTSdkDir="%P_UCRT%" -m -v:m drivers\package\package.vcxproj -flp:"LogFile=build.log;verbosity=normal"
           set MSB_ERR=%ERRORLEVEL%
           type build.log
           exit /b %MSB_ERR%
