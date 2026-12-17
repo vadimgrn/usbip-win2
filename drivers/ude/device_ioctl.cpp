@@ -316,6 +316,17 @@ auto control_transfer(
                 return fill_usb_device_serial(request, r, dev.ext().config(), buf_len);
         }
 
+        if (get_device_string_descr(pkt) == 0xEE) { // MS OS String descriptor
+                // Some devices (e.g. Kyocera MA2000w) neither reply nor stall this request,
+                // so a cmd_submit is sent to the server and ret_submit never arrives,
+                // hanging enumeration forever. Reply locally with a stall (what real
+                // devices do if MS OS descriptors are unsupported); usbhub falls back.
+                TraceUrb("req %04x -> MS OS String descriptor, completed locally with USBD_STATUS_STALL_PID",
+                        ptr04x(request));
+                r.Hdr.Status = USBD_STATUS_STALL_PID;
+                return STATUS_SUCCESS; // complete locally, no network transfer
+        }
+
         wsk_context_ptr ctx(&dev, request);
         if (!ctx) {
                 return STATUS_INSUFFICIENT_RESOURCES;
