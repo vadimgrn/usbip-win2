@@ -128,6 +128,7 @@ jobs:
           Write-Host "signtool: $signtool"
           # .sys/.cat are already signed by the build's TestSign targets; re-sign .sys with our CI cert
           & $signtool sign /f sign.pfx /p usbip /fd sha256 (Get-ChildItem x64\Release\*.sys).FullName
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
           Copy-Item sign.pfx, usbip-ci.cer dist -Force
 
       - name: Collect artifacts
