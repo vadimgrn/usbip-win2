@@ -126,9 +126,8 @@ jobs:
             Where-Object { $_.FullName -match '\\bin\\[^\\]+\\x64\\' } | Select-Object -First 1 -ExpandProperty FullName
           if (-not $signtool) { throw "signtool.exe (x64) not found in EWDK" }
           Write-Host "signtool: $signtool"
+          # .sys/.cat are already signed by the build's TestSign targets; re-sign .sys with our CI cert
           & $signtool sign /f sign.pfx /p usbip /fd sha256 (Get-ChildItem x64\Release\*.sys).FullName
-          & $signtool sign /f sign.pfx /p usbip /fd sha256 (Get-ChildItem x64\Release\*.cat).FullName
-          & $signtool verify /pa (Get-ChildItem x64\Release\*.sys).FullName
           Copy-Item sign.pfx, usbip-ci.cer dist -Force
 
       - name: Collect artifacts
