@@ -48,18 +48,27 @@ jobs:
           $vsdir  = Split-Path $msbDir                                    # ...\BuildTools
           $vct    = Join-Path $msbDir 'Microsoft\VC\v170\'                # ...\BuildTools\MSBuild\Microsoft\VC\v170\
           if (-not (Test-Path (Join-Path $vct 'Microsoft.Cpp.Default.props'))) { throw "VCTargets dir wrong: $vct" }
+          $msvcDir = Get-ChildItem (Join-Path $vsdir 'VC\Tools\MSVC') -Directory | Select-Object -Last 1
+          if (-not $msvcDir) { throw "MSVC toolset dir not found" }
+          $sdk = 'C:\ewdk\Program Files (x86)\Windows Kits\10'
+          if (-not (Test-Path $sdk)) { Get-ChildItem 'C:\ewdk\Program Files (x86)' -ErrorAction SilentlyContinue; throw "Windows Kits dir not found in EWDK" }
+          $sdkVer = (Get-ChildItem (Join-Path $sdk 'Include') -Directory | Select-Object -Last 1).Name
           "MSBUILD=$msb" | Out-File -FilePath $env:GITHUB_ENV -Append
           "VCTARGETS=$vct" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "VSDIR=$vsdir" | Out-File -FilePath $env:GITHUB_ENV -Append
-          Write-Host "MSBuild: $msb"
-          Write-Host "VCTargets: $vct"
+          "VSINSTALLDIR=$vsdir" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "VCINSTALLDIR=$vsdir\VC\" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "VCTOOLSINSTALLDIR=$($msvcDir.FullName)\" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "VCTOOLSVERSION=$($msvcDir.Name)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "WINDOWSSDKDIR=$sdk\" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "WINDOWSSDKVERSION=$sdkVer\" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "UCRTVERSION=$sdkVer" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "UNIVERSALCRTSDKDIR=$sdk\" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "MSBuild: $msb / MSVC: $($msvcDir.Name) / SDK: $sdkVer"
 
       - name: Build driver projects (Release x64)
         shell: cmd
         run: |
           set "VCTargetsPath=%VCTARGETS%"
-          set "VSINSTALLDIR=%VSDIR%"
-          set "VCINSTALLDIR=%VSDIR%\VC"
           set "SolutionDir=%GITHUB_WORKSPACE%\"
           "%MSBUILD%" -restore -p:RestorePackagesConfig=true -p:Configuration=Release -p:Platform=x64 -m -v:m drivers\package\package.vcxproj -flp:"LogFile=build.log;verbosity=normal"
           set MSB_ERR=%ERRORLEVEL%
