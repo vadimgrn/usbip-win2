@@ -185,6 +185,12 @@
   <ItemGroup>
     <Inf Include="usbip2_filter.inf" />
   </ItemGroup>
+  <ItemDefinitionGroup>
+    <Inf>
+      <SpecifyDriverVerDirectiveVersion>true</SpecifyDriverVerDirectiveVersion>
+      <TimeStamp>13.0.0.999</TimeStamp>
+    </Inf>
+  </ItemDefinitionGroup>
   <ItemGroup>
     <FilesToPackage Include="$(TargetPath)" />
   </ItemGroup>

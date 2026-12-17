@@ -75,6 +75,12 @@
   <ItemGroup>
     <Inf Include="usbip2_ude.inf" />
   </ItemGroup>
+  <ItemDefinitionGroup>
+    <Inf>
+      <SpecifyDriverVerDirectiveVersion>true</SpecifyDriverVerDirectiveVersion>
+      <TimeStamp>13.0.0.999</TimeStamp>
+    </Inf>
+  </ItemDefinitionGroup>
   <PropertyGroup Label="Globals">
     <ProjectGuid>{3A3812CE-3370-4B5F-829D-43433267B154}</ProjectGuid>
     <TemplateGuid>{8c0e3d8b-df43-455b-815a-4a0e72973bc6}</TemplateGuid>
