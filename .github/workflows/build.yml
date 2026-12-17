@@ -122,12 +122,9 @@ jobs:
             -NotAfter (Get-Date).AddYears(3) -CertStoreLocation Cert:\CurrentUser\My
           Export-PfxCertificate -Cert $cert -FilePath sign.pfx -Password $pwd | Out-Null
           Export-Certificate -Cert $cert -FilePath usbip-ci.cer | Out-Null
-          $signtool = Get-ChildItem "C:\ewdk\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -like "*\x64\*" } | Select-Object -First 1 -ExpandProperty FullName
-          if (-not $signtool) {
-            $signtool = Get-ChildItem "C:\ewdk" -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
-          }
-          if (-not $signtool) { throw "signtool.exe not found in EWDK" }
+          $signtool = Get-ChildItem "C:\ewdk" -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\bin\\[^\\]+\\x64\\' } | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) { throw "signtool.exe (x64) not found in EWDK" }
           Write-Host "signtool: $signtool"
           & $signtool sign /f sign.pfx /p usbip /fd sha256 (Get-ChildItem x64\Release\*.sys).FullName
           & $signtool sign /f sign.pfx /p usbip /fd sha256 (Get-ChildItem x64\Release\*.cat).FullName
