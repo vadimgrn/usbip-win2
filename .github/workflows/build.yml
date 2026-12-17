@@ -14,10 +14,26 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Cache EWDK
+        uses: actions/cache@v4
+        id: ewdkcache
+        with:
+          path: C:\ewdk
+          key: ewdk-26100.6584-v1
+
       - name: Download and extract EWDK 26100.6584
+        if: steps.ewdkcache.outputs.cache-hit != 'true'
         run: |
           curl.exe -L -o EWDK.iso "https://go.microsoft.com/fwlink/?linkid=2335681"
           7z x -y EWDK.iso -oC:\ewdk > $null
+
+      - name: Verify EWDK extracted
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\ewdk\LaunchBuildEnv.cmd")) {
+            Get-ChildItem C:\ewdk -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
+            throw "EWDK not present (cache miss with failed extract?)"
+          }
           Get-ChildItem C:\ewdk | Select-Object -ExpandProperty Name
 
       - name: Locate MSBuild in EWDK
@@ -27,15 +43,23 @@ jobs:
             Where-Object { $_.FullName -like "*\MSBuild\Current\Bin\MSBuild.exe" } |
             Select-Object -First 1 -ExpandProperty FullName
           if (-not $msb) { Get-ChildItem C:\ewdk -Directory; throw "MSBuild.exe not found in EWDK" }
+          $bin    = Split-Path $msb                                       # ...\BuildTools\MSBuild\Current\Bin
+          $msbDir = Split-Path (Split-Path $bin)                          # ...\BuildTools\MSBuild
+          $vsdir  = Split-Path $msbDir                                    # ...\BuildTools
+          $vct    = Join-Path $msbDir 'Microsoft\VC\v170\'                # ...\BuildTools\MSBuild\Microsoft\VC\v170\
+          if (-not (Test-Path (Join-Path $vct 'Microsoft.Cpp.Default.props'))) { throw "VCTargets dir wrong: $vct" }
           "MSBUILD=$msb" | Out-File -FilePath $env:GITHUB_ENV -Append
-          Write-Host "MSBuild found: $msb"
+          "VCTARGETS=$vct" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "VSDIR=$vsdir" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "MSBuild: $msb"
+          Write-Host "VCTargets: $vct"
 
       - name: Build driver projects (Release x64)
         shell: cmd
         run: |
-          cd /d C:\ewdk
-          call LaunchBuildEnv.cmd
-          cd /d %GITHUB_WORKSPACE%
+          set "VCTargetsPath=%VCTARGETS%"
+          set "VSINSTALLDIR=%VSDIR%"
+          set "VCINSTALLDIR=%VSDIR%\VC"
           "%MSBUILD%" -restore -p:RestorePackagesConfig=true -p:SolutionDir="%GITHUB_WORKSPACE%\" drivers\package\package.vcxproj -p:Configuration=Release -p:Platform=x64 -m -v:m -flp:"LogFile=build.log;verbosity=normal"
           set MSB_ERR=%ERRORLEVEL%
           type build.log
