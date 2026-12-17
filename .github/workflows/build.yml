@@ -1,0 +1,47 @@
+name: Build drivers
+
+on:
+  push:
+    branches: [ "ci-build" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download and extract EWDK 26100.6584
+        run: |
+          curl.exe -L -o EWDK.iso "https://go.microsoft.com/fwlink/?linkid=2335681"
+          7z x -y EWDK.iso -oC:\ewdk > $null
+          Get-ChildItem C:\ewdk | Select-Object -First 20 -ExpandProperty Name
+
+      - name: Build driver projects (Release x64)
+        shell: cmd
+        run: |
+          cd /d C:\ewdk
+          call LaunchBuildEnv.cmd
+          call SetupVSEnv
+          cd /d %GITHUB_WORKSPACE%
+          msbuild -restore -p:RestorePackagesConfig=true -p:SolutionDir="%GITHUB_WORKSPACE%\" drivers\package\package.vcxproj -p:Configuration=Release -p:Platform=x64 -m -v:m -flp:"LogFile=build.log;verbosity=normal"
+          set MSB_ERR=%ERRORLEVEL%
+          type build.log
+          exit /b %MSB_ERR%
+
+      - name: Collect artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item x64\Release\* dist -Recurse -Force -ErrorAction SilentlyContinue
+          Get-ChildItem dist | Select-Object Name,Length
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: usbip2-drivers-x64
+          path: dist/
+          if-no-files-found: error
