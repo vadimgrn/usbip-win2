@@ -381,6 +381,48 @@ WDFREQUEST usbip::device::find_sent_request(_Inout_ device_ctx &dev, _In_ seqnum
 }
 
 /*
+ * @see request_list.h, claim_sent_request
+ */
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+bool usbip::device::claim_sent_request(_Inout_ device_ctx &dev, _In_ WDFREQUEST request)
+{
+        auto &req = *get_request_ctx(request);
+        bool claimed{};
+
+        {
+                wdf::spinlock lck(dev.requests_lock);
+
+                if (req.terminal || req.response_in_progress) {
+                        // a response or cancellation already owns the request
+                } else {
+                        remove_from_sent_list_locked(req);
+
+                        if (req.cancelable) {
+                                auto status = WdfRequestUnmarkCancelable(request);
+                                req.cancelable = false;
+                                --dev.cancelable_requests;
+
+                                if (status == STATUS_CANCELLED) {
+                                        request = WDF_NO_HANDLE; // the cancel routine has been invoked
+                                } else {
+                                        NT_ASSERT(status == STATUS_SUCCESS);
+                                }
+                        }
+
+                        if (request) {
+                                NT_ASSERT(!req.response_in_progress);
+                                req.response_in_progress = true;
+                                check_request_locked(req);
+                                claimed = true;
+                        }
+                }
+        }
+
+        return claimed;
+}
+
+/*
  * Publish a terminal request/response state. The device completion DPC performs
  * the actual UDE completion after both response processing and WskSend are done.
  * @see Write a UDE client driver
@@ -397,6 +439,11 @@ void usbip::device::enqueue_for_completion(_In_ WDFREQUEST request, _In_ NTSTATU
 
         {
                 wdf::spinlock lck(dev.requests_lock);
+
+                if (request == dev.timeout_request) { // @see device_ioctl.cpp, arm_control_transfer_timeout
+                        dev.timeout_request = WDF_NO_HANDLE;
+                        KeCancelTimer(&dev.timeout_timer);
+                }
 
                 if (req.response_in_progress) {
                         req.response_in_progress = false;

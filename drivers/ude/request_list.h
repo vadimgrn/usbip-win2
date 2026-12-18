@@ -41,6 +41,16 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 WDFREQUEST find_sent_request(_Inout_ device_ctx &dev, _In_ seqnum_t seqnum);
 
+/*
+ * Claim a known request that is waiting for USBIP_RET_SUBMIT, the same way
+ * find_sent_request claims a request by seqnum. Used by the control transfer
+ * timeout DPC; the caller must complete the returned request with the status
+ * it wants the URB to have. @return true if the request has been claimed.
+ */
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+bool claim_sent_request(_Inout_ device_ctx &dev, _In_ WDFREQUEST request);
+
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 void enqueue_for_completion(_In_ WDFREQUEST request, _In_ NTSTATUS status);

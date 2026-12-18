@@ -331,6 +331,10 @@ auto control_transfer(
         static_assert(sizeof(ctx->hdr.cmd_submit.setup) == sizeof(pkt));
         RtlCopyMemory(ctx->hdr.cmd_submit.setup, &pkt, sizeof(pkt));
 
+        if (urb.UrbHeader.Function == URB_FUNCTION_CONTROL_TRANSFER_EX && r.Timeout) {
+                device::arm_control_transfer_timeout(dev, request, r.Timeout);
+        }
+
         return send(endpoint, ctx, dev, true, &urb);
 }
 
@@ -531,6 +535,99 @@ auto send_ep0_out(
 } // namespace
 
 
+/*
+ * The timer DPC for a control transfer deadline. The request is claimed the
+ * same way a USBIP_RET_SUBMIT response claims it and is then completed with
+ * USBD_STATUS_TIMEOUT (what a real host controller reports for an aborted
+ * transfer); USBIP_CMD_UNLINK is sent to the server. Late responses and
+ * RET_UNLINK are ignored because the request is no longer in the sent list.
+ * @see device_ioctl.h for why the deadline is enforced locally
+ */
+_Function_class_(EVT_WDF_DPC)
+_IRQL_requires_same_
+_IRQL_requires_(DISPATCH_LEVEL)
+void NTAPI usbip::device::control_transfer_timeout_dpc(_In_ WDFDPC dpc)
+{
+        auto device = static_cast<UDECXUSBDEVICE>(WdfDpcGetParentObject(dpc));
+        auto &dev = *get_device_ctx(device);
+
+        WDFREQUEST request;
+
+        {
+                wdf::spinlock lck(dev.requests_lock);
+
+                request = dev.timeout_request;
+                dev.timeout_request = WDF_NO_HANDLE;
+        }
+
+        if (request && device::claim_sent_request(dev, request)) {
+                get_urb(request).UrbHeader.Status = USBD_STATUS_TIMEOUT;
+                TraceUrb("req %04x -> control transfer timed out, completed with USBD_STATUS_TIMEOUT",
+                         ptr04x(request));
+                device::send_cmd_unlink_and_complete(device, request, STATUS_SUCCESS);
+        }
+}
+
+/*
+ * One control transfer with a deadline is enforced at a time per device; the
+ * default control pipe is the only one that carries such transfers and they are
+ * serialized by the USB hub driver. If another one arrives meanwhile, it runs
+ * without a timeout (as before this change). The timer is armed under
+ * requests_lock so that arming and completion cannot interleave.
+ * @see enqueue_for_completion for where the timer is cancelled
+ */
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void usbip::device::arm_control_transfer_timeout(_Inout_ device_ctx &dev, _In_ WDFREQUEST request, _In_ ULONG timeout_ms)
+{
+        wdf::spinlock lck(dev.requests_lock);
+
+        if (dev.timeout_request) {
+                TraceDbg("req %04x -> timeout already armed for req %04x, runs without a timeout",
+                         ptr04x(request), ptr04x(dev.timeout_request));
+                return;
+        }
+
+        auto &req = *get_request_ctx(request);
+        if (req.terminal || req.response_in_progress) {
+                TraceDbg("req %04x -> completed before the timeout was armed", ptr04x(request));
+                return;
+        }
+
+        dev.timeout_request = request;
+        LARGE_INTEGER due{.QuadPart = -10000LL * timeout_ms}; // relative, 100ns units
+        KeSetTimer(&dev.timeout_timer, due, WdfDpcWdmGetDpc(dev.timeout_dpc));
+}
+
+/*
+ * @see control_transfer_timeout_dpc
+ */
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED NTSTATUS usbip::device::create_timeout_dpc(_In_ UDECXUSBDEVICE device, _Inout_ device_ctx &dev)
+{
+        PAGED_CODE();
+
+        KeInitializeTimer(&dev.timeout_timer);
+        dev.timeout_request = WDF_NO_HANDLE;
+
+        WDF_DPC_CONFIG cfg;
+        WDF_DPC_CONFIG_INIT(&cfg, control_transfer_timeout_dpc);
+        cfg.AutomaticSerialization = false;
+
+        WDF_OBJECT_ATTRIBUTES attr;
+        WDF_OBJECT_ATTRIBUTES_INIT(&attr);
+        attr.ParentObject = device;
+
+        auto st = WdfDpcCreate(&cfg, &attr, &dev.timeout_dpc);
+        if (NT_ERROR(st)) {
+                Trace(TRACE_LEVEL_ERROR, "WdfDpcCreate %!STATUS!", st);
+        }
+        return st;
+}
+
+/*
+  * There is a race condition between IRP cancelation and RET_SUBMIT.
  /*
   * There is a race condition between IRP cancelation and RET_SUBMIT.
   * Sequence of events:

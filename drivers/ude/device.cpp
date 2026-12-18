@@ -65,6 +65,9 @@ PAGED void device_cleanup(_In_ WDFOBJECT Object)
         Trace(TRACE_LEVEL_INFORMATION, "dev %04x, cancelable(%I64u) / sent(%I64d) requests",
                 ptr04x(device), dev.cancelable_requests, dev.sent_requests);
 
+        KeCancelTimer(&dev.timeout_timer);
+        WdfDpcCancel(dev.timeout_dpc, true); // wait for the DPC, it may touch the device context
+
         if (auto &h = dev.ctx_ext) { // the parent is vhci controller
                 NT_VERIFY(!device::detach(device, false)); // receive thread never calls EVT_WDF_DEVICE_CONTEXT_CLEANUP
                 WdfObjectDelete(h);
@@ -549,7 +552,12 @@ PAGED auto init_device(_In_ UDECXUSBDEVICE device, _Inout_ device_ctx &dev)
                 }
         }
 
-        return device::create_request_completion_dpc(device, dev);
+        auto st = device::create_request_completion_dpc(device, dev);
+        if (NT_ERROR(st)) {
+                return st;
+        }
+
+        return device::create_timeout_dpc(device, dev);
 }
 
 _IRQL_requires_same_
