@@ -154,6 +154,11 @@ struct device_ctx
         LIST_ENTRY request_completions; // protected by requests_lock
         WDFDPC request_completion_dpc;
 
+        // control transfer deadline enforcement, @see device_ioctl.cpp, arm_control_transfer_timeout
+        KTIMER timeout_timer;
+        WDFDPC timeout_dpc;
+        WDFREQUEST timeout_request; // the request the timer is armed for, null if idle
+
         // statistics
         LONG64 sent_requests; // were sent successfully
         UINT64 cancelable_requests; // marked as
