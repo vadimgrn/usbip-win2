@@ -36,7 +36,7 @@ using namespace libdrv;
  */
 _Function_class_(EVT_WDF_DEVICE_CONTEXT_CLEANUP)
 _IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
+_IRQL_requires_(PASSIVE_LEVEL)
 PAGED void vhci_cleanup(_In_ WDFOBJECT object)
 {
         PAGED_CODE();
@@ -574,6 +574,23 @@ PAGED NTSTATUS vhci_self_managed_io_init(_In_ WDFDEVICE vhci)
         return STATUS_SUCCESS;
 }
 
+_Function_class_(EVT_WDF_DEVICE_SELF_MANAGED_IO_CLEANUP)
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED void vhci_self_managed_io_cleanup(_In_ WDFDEVICE vhci)
+{
+        PAGED_CODE();
+        TraceDbg("%04x", ptr04x(vhci));
+
+        auto &ctx = *get_vhci_ctx(vhci);
+        set_flag(ctx.removing);
+
+        session::stop_volume_notification(vhci);
+        stop_attach_attempts(ctx);
+
+        vhci::detach_all_devices(vhci, false);
+}
+
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED auto create_collection(_Out_ WDFCOLLECTION &result, _In_ WDFOBJECT parent)
@@ -674,6 +691,7 @@ PAGED auto initialize(_Inout_ WDFDEVICE_INIT *init)
                 cb.EvtDeviceD0Entry = vhci_d0_entry;
                 cb.EvtDeviceQueryRemove = vhci_query_remove;
                 cb.EvtDeviceSelfManagedIoInit = vhci_self_managed_io_init;
+                cb.EvtDeviceSelfManagedIoCleanup = vhci_self_managed_io_cleanup;
 
                 WdfDeviceInitSetPnpPowerEventCallbacks(init, &cb);
         }
@@ -848,6 +866,14 @@ auto get_port_range(_In_ const vhci_ctx &vhci, _In_ usb_device_speed speed)
         return r;
 }
 
+_Function_class_(EVT_WDF_OBJECT_CONTEXT_DESTROY)
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void device_state_destroy(_In_ WDFOBJECT obj)
+{
+        TraceDbg("%04x", ptr04x(obj));
+}
+
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED auto make_device_state(
@@ -857,7 +883,7 @@ PAGED auto make_device_state(
 
         WDF_OBJECT_ATTRIBUTES attr;
         WDF_OBJECT_ATTRIBUTES_INIT(&attr);
-        attr.EvtDestroyCallback = [] (auto p) { TraceDbg("destroy %04x", ptr04x(p)); };
+        attr.EvtDestroyCallback = device_state_destroy; // for debugging of device_state lifetime
         attr.ParentObject = parent;
 
         WDFMEMORY mem{};

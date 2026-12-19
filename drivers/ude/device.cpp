@@ -53,21 +53,21 @@ constexpr auto to_udex_speed(_Out_ UDECX_USB_DEVICE_SPEED &result, usb_device_sp
         return STATUS_SUCCESS;
 }
 
-_Function_class_(EVT_WDF_DEVICE_CONTEXT_CLEANUP)
+/*
+ * Not PAGED: EvtCleanupCallback on a UDECXUSBDEVICE can be invoked at DISPATCH_LEVEL.
+ * Remaining devices are detached beforehand in vhci_self_managed_io_cleanup (PASSIVE_LEVEL).
+ */
+_Function_class_(EVT_WDF_OBJECT_CONTEXT_CLEANUP)
 _IRQL_requires_same_
-_IRQL_requires_(PASSIVE_LEVEL)
-PAGED void device_cleanup(_In_ WDFOBJECT Object)
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void device_cleanup(_In_ WDFOBJECT object)
 {
-        PAGED_CODE();
-
-        auto device = static_cast<UDECXUSBDEVICE>(Object);
-        auto &dev = *get_device_ctx(device);
+        auto &dev = *get_device_ctx(object); // is a UDECXUSBDEVICE
 
         Trace(TRACE_LEVEL_INFORMATION, "dev %04x, cancelable(%I64u) / sent(%I64d) requests",
-                ptr04x(device), dev.cancelable_requests, dev.sent_requests);
+                ptr04x(object), dev.cancelable_requests, dev.sent_requests);
 
         if (auto &h = dev.ctx_ext) { // the parent is vhci controller
-                NT_VERIFY(!device::detach(device, false)); // receive thread never calls EVT_WDF_DEVICE_CONTEXT_CLEANUP
                 WdfObjectDelete(h);
                 h = WDF_NO_HANDLE;
         }
@@ -292,7 +292,6 @@ PAGED auto create_endpoint_queue(
 
         WDF_OBJECT_ATTRIBUTES attr;
         WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, UDECXUSBENDPOINT);
-        attr.EvtCleanupCallback = [] (auto obj) { TraceDbg("Queue %04x cleanup", ptr04x(obj)); };
 //      attr.SynchronizationScope = WdfSynchronizationScopeQueue; // EvtIoInternalDeviceControl is used only
         attr.ParentObject = endpoint;
 
