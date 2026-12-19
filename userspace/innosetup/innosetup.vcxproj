@@ -25,27 +25,28 @@
     <Keyword>Win32Proj</Keyword>
     <WindowsTargetPlatformVersion />
     <SolutionDir Condition="'$(SolutionDir)' == ''">$(MSBuildProjectDirectory)\..\..\</SolutionDir>
+    <DisableFastUpToDateCheck>true</DisableFastUpToDateCheck>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration">
-    <ConfigurationType>Makefile</ConfigurationType>
+    <ConfigurationType>Utility</ConfigurationType>
     <UseDebugLibraries>true</UseDebugLibraries>
-    <PlatformToolset>v145</PlatformToolset>
+    <PlatformToolset>$(_DefaultMsvcToolset)</PlatformToolset>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|ARM64'" Label="Configuration">
-    <ConfigurationType>Makefile</ConfigurationType>
+    <ConfigurationType>Utility</ConfigurationType>
     <UseDebugLibraries>true</UseDebugLibraries>
-    <PlatformToolset>v145</PlatformToolset>
+    <PlatformToolset>$(_DefaultMsvcToolset)</PlatformToolset>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration">
-    <ConfigurationType>Makefile</ConfigurationType>
+    <ConfigurationType>Utility</ConfigurationType>
     <UseDebugLibraries>false</UseDebugLibraries>
-    <PlatformToolset>v145</PlatformToolset>
+    <PlatformToolset>$(_DefaultMsvcToolset)</PlatformToolset>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'" Label="Configuration">
-    <ConfigurationType>Makefile</ConfigurationType>
+    <ConfigurationType>Utility</ConfigurationType>
     <UseDebugLibraries>false</UseDebugLibraries>
-    <PlatformToolset>v145</PlatformToolset>
+    <PlatformToolset>$(_DefaultMsvcToolset)</PlatformToolset>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <ImportGroup Label="ExtensionSettings">
@@ -65,39 +66,10 @@
     <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
   </ImportGroup>
   <PropertyGroup Label="UserMacros" />
-  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
-    <NMakeBuildCommandLine>"$(InnoSetupCompiler)" /DSolutionDir="$(SolutionDir)" /DPlatform=$(Platform) /DConfiguration=$(Configuration) /DExePath="$(SolutionDir)$(Platform)\$(Configuration)\usbip.exe" /DGuiExePath="$(SolutionDir)$(Platform)\$(Configuration)\wusbip.exe" /DVCToolsRedistInstallDir="$(VCToolsRedistInstallDir)" setup.iss</NMakeBuildCommandLine>
-    <NMakeOutput>
-    </NMakeOutput>
-    <NMakeReBuildCommandLine>"$(InnoSetupCompiler)" /DSolutionDir="$(SolutionDir)" /DPlatform=$(Platform) /DConfiguration=$(Configuration) /DExePath="$(SolutionDir)$(Platform)\$(Configuration)\usbip.exe" /DGuiExePath="$(SolutionDir)$(Platform)\$(Configuration)\wusbip.exe" /DVCToolsRedistInstallDir="$(VCToolsRedistInstallDir)" setup.iss</NMakeReBuildCommandLine>
-    <NMakePreprocessorDefinitions>_DEBUG;$(NMakePreprocessorDefinitions)</NMakePreprocessorDefinitions>
+  <PropertyGroup>
+    <OutDir>$(SolutionDir)$(Platform)\$(Configuration)\</OutDir>
     <IntDir>$(Platform)\$(Configuration)\</IntDir>
-    <NMakeCleanCommandLine>del /F /Q "$(SolutionDir)$(Platform)\$(Configuration)\USBip-*-$(Configuration).exe"</NMakeCleanCommandLine>
-  </PropertyGroup>
-  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|ARM64'">
-    <NMakeBuildCommandLine>"$(InnoSetupCompiler)" /DSolutionDir="$(SolutionDir)" /DPlatform=$(Platform) /DConfiguration=$(Configuration) /DExePath="$(SolutionDir)$(Platform)\$(Configuration)\usbip.exe" /DGuiExePath="$(SolutionDir)$(Platform)\$(Configuration)\wusbip.exe" /DVCToolsRedistInstallDir="$(VCToolsRedistInstallDir)" setup.iss</NMakeBuildCommandLine>
-    <NMakeOutput />
-    <NMakeReBuildCommandLine>"$(InnoSetupCompiler)" /DSolutionDir="$(SolutionDir)" /DPlatform=$(Platform) /DConfiguration=$(Configuration) /DExePath="$(SolutionDir)$(Platform)\$(Configuration)\usbip.exe" /DGuiExePath="$(SolutionDir)$(Platform)\$(Configuration)\wusbip.exe" /DVCToolsRedistInstallDir="$(VCToolsRedistInstallDir)" setup.iss</NMakeReBuildCommandLine>
-    <NMakePreprocessorDefinitions>_DEBUG;$(NMakePreprocessorDefinitions)</NMakePreprocessorDefinitions>
-    <IntDir>$(Platform)\$(Configuration)\</IntDir>
-    <NMakeCleanCommandLine>del /F /Q "$(SolutionDir)$(Platform)\$(Configuration)\USBip-*-$(Configuration).exe"</NMakeCleanCommandLine>
-  </PropertyGroup>
-  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
-    <NMakeBuildCommandLine>"$(InnoSetupCompiler)" /DSolutionDir="$(SolutionDir)" /DPlatform=$(Platform) /DConfiguration=$(Configuration) /DExePath="$(SolutionDir)$(Platform)\$(Configuration)\usbip.exe" /DGuiExePath="$(SolutionDir)$(Platform)\$(Configuration)\wusbip.exe" /DVCToolsRedistInstallDir="$(VCToolsRedistInstallDir)" setup.iss</NMakeBuildCommandLine>
-    <NMakeOutput>
-    </NMakeOutput>
-    <NMakeReBuildCommandLine>"$(InnoSetupCompiler)" /DSolutionDir="$(SolutionDir)" /DPlatform=$(Platform) /DConfiguration=$(Configuration) /DExePath="$(SolutionDir)$(Platform)\$(Configuration)\usbip.exe" /DGuiExePath="$(SolutionDir)$(Platform)\$(Configuration)\wusbip.exe" /DVCToolsRedistInstallDir="$(VCToolsRedistInstallDir)" setup.iss</NMakeReBuildCommandLine>
-    <NMakePreprocessorDefinitions>NDEBUG;$(NMakePreprocessorDefinitions)</NMakePreprocessorDefinitions>
-    <IntDir>$(Platform)\$(Configuration)\</IntDir>
-    <NMakeCleanCommandLine>del /F /Q "$(SolutionDir)$(Platform)\$(Configuration)\USBip-*-$(Configuration).exe"</NMakeCleanCommandLine>
-  </PropertyGroup>
-  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'">
-    <NMakeBuildCommandLine>"$(InnoSetupCompiler)" /DSolutionDir="$(SolutionDir)" /DPlatform=$(Platform) /DConfiguration=$(Configuration) /DExePath="$(SolutionDir)$(Platform)\$(Configuration)\usbip.exe" /DGuiExePath="$(SolutionDir)$(Platform)\$(Configuration)\wusbip.exe" /DVCToolsRedistInstallDir="$(VCToolsRedistInstallDir)" setup.iss</NMakeBuildCommandLine>
-    <NMakeOutput />
-    <NMakeReBuildCommandLine>"$(InnoSetupCompiler)" /DSolutionDir="$(SolutionDir)" /DPlatform=$(Platform) /DConfiguration=$(Configuration) /DExePath="$(SolutionDir)$(Platform)\$(Configuration)\usbip.exe" /DGuiExePath="$(SolutionDir)$(Platform)\$(Configuration)\wusbip.exe" /DVCToolsRedistInstallDir="$(VCToolsRedistInstallDir)" setup.iss</NMakeReBuildCommandLine>
-    <NMakePreprocessorDefinitions>NDEBUG;$(NMakePreprocessorDefinitions)</NMakePreprocessorDefinitions>
-    <IntDir>$(Platform)\$(Configuration)\</IntDir>
-    <NMakeCleanCommandLine>del /F /Q "$(SolutionDir)$(Platform)\$(Configuration)\USBip-*-$(Configuration).exe"</NMakeCleanCommandLine>
+    <InstallerStamp>$(IntDir)installer.stamp</InstallerStamp>
   </PropertyGroup>
   <ItemDefinitionGroup>
   </ItemDefinitionGroup>
@@ -134,5 +106,38 @@
       <ErrorText>This project references NuGet package(s) that are missing on this computer. Use NuGet Package Restore to download them.  For more information, see http://go.microsoft.com/fwlink/?LinkID=322105. The missing file is {0}.</ErrorText>
     </PropertyGroup>
     <Error Condition="!Exists('..\..\packages\Tools.InnoSetup.7.1.1\build\Tools.InnoSetup.props')" Text="$([System.String]::Format('$(ErrorText)', '..\..\packages\Tools.InnoSetup.7.1.1\build\Tools.InnoSetup.props'))" />
+  </Target>
+  <Target Name="PrepareInstallerInputs">
+    <ItemGroup>
+      <_ExistingInstaller Include="$(OutDir)USBip-*-$(Configuration).exe" />
+      <InstallerInputs Include="setup.iss;$(MSBuildProjectFile)" />
+      <InstallerInputs Include="48.bmp;64.bmp;128.bmp;164.bmp;192.bmp;256.bmp;384.bmp;512.bmp" />
+      <InstallerInputs Include="$(SolutionDir)LICENSE.txt;$(SolutionDir)README.md" />
+      <InstallerInputs Include="$(SolutionDir)userspace\libusbip\*.h" Exclude="$(SolutionDir)userspace\libusbip\resource.h" />
+      <InstallerInputs Include="$(SolutionDir)userspace\resources\messages.h" />
+      <InstallerInputs Include="$(OutDir)usbip.exe;$(OutDir)devnode.exe;$(OutDir)wusbip.exe" />
+      <InstallerInputs Include="$(OutDir)*.dll;$(OutDir)libusbip.lib" />
+      <InstallerInputs Include="$(OutDir)*.pdb" Exclude="$(OutDir)wusbip.pdb;$(OutDir)libusbip_check.pdb" />
+      <InstallerInputs Include="$(OutDir)package\*" />
+      <InstallerInputs Include="$(OutDir)package.cer" Condition="Exists('$(OutDir)package.cer')" />
+      <InstallerInputs Include="$([MSBuild]::EnsureTrailingSlash('$(VCToolsRedistInstallDir)'))vc_redist.$(Platform).exe" Condition="'$(VCToolsRedistInstallDir)' != ''" />
+    </ItemGroup>
+    <Delete Files="$(InstallerStamp)" Condition="'@(_ExistingInstaller)' == '' and Exists('$(InstallerStamp)')" />
+  </Target>
+  <Target Name="BuildInstaller"
+          BeforeTargets="AfterBuild"
+          DependsOnTargets="PrepareInstallerInputs"
+          Inputs="@(InstallerInputs)"
+          Outputs="$(InstallerStamp)">
+    <Exec Command="&quot;$(InnoSetupCompiler)&quot; /DSolutionDir=&quot;$(SolutionDir)&quot; /DPlatform=$(Platform) /DConfiguration=$(Configuration) /DExePath=&quot;$(OutDir)usbip.exe&quot; /DGuiExePath=&quot;$(OutDir)wusbip.exe&quot; /DVCToolsRedistInstallDir=&quot;$(VCToolsRedistInstallDir)&quot; setup.iss" />
+    <MakeDir Directories="$(IntDir)" Condition="!Exists('$(IntDir)')" />
+    <Touch Files="$(InstallerStamp)" AlwaysCreate="true" />
+  </Target>
+  <Target Name="CleanInstaller" AfterTargets="CoreClean">
+    <ItemGroup>
+      <_InstallerCleanFiles Include="$(OutDir)USBip-*-$(Configuration).exe" />
+      <_InstallerCleanFiles Include="$(InstallerStamp)" />
+    </ItemGroup>
+    <Delete Files="@(_InstallerCleanFiles)" />
   </Target>
 </Project>
