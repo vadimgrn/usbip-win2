@@ -46,6 +46,12 @@ PAGED void vhci_cleanup(_In_ WDFOBJECT object)
         auto &ctx = *get_vhci_ctx(vhci);
 
         set_flag(ctx.removing); // used to set earlier
+
+        if (auto dev = static_cast<WDFDEVICE>(InterlockedExchangePointer(
+                        reinterpret_cast<PVOID*>(&ctx.shutdown_device), nullptr))) {
+                WdfObjectDelete(dev);
+        }
+
         session::stop_volume_notification(vhci);
 
         session::unregister_session_notification(vhci);
@@ -574,6 +580,83 @@ PAGED NTSTATUS vhci_self_managed_io_init(_In_ WDFDEVICE vhci)
         return STATUS_SUCCESS;
 }
 
+struct shutdown_ctx
+{
+        WDFDEVICE vhci;
+};
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(shutdown_ctx, get_shutdown_ctx)
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED void close_all_devices(_In_ WDFDEVICE vhci, _In_ bool abortive)
+{
+        PAGED_CODE();
+        auto &ctx = *get_vhci_ctx(vhci);
+
+        for (int port = 1; port <= ctx.devices_cnt; ++port) {
+                if (auto hdev = vhci::get_device(vhci, port)) {
+                        device::detach(hdev.get<UDECXUSBDEVICE>(), false, false, abortive);
+                }
+        }
+}
+
+_Function_class_(EVT_WDF_DEVICE_SHUTDOWN_NOTIFICATION)
+_IRQL_requires_same_
+_IRQL_requires_max_(PASSIVE_LEVEL)
+PAGED void vhci_shutdown(_In_ WDFDEVICE control_device)
+{
+        PAGED_CODE();
+
+        auto vhci = get_shutdown_ctx(control_device)->vhci;
+        Trace(TRACE_LEVEL_INFORMATION, "vhci %04x", ptr04x(vhci));
+
+        auto &ctx = *get_vhci_ctx(vhci);
+        set_flag(ctx.removing);
+
+        session::stop_volume_notification(vhci);
+        stop_attach_attempts(ctx, 0);
+
+        WdfIoQueuePurgeSynchronously(WdfDeviceGetDefaultQueue(vhci));
+        close_all_devices(vhci, true);
+}
+
+_Function_class_(init_func_t)
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED auto create_shutdown_device(_In_ WDFDEVICE vhci)
+{
+        PAGED_CODE();
+
+        auto driver = WdfDeviceGetDriver(vhci);
+        auto init = WdfControlDeviceInitAllocate(driver, &SDDL_DEVOBJ_KERNEL_ONLY);
+        if (!init) {
+                Trace(TRACE_LEVEL_ERROR, "WdfControlDeviceInitAllocate failed");
+                return STATUS_INSUFFICIENT_RESOURCES;
+        }
+
+        WdfControlDeviceInitSetShutdownNotification(init, vhci_shutdown, WdfDeviceShutdown);
+
+        WDF_OBJECT_ATTRIBUTES attr; // parent must remain NULL (WDFDRIVER) for control devices
+        WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, shutdown_ctx);
+
+        WDFDEVICE dev{};
+        auto st = WdfDeviceCreate(&init, &attr, &dev);
+        if (!NT_SUCCESS(st)) {
+                Trace(TRACE_LEVEL_ERROR, "WdfDeviceCreate(control) %!STATUS!", st);
+                if (init) {
+                        WdfDeviceInitFree(init);
+                }
+                return st;
+        }
+
+        get_shutdown_ctx(dev)->vhci = vhci;
+        WdfControlFinishInitializing(dev);
+
+        get_vhci_ctx(vhci)->shutdown_device = dev;
+        TraceDbg("vhci %04x, shutdown_device %04x", ptr04x(vhci), ptr04x(dev));
+        return STATUS_SUCCESS;
+}
+
 _Function_class_(EVT_WDF_DEVICE_SELF_MANAGED_IO_CLEANUP)
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -586,9 +669,9 @@ PAGED void vhci_self_managed_io_cleanup(_In_ WDFDEVICE vhci)
         set_flag(ctx.removing);
 
         session::stop_volume_notification(vhci);
-        stop_attach_attempts(ctx);
+        stop_attach_attempts(ctx, 0);
 
-        vhci::detach_all_devices(vhci, false);
+        close_all_devices(vhci, false);
 }
 
 _IRQL_requires_same_
@@ -837,6 +920,7 @@ PAGED auto create_vhci(_Out_ WDFDEVICE &vhci, _In_ WDFDEVICE_INIT *init)
                 add_usbdevice_emulation, vhci::create_queues,
                 session::register_volume_notification,
                 session::register_session_notification,
+                create_shutdown_device,
         };
 
         for (auto f: functions) {
@@ -1264,8 +1348,7 @@ NTSTATUS usbip::vhci::get_device(_In_ WDFDEVICE vhci, _In_ int port, _Out_ wdf::
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED void usbip::vhci::detach_all_devices(
-        _In_ WDFDEVICE vhci, _In_ bool plugout_and_delete,
-        _In_opt_ const device_owner *owner, _In_ bool session_logoff, _In_ bool isolated_only)
+        _In_ WDFDEVICE vhci, _In_opt_ const device_owner *owner, _In_ bool session_logoff, _In_ bool isolated_only)
 {
         PAGED_CODE();
 
@@ -1282,7 +1365,7 @@ PAGED void usbip::vhci::detach_all_devices(
                                 (!isolated_only || dev->is_isolated());
 
                         if (match) {
-                                device::detach(hdev.get<UDECXUSBDEVICE>(), plugout_and_delete);
+                                device::detach_and_delete(hdev.get<UDECXUSBDEVICE>());
                         }
                 }
         }

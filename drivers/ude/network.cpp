@@ -162,7 +162,7 @@ NTSTATUS usbip::make_transfer_buffer_mdl(
  */
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED bool usbip::close_socket(_In_ SOCKET *sock)
+PAGED bool usbip::close_socket(_In_ SOCKET *sock, _In_ bool abortive)
 {
         PAGED_CODE();
 
@@ -170,7 +170,8 @@ PAGED bool usbip::close_socket(_In_ SOCKET *sock)
                 return false;
         }
 
-        auto st = disconnect(sock);
+        ULONG flags = abortive ? WSK_FLAG_ABORTIVE : 0;
+        auto st = disconnect(sock, nullptr, flags);
         if (!NT_SUCCESS(st)) { // close must be called anyway
                 Trace(TRACE_LEVEL_ERROR, "disconnect %!STATUS!", st);
         }

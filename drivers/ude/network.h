@@ -23,7 +23,7 @@ using libdrv::memory;
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED bool close_socket(_In_ SOCKET *sock);
+PAGED bool close_socket(_In_ SOCKET *sock, _In_ bool abortive = false);
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)

@@ -20,8 +20,6 @@ bool usbip::cmd_detach(const detach_args &args)
 
         if (!ok) {
                 log::error(get_last_error_msg());
-        } else if (args.port == vhci::port_all_closeonly) {
-                std::println("all network connections are closed");
         } else if (args.port <= 0) {
                 std::println("all ports are detached");
         } else {

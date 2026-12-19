@@ -279,7 +279,7 @@ struct stop_attach_attempts : base
 };
 static_assert(offsetof_ex(stop_attach_attempts, count) == sizeof(base)); // must be the first member
 
-enum { PORT_ALL_CLOSEONLY = -2, PORT_ALL };
+enum { PORT_ALL = -1 };
 
 struct plugout_hardware : base
 {

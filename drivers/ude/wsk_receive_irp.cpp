@@ -410,12 +410,13 @@ PAGED NTSTATUS usbip::start_receive_data_irp(_In_ UDECXUSBDEVICE device)
  */
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED wdm::object_reference usbip::stop_receive_data_irp(_In_ UDECXUSBDEVICE device, _Inout_ bool &socket_closed)
+PAGED wdm::object_reference usbip::stop_receive_data_irp(
+        _In_ UDECXUSBDEVICE device, _Inout_ bool &socket_closed, _In_ bool abortive)
 {
         PAGED_CODE();
 
         auto &dev = *get_device_ctx(device);
-        socket_closed = close_socket(dev.sock());
+        socket_closed = close_socket(dev.sock(), abortive);
 
         wdm::object_reference thread(InterlockedExchangePointer(reinterpret_cast<PVOID*>(&dev.recv_thread), nullptr), false);
 
