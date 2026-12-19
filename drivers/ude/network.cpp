@@ -122,7 +122,7 @@ NTSTATUS usbip::make_transfer_buffer_mdl(
         if (auto head = r.TransferBufferMDL) { // preferable case because it is locked-down, can be a chain
 
                 auto total_len = libdrv::size(head);
-                auto len = static_cast<ULONG>(total_len > MAXULONG ? MAXULONG : total_len);
+                auto len = static_cast<ULONG>(min(total_len, MAXULONG));
 
                 if (!len || (len < mdl_size && operation == IoReadAccess)) {
                         Trace(TRACE_LEVEL_ERROR, "MDL size %lu < mdl_size(%lu)", len, mdl_size);

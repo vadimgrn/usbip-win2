@@ -107,16 +107,16 @@ public:
 	constexpr T* operator ->(this auto&& self) { auto p = self.get(); NT_ASSERT(p); return p; }
 	constexpr T& operator *(this auto&& self) { auto p = self.get(); NT_ASSERT(p); return *p; }
 
-	_IRQL_requires_same_
-	_IRQL_requires_max_(DISPATCH_LEVEL)
-	void reset(_In_opt_ T *obj = nullptr, _In_ bool add_ref = true)
+        _IRQL_requires_same_
+        _IRQL_requires_max_(DISPATCH_LEVEL)
+        void reset(_In_opt_ T *obj = nullptr, _In_ bool add_ref = true)
         {
                 object_reference::reset(obj, add_ref);
         }
 
-	_IRQL_requires_same_
-	_IRQL_requires_max_(DISPATCH_LEVEL)
-	void reset(_In_opt_ T *obj, _In_ bool defer_delete, _In_ bool add_ref)
+        _IRQL_requires_same_
+        _IRQL_requires_max_(DISPATCH_LEVEL)
+        void reset(_In_opt_ T *obj, _In_ bool defer_delete, _In_ bool add_ref)
         {
                 object_reference::reset(obj, defer_delete, add_ref);
         }
@@ -124,6 +124,32 @@ public:
 	_IRQL_requires_same_
 	_IRQL_requires_max_(DISPATCH_LEVEL)
 	T* release() { return static_cast<T*>(object_reference::release()); }
+};
+
+class fast_mutex
+{
+public:
+        _IRQL_requires_max_(APC_LEVEL)
+        _IRQL_raises_(APC_LEVEL)
+        _IRQL_saves_global_(OldIrql, this)
+        [[nodiscard]] explicit fast_mutex(
+                _Inout_
+                _Requires_lock_not_held_(_Curr_)
+                _Acquires_lock_(_Curr_)
+                FAST_MUTEX &lock) : m_lock(lock)
+        {
+                ExAcquireFastMutex(&m_lock);
+        }
+
+        _IRQL_requires_(APC_LEVEL)
+        _IRQL_restores_global_(OldIrql, this)
+        ~fast_mutex() { ExReleaseFastMutex(&m_lock); }
+
+        fast_mutex(_In_ const fast_mutex&) = delete;
+        fast_mutex& operator =(_In_ const fast_mutex&) = delete;
+
+private:
+        FAST_MUTEX &m_lock;
 };
 
 } // namespace wdm

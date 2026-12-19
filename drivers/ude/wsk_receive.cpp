@@ -768,10 +768,9 @@ NTSTATUS ret_submit_non_urb(_In_ WDFREQUEST request, _In_ const header_ret_submi
                     DeviceIoControlCode(stack) == vhci::ioctl::INTERNAL_FILTER_USB_REQUEST) {
 
                         const auto out_sz = vhci::ioctl::filter_usb_request::output_size();
-                        void *buf{};
-                        auto err = WdfRequestRetrieveOutputBuffer(request, out_sz, &buf, nullptr);
+                        vhci::ioctl::filter_usb_request *out;
+                        auto err = wdf::retrieve_output_buffer(request, out, out_sz);
                         if (NT_SUCCESS(err)) {
-                                auto out = static_cast<vhci::ioctl::filter_usb_request*>(buf);
                                 out->size = out_sz;
                                 out->usbd_status = ret.status ? to_windows_status(ret.status) : USBD_STATUS_SUCCESS;
                                 WdfRequestSetInformation(request, out_sz);

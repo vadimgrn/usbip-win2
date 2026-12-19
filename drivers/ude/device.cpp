@@ -253,8 +253,9 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 void cancel_queued_request(_In_ WDFQUEUE queue, _In_ WDFREQUEST request)
 {
         auto endp = get_endpoint(queue);
-        auto st = device::init_request_ctx(request, endp);
+        auto &ctx = *get_endpoint_ctx(endp);
 
+        auto st = device::init_request_ctx(request, ctx.device);
         if (!NT_SUCCESS(st)) {
                 UdecxUrbCompleteWithNtStatus(request, st); // low-resource fallback, cannot use the DPC without request_ctx
         } else {
@@ -388,7 +389,7 @@ PAGED NTSTATUS endpoint_add(_In_ UDECXUSBDEVICE device, _In_ UDECX_USB_ENDPOINT_
                 return STATUS_DEVICE_NOT_CONNECTED;
         }
 
-        if (dev.is_isolated() && !session::is_filter_verified(dev)) {
+        if (session::is_filter_unverified(dev)) {
                 Trace(TRACE_LEVEL_ERROR, "dev %04x, port %d, isolated device missing ude_filter verification; detaching",
                                           ptr04x(device), dev.port);
 
@@ -572,8 +573,8 @@ PAGED auto init_device(_In_ UDECXUSBDEVICE device, _Inout_ device_ctx &dev)
 {
         PAGED_CODE();
 
-        static volatile LONG64 next_device_id;
-        dev.id = static_cast<UINT64>(InterlockedIncrement64(&next_device_id));
+        static LONG64 dev_id;
+        dev.id = static_cast<UINT64>(InterlockedIncrement64(&dev_id));
         NT_ASSERT(dev.id);
 
         InitializeListHead(&dev.requests);
@@ -604,9 +605,7 @@ PAGED auto init_device(_In_ UDECXUSBDEVICE device, _Inout_ device_ctx &dev)
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 auto create_detach_request_inbuf(
-        _In_ WDF_OBJECT_ATTRIBUTES &attr, _In_ int port,
-        _In_ ULONG source_id, _In_opt_ const vhci::device_owner *owner,
-        _In_ bool session_logoff, _In_ bool isolated_only)
+        _In_ WDF_OBJECT_ATTRIBUTES &attr, _In_ const vhci::ioctl::plugout_hardware_ex &src)
 {
         WDFMEMORY mem{};
         vhci::ioctl::plugout_hardware_ex *req{};
@@ -620,17 +619,8 @@ auto create_detach_request_inbuf(
                 return mem;
         }
 
-        *req = {};
+        *req = src;
         req->size = sizeof(*req);
-        req->port = port;
-        req->source_id = source_id;
-        req->session_logoff = session_logoff;
-        req->isolated_only = isolated_only;
-
-        if (owner) {
-                req->owner = *owner;
-                req->has_owner = true;
-        }
 
         return mem;
 }
@@ -678,10 +668,8 @@ PAGED void plugout_and_delete(
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-void async_detach_and_delete(
-        _In_ WDFDEVICE vhci, _In_ int port, _In_ ULONG source_id, _In_ bool reattach,
-        _In_opt_ const vhci::device_owner *owner = nullptr,
-        _In_ bool session_logoff = false, _In_ bool isolated_only = false)
+void do_async_detach_and_delete(
+        _In_ WDFDEVICE vhci, _In_ const vhci::ioctl::plugout_hardware_ex &req, _In_ bool reattach = false)
 {
         auto &ctx = *get_vhci_ctx(vhci);
 
@@ -695,10 +683,10 @@ void async_detach_and_delete(
         }
         auto request = req_ptr.get<WDFREQUEST>();
 
-        TraceDbg("req %04x, port %d, source_id %lx, reattach %!bool!", ptr04x(request), port, source_id, reattach);
+        TraceDbg("req %04x, port %d, source_id %lx, reattach %!bool!", ptr04x(request), req.port, req.source_id, reattach);
 
         attr.ParentObject = request;
-        auto inbuf = create_detach_request_inbuf(attr, port, source_id, owner, session_logoff, isolated_only);
+        auto inbuf = create_detach_request_inbuf(attr, req);
         if (!inbuf) {
                 return;
         }
@@ -720,7 +708,7 @@ void async_detach_and_delete(
                 WdfObjectDelete(request);
         };
 
-        auto context = reinterpret_cast<void*>(static_cast<intptr_t>(port));
+        auto context = reinterpret_cast<void*>(static_cast<intptr_t>(req.port));
         WdfRequestSetCompletionRoutine(request, completion, context);
 
         if (!WdfRequestSend(request, ctx.target_self, WDF_NO_SEND_OPTIONS)) {
@@ -745,10 +733,10 @@ PAGED NTSTATUS usbip::device::create(_Out_ UDECXUSBDEVICE &device, _In_ WDFDEVIC
 
         device_init_ptr init(vhci);
 
-        auto err = init ? prepare_init(init.ptr, ext.attr.hw.speed) : STATUS_INSUFFICIENT_RESOURCES;
-        if (!NT_SUCCESS(err)) {
-                Trace(TRACE_LEVEL_ERROR, "UDECXUSBDEVICE_INIT %!STATUS!", err);
-                return err;
+        auto st = init ? prepare_init(init.ptr, ext.attr.hw.speed) : STATUS_INSUFFICIENT_RESOURCES;
+        if (!NT_SUCCESS(st)) {
+                Trace(TRACE_LEVEL_ERROR, "UDECXUSBDEVICE_INIT %!STATUS!", st);
+                return st;
         }
 
         WDF_OBJECT_ATTRIBUTES attr;
@@ -756,12 +744,12 @@ PAGED NTSTATUS usbip::device::create(_Out_ UDECXUSBDEVICE &device, _In_ WDFDEVIC
         attr.EvtCleanupCallback = device_cleanup;
         attr.ParentObject = vhci;
 
-        auto st = UdecxUsbDeviceCreate(&init.ptr, &attr, &device); 
+        st = UdecxUsbDeviceCreate(&init.ptr, &attr, &device); 
         if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "UdecxUsbDeviceCreate %!STATUS!", st);
                 return st;
         }
-        wdf::object_delete del(device);
+        wdf::object_delete dev_ptr(device);
 
         NT_ASSERT(!init); // zeroed by UdecxUsbDeviceCreate
         auto &ctx = *get_device_ctx(device);
@@ -777,7 +765,7 @@ PAGED NTSTATUS usbip::device::create(_Out_ UDECXUSBDEVICE &device, _In_ WDFDEVIC
 
         if (NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_INFORMATION, "dev %04x", ptr04x(device));
-                del.release();
+                dev_ptr.release();
         } else {
                 device = WDF_NO_HANDLE;
                 ctx.ctx_ext = WDF_NO_HANDLE; // the work item still owns it
@@ -792,16 +780,29 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 void usbip::device::async_detach_and_delete(_In_ UDECXUSBDEVICE device, _In_ bool reattach)
 {
         auto &dev = *get_device_ctx(device);
-        ::async_detach_and_delete(dev.vhci, dev.port, dev.attributes().source_id, reattach);
+
+        vhci::ioctl::plugout_hardware_ex req{};
+        req.port = dev.port;
+        req.source_id = dev.attributes().source_id;
+
+        do_async_detach_and_delete(dev.vhci, req, reattach);
 }
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-void usbip::async_detach_and_delete_all(
-        _In_ WDFDEVICE vhci, _In_opt_ const vhci::device_owner *owner,
-        _In_ bool session_logoff, _In_ bool isolated_only)
+void usbip::async_detach_and_delete_all(_In_ WDFDEVICE vhci, _In_ const detach_all_options &opt)
 {
-        ::async_detach_and_delete(vhci, vhci::ioctl::PORT_ALL, 0, false, owner, session_logoff, isolated_only);
+        vhci::ioctl::plugout_hardware_ex req{};
+        req.port = vhci::ioctl::PORT_ALL;
+        req.session_logoff = opt.session_logoff;
+        req.isolated_only = opt.isolated_only;
+
+        if (opt.owner) {
+                req.owner = *opt.owner;
+                req.has_owner = true;
+        }
+
+        do_async_detach_and_delete(vhci, req);
 }
 
 /*
@@ -847,8 +848,8 @@ PAGED wdm::object_reference usbip::device::detach(
                 thread = f(device, socket_closed, abortive);
         }
 
+        ExWaitForRundownProtectionRelease(&dev.sends_rundown); // cannot send after that
         cancel_all_sent_requests(dev);
-        ExWaitForRundownProtectionRelease(&dev.sends_rundown);
         stop_request_timeout_timer(dev);
 
         if (socket_closed) {

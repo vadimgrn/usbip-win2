@@ -52,10 +52,8 @@ PAGED void vhci_cleanup(_In_ WDFOBJECT object)
                 WdfObjectDelete(dev);
         }
 
-        session::stop_volume_notification(vhci);
-
+        session::unregister_volume_notification(vhci); // stop_volume_notification is redundant
         session::unregister_session_notification(vhci);
-        session::unregister_volume_notification(vhci);
 
         if (auto t = ctx.target_self) {
                 WdfIoTargetClose(t);
@@ -487,7 +485,11 @@ PAGED NTSTATUS NTAPI vhci_d0_exit(_In_ WDFDEVICE, _In_ WDF_POWER_DEVICE_STATE Ta
 }
 
 /*
- * You should not make this callback function pageable.
+ * You should not make this callback function pageable (WDK, EVT_WDF_DEVICE_D0_ENTRY):
+ * although it runs at PASSIVE_LEVEL, it executes on the power-up / system resume path
+ * when the paging device and storage stack may not yet be powered on and ready to
+ * service page faults. Taking a page fault here can stall resume, deadlock, or bugcheck
+ * (especially if DO_POWER_PAGABLE is not set on the device stack).
  */
 _Function_class_(EVT_WDF_DEVICE_D0_ENTRY)
 _IRQL_requires_same_
@@ -540,8 +542,9 @@ PAGED NTSTATUS vhci_query_remove(_In_ WDFDEVICE vhci)
         
         auto &ctx = *get_vhci_ctx(vhci);
         set_flag(ctx.removing);
+
         session::stop_volume_notification(vhci);
-        stop_attach_attempts(ctx, 0);
+        stop_attach_attempts(ctx);
 
         async_detach_and_delete_all(vhci);
         purge_read_queue(vhci); // detach notifications may not be received
@@ -560,6 +563,7 @@ PAGED void vhci_cancel_remove(
 
         auto &ctx = *get_vhci_ctx(vhci);
         InterlockedExchange(&ctx.removing, false);
+
         session::resume_volume_notification(vhci);
 
         wdf::waitlock lck(ctx.events_lock);
@@ -614,7 +618,7 @@ PAGED void vhci_shutdown(_In_ WDFDEVICE control_device)
         set_flag(ctx.removing);
 
         session::stop_volume_notification(vhci);
-        stop_attach_attempts(ctx, 0);
+        stop_attach_attempts(ctx);
 
         WdfIoQueuePurgeSynchronously(WdfDeviceGetDefaultQueue(vhci));
         close_all_devices(vhci, true);
@@ -669,7 +673,7 @@ PAGED void vhci_self_managed_io_cleanup(_In_ WDFDEVICE vhci)
         set_flag(ctx.removing);
 
         session::stop_volume_notification(vhci);
-        stop_attach_attempts(ctx, 0);
+        stop_attach_attempts(ctx);
 
         close_all_devices(vhci, false);
 }
@@ -733,32 +737,9 @@ PAGED void file_cleanup(_In_ WDFFILEOBJECT fileobj)
 }
 
 /*
- * Drivers for USB devices must not specify IdleCanWakeFromS0.
- *
- * Security Note:
- * SDDL_DEVOBJ_SYS_ALL_ADM_RWX_WORLD_RW_RES_R grants World (Everyone / unprivileged users)
- * Read and Write access (D:P(A;;GA;;;SY)(A;;GRGWGX;;;BA)(A;;GRGW;;;WD)(A;;GR;;;RC)).
- * This is an intentional usability design choice for desktop client scenarios: any local user
- * can attach/detach remote USB devices via usbip/wusbip without requiring UAC elevation,
- * matching the physical USB plug/unplug user experience.
- *
- * Per-IOCTL mitigations and remaining trade-offs:
- * 1. System persistence modification: SET_PERSISTENT is restricted to administrators
- *    (is_admin_request() in set_persistent(), vhci_ioctl.cpp); GET_PERSISTENT is read-only.
- * 2. Cross-user device manipulation: PLUGOUT_HARDWARE, STOP_ATTACH_ATTEMPTS,
- *    GET_IMPORTED_DEVICES, ISOLATE_PORT_VOLUME, and device_read() enforce session/User SID
- *    ownership for non-admin callers (devices attached with isolation::none remain shared).
- * 3. Kernel-mode outbound connection primitive: PLUGIN_HARDWARE / PLUGIN_HARDWARE_ONCE
- *    enforce MaxPortsPerUser quotas for non-admin callers, but still initiate outbound
- *    TCP connections in SYSTEM context (potential SSRF / network reconnaissance).
- *
- * How 3 (PLUGIN_HARDWARE / outbound connection primitive) can be further restricted:
- * - Device ACL: Change SDDL to SDDL_DEVOBJ_SYS_ALL_ADM_RWX_WORLD_R (World Read-only, Admins RWX),
- *   requiring administrative privilege to open the device for write/IOCTL dispatch.
- * - Caller privilege check: Verify caller holds administrative privileges or specific rights
- *   (e.g., is_admin_request() or SeSinglePrivilegeCheck) in plugin_hardware().
- * - Destination filtering: Validate target host/port in plugin_hardware() (e.g., enforce
- *   standard USB/IP port 3240, block loopback 127.0.0.1 / ::1, link-local, or private subnets).
+ * World RW is intentional so unprivileged users can attach/detach devices
+ * without UAC elevation; per-IOCTL privilege and session/SID checks are
+ * enforced in vhci_ioctl.cpp.
  */
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -781,7 +762,9 @@ PAGED auto initialize(_Inout_ WDFDEVICE_INIT *init)
 
         {
                 auto st = WdfDeviceInitRegisterPnpStateChangeCallback(
-                        init, WdfDevStatePnpStartedCancelRemove, vhci_cancel_remove, StateNotificationEnterState);
+                                init, WdfDevStatePnpStartedCancelRemove,
+                                vhci_cancel_remove, StateNotificationEnterState);
+
                 if (!NT_SUCCESS(st)) {
                         Trace(TRACE_LEVEL_ERROR, "WdfDeviceInitRegisterPnpStateChangeCallback %!STATUS!", st);
                         return st;
@@ -811,7 +794,7 @@ PAGED auto initialize(_Inout_ WDFDEVICE_INIT *init)
                 WdfDeviceInitSetFileObjectConfig(init, &cfg, &attr);
         }
 
-        WdfDeviceInitSetCharacteristics(init, FILE_AUTOGENERATED_DEVICE_NAME, true);
+        WdfDeviceInitSetCharacteristics(init, FILE_AUTOGENERATED_DEVICE_NAME, true); // required for SDDL without an explicit name
 
         auto st = WdfDeviceInitAssignSDDLString(init, &SDDL_DEVOBJ_SYS_ALL_ADM_RWX_WORLD_RW_RES_R);
         if (!NT_SUCCESS(st)) {
@@ -854,6 +837,9 @@ PAGED auto add_usbdevice_emulation(_In_ WDFDEVICE vhci)
         return st;
 }
 
+/*
+ * Drivers for USB devices must not specify IdleCanWakeFromS0.
+ */
 _Function_class_(init_func_t)
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -904,6 +890,7 @@ _IRQL_requires_(PASSIVE_LEVEL)
 PAGED auto create_vhci(_Out_ WDFDEVICE &vhci, _In_ WDFDEVICE_INIT *init)
 {
         PAGED_CODE();
+        vhci = WDF_NO_HANDLE;
 
         WDF_OBJECT_ATTRIBUTES attr; // default parent (WDFDRIVER) is OK
         WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, vhci_ctx);
@@ -1139,6 +1126,25 @@ PAGED void broadcast_event(_In_ vhci_ctx &vhci, _In_ WDFMEMORY evt, _In_ const d
         NT_ASSERT(cnt == vhci.events_subscribers);
 }
 
+/*
+ * devices_lock must be held.
+ */
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+int count_user_devices_locked(_In_ const vhci_ctx &vhci, _In_ const sid_blob &user_sid)
+{
+        int cnt = 0;
+
+        for (int i = 0; i < vhci.devices_cnt; ++i) {
+                if (auto hdev = vhci.devices[i];
+                    hdev && get_device_ctx(hdev)->attributes().caller.user_sid == user_sid) {
+                        ++cnt;
+                }
+        }
+
+        return cnt;
+}
+
 } // namespace
 
 
@@ -1159,20 +1165,11 @@ NTSTATUS usbip::vhci::claim_roothub_port(_In_ UDECXUSBDEVICE device, _Out_ int &
 
         wdf::spinlock lck(vhci.devices_lock); // function must be resident, do not use PAGED
 
-        if (auto &attr = dev.attributes(); !attr.is_admin_caller) {
-                if (!libdrv::is_valid(attr.caller_user_sid)) {
+        if (auto &caller = dev.attributes().caller; !caller.is_admin) {
+                if (!libdrv::is_valid(caller.user_sid)) {
                         return STATUS_ACCESS_DENIED;
                 }
-
-                int user_cnt = 0;
-                for (int i = 0; i < vhci.devices_cnt; ++i) {
-                        if (auto hdev = vhci.devices[i];
-                            hdev && get_device_ctx(hdev)->attributes().caller_user_sid == attr.caller_user_sid) {
-                                ++user_cnt;
-                        }
-                }
-
-                if (user_cnt >= vhci.max_user_ports) {
+                if (count_user_devices_locked(vhci, caller.user_sid) >= vhci.max_user_ports) {
                         return STATUS_QUOTA_EXCEEDED;
                 }
         }
@@ -1201,8 +1198,8 @@ int usbip::vhci::reclaim_roothub_port(_In_ UDECXUSBDEVICE device)
         auto &vhci = *get_vhci_ctx(dev.vhci); 
 
         int portnum = 0;
-
         wdf::spinlock lck(vhci.devices_lock); 
+
         if (auto &port = dev.port) {
                 NT_ASSERT(is_valid_port(vhci, port));
                 portnum = port;
@@ -1232,8 +1229,9 @@ bool usbip::vhci::has_device(_In_ WDFDEVICE vhci, _In_ ULONG location_hash)
 
         for (int i = 0; i < ctx.devices_cnt; ++i) {
 
-                if (auto hdev = ctx.devices[i]) {
-                        auto dev = get_device_ctx(hdev);
+                if (auto device = ctx.devices[i]) {
+                        auto dev = get_device_ctx(device);
+
                         if (dev->attributes().location_hash == location_hash) {
                                 return true;
                         }
@@ -1252,20 +1250,9 @@ int usbip::vhci::count_user_devices(_In_ WDFDEVICE vhci, _In_ const sid_blob &us
         }
 
         auto &ctx = *get_vhci_ctx(vhci);
-        int cnt = 0;
-
         wdf::spinlock lck(ctx.devices_lock);
 
-        for (int i = 0; i < ctx.devices_cnt; ++i) {
-                if (auto hdev = ctx.devices[i]) {
-                        if (auto dev = get_device_ctx(hdev);
-                            dev->attributes().caller_user_sid == user_sid) {
-                                ++cnt;
-                        }
-                }
-        }
-
-        return cnt;
+        return count_user_devices_locked(ctx, user_sid);
 }
 
 _IRQL_requires_same_
@@ -1276,8 +1263,8 @@ bool usbip::vhci::has_isolated_device(_In_ WDFDEVICE vhci)
         wdf::spinlock lck(ctx.devices_lock);
 
         for (int i = 0; i < ctx.devices_cnt; ++i) {
-                if (auto hdev = ctx.devices[i]) {
-                        if (get_device_ctx(hdev)->is_isolated()) {
+                if (auto device = ctx.devices[i]) {
+                        if (get_device_ctx(device)->is_isolated()) {
                                 return true;
                         }
                 }
@@ -1294,8 +1281,10 @@ bool usbip::vhci::has_isolated_storage_device(_In_ WDFDEVICE vhci)
         wdf::spinlock lck(ctx.devices_lock);
 
         for (int i = 0; i < ctx.devices_cnt; ++i) {
-                if (auto hdev = ctx.devices[i]) {
-                        auto &dev = *get_device_ctx(hdev);
+
+                if (auto device = ctx.devices[i]) {
+                        auto &dev = *get_device_ctx(device);
+
                         if (!get_flag(dev.unplugged) && dev.is_isolated() &&
                             !dev.attributes().hw.is_non_storage()) {
                                 return true;
@@ -1313,11 +1302,13 @@ void usbip::vhci::detach_isolated_storage_devices(_In_ WDFDEVICE vhci)
         auto &ctx = *get_vhci_ctx(vhci);
 
         for (int port = 1; port <= ctx.devices_cnt; ++port) {
-                if (auto hdev = get_device(vhci, port)) {
-                        auto &dev = *get_device_ctx(hdev.get());
+
+                if (auto device = get_device(vhci, port)) {
+                        auto &dev = *get_device_ctx(device.get());
+
                         if (!get_flag(dev.unplugged) && dev.is_isolated() &&
                             !dev.attributes().hw.is_non_storage()) {
-                                device::async_detach_and_delete(hdev.get<UDECXUSBDEVICE>(), false);
+                                device::async_detach_and_delete(device.get<UDECXUSBDEVICE>(), false);
                         }
                 }
         }
@@ -1336,9 +1327,9 @@ NTSTATUS usbip::vhci::get_device(_In_ WDFDEVICE vhci, _In_ int port, _Out_ wdf::
 
         wdf::spinlock lck(ctx.devices_lock);
 
-        if (auto handle = ctx.devices[port - 1]) {
-                NT_ASSERT(get_device_ctx(handle)->port == port);
-                device.reset(handle); // adds reference
+        if (auto hdev = ctx.devices[port - 1]) {
+                NT_ASSERT(get_device_ctx(hdev)->port == port);
+                device.reset(hdev); // adds reference
                 return STATUS_SUCCESS;
         }
 
@@ -1348,25 +1339,35 @@ NTSTATUS usbip::vhci::get_device(_In_ WDFDEVICE vhci, _In_ int port, _Out_ wdf::
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED void usbip::vhci::detach_all_devices(
-        _In_ WDFDEVICE vhci, _In_opt_ const device_owner *owner, _In_ bool session_logoff, _In_ bool isolated_only)
+        _In_ WDFDEVICE vhci, _In_ const detach_all_options &opt)
 {
         PAGED_CODE();
 
         TraceDbg("%04x, owner %04x, logoff %!bool!, isolated_only %!bool!",
-                  ptr04x(vhci), ptr04x(owner), session_logoff, isolated_only);
+                  ptr04x(vhci), ptr04x(opt.owner), opt.session_logoff, opt.isolated_only);
+
         auto &ctx = *get_vhci_ctx(vhci);
 
         for (int port = 1; port <= ctx.devices_cnt; ++port) {
-                if (auto hdev = get_device(vhci, port)) {
-                        auto dev = get_device_ctx(hdev.get());
-                        bool match = owner ?
-                                (session_logoff ? session::is_session_owner(*dev, *owner) :
-                                                  !session::is_access_denied(*dev, *owner)) :
-                                (!isolated_only || dev->is_isolated());
 
-                        if (match) {
-                                device::detach_and_delete(hdev.get<UDECXUSBDEVICE>());
-                        }
+                auto device = get_device(vhci, port);
+                if (!device) {
+                        continue;
+                }
+
+                auto &dev = *get_device_ctx(device.get());
+                bool match;
+
+                if (!opt.owner) {
+                        match = !opt.isolated_only || dev.is_isolated();
+                } else if (opt.session_logoff) {
+                        match = session::is_session_owner(dev, *opt.owner);
+                } else {
+                        match = !session::is_access_denied(dev, *opt.owner);
+                }
+
+                if (match) {
+                        device::detach_and_delete(device.get<UDECXUSBDEVICE>());
                 }
         }
 }
@@ -1392,7 +1393,7 @@ PAGED void usbip::vhci::complete_read(_In_ WDFREQUEST request, _In_ WDFMEMORY ev
         PAGED_CODE();
 
         device_state *dst;
-        size_t dst_sz{};
+        size_t dst_sz;
 
         auto st = wdf::retrieve_output_buffer(request, dst, &dst_sz);
         if (!NT_SUCCESS(st)) {
@@ -1420,18 +1421,19 @@ PAGED void usbip::vhci::replay_plugged_devices(_In_ WDFDEVICE vhci, _Inout_ file
 
         for (int port = 1; port <= ctx.devices_cnt; ++port) {
 
-                if (auto dev = get_device(vhci, port)) {
-                        auto &d = *get_device_ctx(dev.get());
+                if (auto device = get_device(vhci, port)) {
+                        auto &dev = *get_device_ctx(device.get());
 
-                        if (get_flag(d.unplugged)) {
+                        if (get_flag(dev.unplugged)) {
                                 continue;
                         }
 
-                        if (!fobj.is_admin && session::is_access_denied(d, fobj)) {
+                        if (!fobj.is_admin && session::is_access_denied(dev, fobj)) {
                                 continue;
                         }
 
-                        if (auto evt = make_device_state(vhci, d.attributes(), port, state::plugged)) {
+                        if (auto evt = make_device_state(vhci, dev.attributes(), port, state::plugged)) {
+
                                 auto st = WdfCollectionAdd(fobj.events, evt.get<WDFMEMORY>());
                                 if (!NT_SUCCESS(st)) {
                                         Trace(TRACE_LEVEL_ERROR, "WdfCollectionAdd %!STATUS!", st);
@@ -1457,10 +1459,9 @@ PAGED void usbip::vhci::device_state_changed(
                 return;
         }
 
-        auto &owner = attr.config.iso.owner;
-
         TraceDbg("%!USTR!:%!USTR!/%!USTR!, port %d, %!vhci_state!, session %lu, subscribers %d",
-                  &attr.node_name, &attr.service_name, &attr.busid, port, int(state), owner.session_id, subscribers);
+                  &attr.node_name, &attr.service_name, &attr.busid, port, int(state),
+                  attr.config.iso.owner.session_id, subscribers);
 
         if (auto evt = make_device_state(vhci, attr, port, state)) {
                 broadcast_event(ctx, evt.get<WDFMEMORY>(), attr);
@@ -1485,10 +1486,9 @@ PAGED NTSTATUS usbip::DeviceAdd(_In_ WDFDRIVER, _Inout_ WDFDEVICE_INIT *init)
                 return st;
         }
 
-        WDFDEVICE vhci{};
+        WDFDEVICE vhci;
         st = create_vhci(vhci, init);
-
-        if (NT_SUCCESS(st)) { // the framework handles deletion of WDFDEVICE in case of an error
+        if (NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_INFORMATION, "vhci %04x", ptr04x(vhci));
         }
 

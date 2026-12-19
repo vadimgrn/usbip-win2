@@ -15,6 +15,7 @@
 #include <libdrv/dbgcommon.h>
 #include <libdrv/security.h>
 #include <libdrv/remove_lock.h>
+#include <libdrv/wdm_cpp.h>
 
 #include <usbioctl.h>
 
@@ -176,20 +177,17 @@ PAGED bool is_hub_reset_allowed(_Inout_ filter_ext &hub, _In_ IRP *irp, _In_ ULO
         PAGED_CODE();
         NT_ASSERT(hub.is_hub());
 
-        bool allowed = true;
-        ExAcquireFastMutex(&hub.hub.children_lock);
+        wdm::fast_mutex lck(hub.hub.children_lock);
 
         for (auto e = hub.hub.children.Flink; e != &hub.hub.children; e = e->Flink) {
                 auto child = CONTAINING_RECORD(e, filter_ext, device.hub_entry);
                 auto iso = get_isolation(*child);
                 if (!is_isolation_access_allowed(iso, irp, session_id)) {
-                        allowed = false;
-                        break;
+                        return false;
                 }
         }
 
-        ExReleaseFastMutex(&hub.hub.children_lock);
-        return allowed;
+        return true;
 }
 
 _IRQL_requires_same_

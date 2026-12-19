@@ -17,38 +17,25 @@
 #include <libdrv/dbgcommon.h>
 #include <libdrv/usbdsc.h>
 
+#include <usbip/vhci.h>
+
 namespace
 {
 
 using namespace usbip;
 using namespace libdrv;
 
-static_assert(sizeof(LONG) == sizeof(USBD_STATUS));
-static_assert(sizeof(void*) == sizeof(USBD_PIPE_HANDLE));
+static_assert(sizeof(vhci::ioctl::filter_pipe_mapping::pipe_handle) == sizeof(USBD_PIPE_HANDLE));
+static_assert(sizeof(vhci::ioctl::filter_usb_request::usbd_status) == sizeof(USBD_STATUS));
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-void set_output(_In_ WDFREQUEST request, _In_ USBD_STATUS usbd_status)
-{
-        const auto out_sz = vhci::ioctl::filter_usb_request::output_size();
-
-        void *buf{};
-        auto st = WdfRequestRetrieveOutputBuffer(request, out_sz, &buf, nullptr);
-        if (NT_SUCCESS(st)) {
-                auto out = static_cast<vhci::ioctl::filter_usb_request*>(buf);
-                out->size = out_sz;
-                out->usbd_status = usbd_status;
-                WdfRequestSetInformation(request, out_sz);
-        }
-}
-
-_IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
-USBD_STATUS to_usbd_status(_In_ NTSTATUS st)
+constexpr auto to_usbd_status(_In_ NTSTATUS st)
 {
         switch (st) {
         case STATUS_INVALID_HANDLE:
                 return USBD_STATUS_INVALID_PIPE_HANDLE;
+        case STATUS_BUFFER_TOO_SMALL:
         case STATUS_INVALID_PARAMETER:
                 return USBD_STATUS_INVALID_PARAMETER;
         case STATUS_DEVICE_NOT_CONNECTED:
@@ -57,6 +44,22 @@ USBD_STATUS to_usbd_status(_In_ NTSTATUS st)
                 return USBD_STATUS_CANCELED;
         default:
                 return USBD_STATUS_INTERNAL_HC_ERROR;
+        }
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void set_output(_In_ WDFREQUEST request, _In_ USBD_STATUS usbd_status)
+{
+        const auto out_sz = vhci::ioctl::filter_usb_request::output_size();
+
+        vhci::ioctl::filter_usb_request *out;
+        auto st = wdf::retrieve_output_buffer(request, out, out_sz);
+
+        if (NT_SUCCESS(st)) {
+                out->size = out_sz;
+                out->usbd_status = usbd_status;
+                WdfRequestSetInformation(request, out_sz);
         }
 }
 
@@ -89,37 +92,45 @@ void update_pipe_properties(
         }
 }
 
-} // namespace
-
-
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-NTSTATUS usbip::filter::handle_usb_request(_In_ WDFDEVICE vhci, _In_ WDFREQUEST request)
+auto retrieve_input(_In_ WDFREQUEST request, _Out_ const vhci::ioctl::filter_usb_request* &in)
 {
-        const auto hdr_size = static_cast<size_t>(offsetof_ex(vhci::ioctl::filter_usb_request, pipes));
+        constexpr auto hdr_size = offsetof_ex(vhci::ioctl::filter_usb_request, pipes);
 
-        void *in_buf{};
-        size_t in_len{};
-        auto st = WdfRequestRetrieveInputBuffer(request, hdr_size, &in_buf, &in_len);
+        size_t in_len;
+        auto st = wdf::retrieve_input_buffer(request, in, hdr_size, &in_len);
         if (!NT_SUCCESS(st)) {
-                set_output(request, USBD_STATUS_INVALID_PARAMETER);
                 return st;
         }
 
-        const auto *in = static_cast<const vhci::ioctl::filter_usb_request*>(in_buf);
-        if (in_len < hdr_size ||
-            in->size != in_len ||
-            in->pipe_count > (in_len - hdr_size)/sizeof(*in->pipes) ||
-            in->size != vhci::ioctl::filter_usb_request_size(in->pipe_count) ||
-            !in->device_id) {
-                set_output(request, USBD_STATUS_INVALID_PARAMETER);
+        auto ok = in_len >= hdr_size &&
+                  in->size == in_len &&
+                  in->pipe_count <= (in_len - hdr_size)/sizeof(*in->pipes) &&
+                  in->size == vhci::ioctl::filter_usb_request_size(in->pipe_count) &&
+                  in->device_id;
+
+        if (!ok) {
+                in = nullptr;
                 return STATUS_INVALID_PARAMETER;
+        }
+
+        return STATUS_SUCCESS;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+NTSTATUS do_handle_usb_request(_In_ WDFDEVICE vhci, _In_ WDFREQUEST request)
+{
+        const vhci::ioctl::filter_usb_request *in;
+        auto st = retrieve_input(request, in);
+        if (!NT_SUCCESS(st)) {
+                return st;
         }
 
         wdf::ObjectRef device;
         st = vhci::get_device(vhci, in->port, device);
         if (!NT_SUCCESS(st)) {
-                set_output(request, to_usbd_status(st));
                 return st;
         }
 
@@ -127,52 +138,53 @@ NTSTATUS usbip::filter::handle_usb_request(_In_ WDFDEVICE vhci, _In_ WDFREQUEST 
         auto &dev = *get_device_ctx(hdev);
 
         if (dev.id != in->device_id || get_flag(dev.unplugged)) {
-                set_output(request, USBD_STATUS_DEVICE_GONE);
                 return STATUS_DEVICE_NOT_CONNECTED;
         }
 
-        if (dev.is_isolated() && !session::is_filter_verified(dev)) {
+        if (session::is_filter_unverified(dev)) {
                 Trace(TRACE_LEVEL_ERROR,
                       "dev %04x, port %d, isolated filter request missing ude_filter verification; detaching",
                       ptr04x(hdev), dev.port);
-                device::async_detach_and_delete(hdev, false);
-                set_output(request, USBD_STATUS_INTERNAL_HC_ERROR);
-                return STATUS_ACCESS_DENIED;
-        }
 
-        if (dev.ep0 == WDF_NO_HANDLE) {
-                set_output(request, USBD_STATUS_INTERNAL_HC_ERROR);
-                return STATUS_INVALID_DEVICE_STATE;
+                device::async_detach_and_delete(hdev, false);
+                return STATUS_ACCESS_DENIED;
         }
 
         switch (in->op) {
         using vhci::ioctl::filter_usb_op;
         case filter_usb_op::select_configuration:
                 update_pipe_properties(dev, in->pipes, in->pipe_count);
-                st = device::set_configuration(hdev, request, in->config_value);
-                break;
+                return device::set_configuration(hdev, request, in->select_configuration.config_value);
         case filter_usb_op::select_interface:
                 update_pipe_properties(dev, in->pipes, in->pipe_count);
-                st = device::set_interface(hdev, request, in->interface_number, in->alternate_setting);
-                break;
+                return device::set_interface(hdev, request,
+                                in->select_interface.interface_number,
+                                in->select_interface.alternate_setting);
         case filter_usb_op::clear_endpoint_stall:
                 if (in->pipe_count) {
-                        st = STATUS_INVALID_PARAMETER;
-                } else if (auto endp_ref = find_endpoint(dev, in->pipe_handle)) {
-                        st = device::clear_endpoint_stall(endp_ref.get<UDECXUSBENDPOINT>(), request);
-                } else {
-                        Trace(TRACE_LEVEL_ERROR, "PipeHandle %04x not found", ptr04x(in->pipe_handle));
-                        st = STATUS_INVALID_HANDLE;
+                        return STATUS_INVALID_PARAMETER;
                 }
-                break;
+                if (auto ep = find_endpoint(dev, in->clear_endpoint_stall.pipe_handle)) {
+                        return device::clear_endpoint_stall(ep.get<UDECXUSBENDPOINT>(), request);
+                }
+                Trace(TRACE_LEVEL_ERROR, "PipeHandle %04x not found", ptr04x(in->clear_endpoint_stall.pipe_handle));
+                return STATUS_INVALID_HANDLE;
         default:
-                st = STATUS_INVALID_PARAMETER;
-                Trace(TRACE_LEVEL_ERROR, "Unexpected filter_usb_op %u", static_cast<unsigned>(in->op));
+                Trace(TRACE_LEVEL_ERROR, "Unexpected filter_usb_op %u", static_cast<unsigned int>(in->op));
+                return STATUS_INVALID_PARAMETER;
         }
+}
 
-        if (st != STATUS_PENDING && !NT_SUCCESS(st)) {
+} // namespace
+
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+NTSTATUS usbip::filter::handle_usb_request(_In_ WDFDEVICE vhci, _In_ WDFREQUEST request)
+{
+        auto st = do_handle_usb_request(vhci, request);
+        if (!(NT_SUCCESS(st) || st == STATUS_PENDING)) {
                 set_output(request, to_usbd_status(st));
         }
-
         return st;
 }

@@ -5,6 +5,7 @@
 #pragma once
 
 #include "context.h"
+#include "device.h"
 
 namespace usbip
 {
@@ -72,9 +73,7 @@ _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED void detach_all_devices(
         _In_ WDFDEVICE vhci,
-        _In_opt_ const device_owner *owner = nullptr,
-        _In_ bool session_logoff = false,
-        _In_ bool isolated_only = false);
+        _In_ const detach_all_options &opt = {});
 
 struct imported_device;
 enum class state;

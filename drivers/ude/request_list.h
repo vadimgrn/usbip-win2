@@ -34,7 +34,7 @@ PAGED void stop_request_timeout_timer(_Inout_ device_ctx &dev);
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-NTSTATUS init_request_ctx(_In_ WDFREQUEST request, _In_ UDECXUSBENDPOINT endpoint);
+NTSTATUS init_request_ctx(_In_ WDFREQUEST request, _In_ UDECXUSBDEVICE device);
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)

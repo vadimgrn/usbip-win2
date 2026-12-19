@@ -154,29 +154,31 @@ _IRQL_requires_(PASSIVE_LEVEL)
 PAGED NTSTATUS get_create_subject_token(_In_ IRP *irp, _Out_ PACCESS_TOKEN &token)
 {
         PAGED_CODE();
-        NT_ASSERT(irp);
 
+        NT_ASSERT(irp);
         token = nullptr;
 
-        if (auto stack = IoGetCurrentIrpStackLocation(irp);
-            stack->MajorFunction == IRP_MJ_CREATE) {
+        auto &stack = *IoGetCurrentIrpStackLocation(irp);
 
-                if (auto sc = stack->Parameters.Create.SecurityContext; sc && sc->AccessState) {
+        if (stack.MajorFunction != IRP_MJ_CREATE) {
+                return STATUS_NOT_FOUND;
+        }
 
-                        auto &subj = sc->AccessState->SubjectSecurityContext;
+        if (auto sc = stack.Parameters.Create.SecurityContext; sc && sc->AccessState) {
 
-                        if (subj.ClientToken) {
-                                if (subj.ImpersonationLevel < SecurityImpersonation) {
-                                        return STATUS_BAD_IMPERSONATION_LEVEL;
-                                }
-                                token = subj.ClientToken;
-                                return STATUS_SUCCESS;
+                auto &subj = sc->AccessState->SubjectSecurityContext;
+
+                if (subj.ClientToken) {
+                        if (subj.ImpersonationLevel < SecurityImpersonation) {
+                                return STATUS_BAD_IMPERSONATION_LEVEL;
                         }
+                        token = subj.ClientToken;
+                        return STATUS_SUCCESS;
+                }
 
-                        if (subj.PrimaryToken) {
-                                token = subj.PrimaryToken;
-                                return STATUS_SUCCESS;
-                        }
+                if (subj.PrimaryToken) {
+                        token = subj.PrimaryToken;
+                        return STATUS_SUCCESS;
                 }
         }
 
@@ -584,7 +586,7 @@ PAGED ULONG libdrv::get_create_requestor_session_id(_In_ IRP *irp)
         auto st = get_create_subject_token(irp, token);
 
         if (NT_SUCCESS(st)) {
-                auto id = session::invalid;
+                ULONG id;
                 st = SeQuerySessionIdToken(token, &id);
                 return NT_SUCCESS(st) ? id : session::invalid;
         } else if (st == STATUS_BAD_IMPERSONATION_LEVEL) {

@@ -69,10 +69,9 @@ PAGED void do_destroy(_Inout_ filter_ext &f)
         if (!f.is_hub()) {
                 if (f.is_device() && !IsListEmpty(&f.device.hub_entry)) {
                         auto &hub = f.parent->hub;
-                        ExAcquireFastMutex(&hub.children_lock);
+                        wdm::fast_mutex lck(hub.children_lock);
                         RemoveEntryList(&f.device.hub_entry);
                         InitializeListHead(&f.device.hub_entry);
-                        ExReleaseFastMutex(&hub.children_lock);
                 }
                 IoReleaseRemoveLock(&f.parent->remove_lock, f.self);
         } else if (auto &obj = f.hub.vhci) {
@@ -482,8 +481,7 @@ PAGED bool usbip::get_hub_port_isolation(
                 return false;
         }
 
-        bool found = false;
-        ExAcquireFastMutex(&hub.hub.children_lock);
+        wdm::fast_mutex lck(hub.hub.children_lock);
 
         for (auto e = hub.hub.children.Flink; e != &hub.hub.children; e = e->Flink) {
                 auto child = CONTAINING_RECORD(e, filter_ext, device.hub_entry);
@@ -493,13 +491,11 @@ PAGED bool usbip::get_hub_port_isolation(
 
                 if (child_port == port) {
                         iso = child_iso;
-                        found = true;
-                        break;
+                        return true;
                 }
         }
 
-        ExReleaseFastMutex(&hub.hub.children_lock);
-        return found;
+        return false;
 }
 
 _IRQL_requires_same_
@@ -509,11 +505,8 @@ PAGED vhci::isolation_data usbip::get_isolation(_Inout_ filter_ext &fltr)
         PAGED_CODE();
         NT_ASSERT(!fltr.is_hub());
 
-        ExAcquireFastMutex(&fltr.device.iso_lock);
-        auto iso = fltr.device.iso;
-        ExReleaseFastMutex(&fltr.device.iso_lock);
-
-        return iso;
+        wdm::fast_mutex lck(fltr.device.iso_lock);
+        return fltr.device.iso;
 }
 
 _IRQL_requires_same_
@@ -524,10 +517,9 @@ PAGED void usbip::get_device_isolation(
         PAGED_CODE();
         NT_ASSERT(!fltr.is_hub());
 
-        ExAcquireFastMutex(&fltr.device.iso_lock);
+        wdm::fast_mutex lck(fltr.device.iso_lock);
         port = fltr.device.port;
         iso = fltr.device.iso;
-        ExReleaseFastMutex(&fltr.device.iso_lock);
 }
 
 _IRQL_requires_same_
@@ -538,10 +530,9 @@ PAGED void usbip::set_device_isolation(
         PAGED_CODE();
         NT_ASSERT(!fltr.is_hub());
 
-        ExAcquireFastMutex(&fltr.device.iso_lock);
-        InterlockedExchange(reinterpret_cast<volatile LONG*>(&fltr.device.port), static_cast<LONG>(port));
+        wdm::fast_mutex lck(fltr.device.iso_lock);
+        InterlockedExchange(reinterpret_cast<LONG*>(&fltr.device.port), static_cast<LONG>(port));
         fltr.device.iso = iso;
-        ExReleaseFastMutex(&fltr.device.iso_lock);
 }
 
 /*
@@ -615,9 +606,8 @@ PAGED NTSTATUS usbip::do_add_device(
 
         if (fltr->is_device()) {
                 auto &hub = fltr->parent->hub;
-                ExAcquireFastMutex(&hub.children_lock);
+                wdm::fast_mutex lck(hub.children_lock);
                 InsertTailList(&hub.children, &fltr->device.hub_entry);
-                ExReleaseFastMutex(&hub.children_lock);
         }
 
         if (out_fltr) {

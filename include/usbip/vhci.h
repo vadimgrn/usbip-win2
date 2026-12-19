@@ -62,25 +62,10 @@ DEFINE_GUID(GUID_DEVINTERFACE_USBIP_VHCI,
 
 static_assert(sizeof(session::system) == sizeof(ULONG)); // session id type
 
-/*
- * An owner may possess both an active Terminal Server Session ID and a User SID
- * (e.g., interactive user-mode callers and user-isolated devices).
- * When evaluating ownership or access permissions, User SID (has_sid()) takes
- * precedence over Session ID (has_session()) because user identity is persistent
- * across logon sessions. Session ID serves as a fallback for session-only isolation.
- *
- * sid - User Account SID (TokenUser, S-1-5-21-...) of the device owner or caller.
- * In isolation_data::owner, this is populated only for isolation::user
- * (either the attaching caller's User SID or an explicit target user's SID).
- * It must remain empty (has_sid() == false) for isolation::session and
- * isolation::none, because access checks, persistent config matching, and
- * GET_IMPORTED_DEVICES rely on has_sid() to distinguish isolation::user from
- * isolation::session.
- */
 struct device_owner
 {
-        ULONG session_id;
-        sid_blob sid;
+        ULONG session_id; // Terminal Server Session ID
+        sid_blob sid;     // User account SID (TokenUser)
 
         constexpr auto has_session() const noexcept
         {
@@ -90,6 +75,11 @@ struct device_owner
         constexpr bool has_sid() const noexcept { return sid.length; }
 };
 
+/*
+ * In imported_device_config::iso (PLUGIN_HARDWARE, GET_IMPORTED_DEVICES),
+ * owner.sid is populated only for isolation::user and must be empty otherwise.
+ * Internal get_port_isolation::data also populates owner.sid for isolation::session.
+ */
 struct isolation_data
 {
         device_owner owner;
@@ -315,22 +305,34 @@ enum class filter_usb_op : UCHAR
 
 struct filter_pipe_mapping
 {
-        void *pipe_handle;
+        void *pipe_handle; // USBD_PIPE_HANDLE
         UCHAR endpoint_address;
 };
 
 struct filter_usb_request : base
 {
         LONG usbd_status; // OUT, USBD_STATUS
-        UINT64 device_id; // IN, matches get_port_isolation::device_id
-        void *pipe_handle; // IN, clear_endpoint_stall
         int port; // IN, >= 1
-        ULONG pipe_count; // IN, entries in pipes[] for select_configuration / select_interface
+        UINT64 device_id; // IN, matches get_port_isolation::device_id
+        ULONG pipe_count; // IN, entries in pipes[] for select_configuration/select_interface
         filter_usb_op op; // IN
-        UCHAR config_value; // IN, select_configuration (0 = unconfigured)
-        UCHAR interface_number; // IN, select_interface
-        UCHAR alternate_setting; // IN, select_interface
-        filter_pipe_mapping pipes[ANYSIZE_ARRAY]; // IN
+
+        union {
+                struct {
+                        UCHAR config_value; // 0 = unconfigured
+                } select_configuration;
+
+                struct {
+                        UCHAR interface_number;
+                        UCHAR alternate_setting;
+                } select_interface;
+
+                struct {
+                        void *pipe_handle;
+                } clear_endpoint_stall;
+        };
+
+        filter_pipe_mapping pipes[ANYSIZE_ARRAY]; // IN, select_configuration/select_interface
 
         static constexpr auto output_size() noexcept
         {
@@ -341,7 +343,7 @@ static_assert(offsetof_ex(filter_usb_request, usbd_status) == sizeof(base)); // 
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-inline auto filter_usb_request_size(_In_ ULONG pipe_count) noexcept
+constexpr auto filter_usb_request_size(_In_ ULONG pipe_count) noexcept
 {
         return offsetof_ex(filter_usb_request, pipes) + pipe_count*sizeof(*filter_usb_request::pipes);
 }

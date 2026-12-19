@@ -22,11 +22,16 @@ namespace usbip
 
 struct device_ctx_ext;
 
+struct detach_all_options
+{
+        const vhci::device_owner *owner{};
+        bool session_logoff{};
+        bool isolated_only{};
+};
+
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-void async_detach_and_delete_all(
-        _In_ WDFDEVICE vhci, _In_opt_ const vhci::device_owner *owner = nullptr,
-        _In_ bool session_logoff = false, _In_ bool isolated_only = false);
+void async_detach_and_delete_all(_In_ WDFDEVICE vhci, _In_ const detach_all_options &opt = {});
 
 } // namespace usbip
 
