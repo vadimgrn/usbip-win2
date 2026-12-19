@@ -76,6 +76,7 @@ void device_cleanup(_In_ WDFOBJECT object)
         NT_ASSERT(empty(&dev.pending_sends));
         NT_ASSERT(IsListEmpty(&dev.requests));
         NT_ASSERT(IsListEmpty(&dev.request_completions));
+        NT_ASSERT(!dev.next_timeout);
         NT_ASSERT(get_flag(dev.unplugged));
         NT_ASSERT(!dev.port);
         NT_ASSERT(!dev.recv_thread);
@@ -592,7 +593,12 @@ PAGED auto init_device(_In_ UDECXUSBDEVICE device, _Inout_ device_ctx &dev)
                 }
         }
 
-        return device::create_request_completion_dpc(device, dev);
+        auto st = device::create_request_completion_dpc(device, dev);
+        if (!NT_SUCCESS(st)) {
+                return st;
+        }
+
+        return device::create_request_timeout_timer(device, dev);
 }
 
 _IRQL_requires_same_
@@ -843,6 +849,7 @@ PAGED wdm::object_reference usbip::device::detach(
 
         cancel_all_sent_requests(dev);
         ExWaitForRundownProtectionRelease(&dev.sends_rundown);
+        stop_request_timeout_timer(dev);
 
         if (socket_closed) {
                 Trace(TRACE_LEVEL_INFORMATION, "dev %04x, connection closed", ptr04x(device));

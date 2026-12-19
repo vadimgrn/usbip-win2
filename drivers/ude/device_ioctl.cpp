@@ -169,22 +169,29 @@ void send_pending(_Inout_ device_ctx &dev)
         } while (!(empty(&dev.pending_sends) || InterlockedExchange(&dev.sending, true)));
 }
 
+struct send_options
+{
+        const URB *transfer_buffer{};
+        ULONG timeout_ms{};
+        bool log_setup{};
+};
+
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-auto send(_In_opt_ UDECXUSBENDPOINT endpoint, _Inout_ wsk_context_ptr &ctx, _Inout_ device_ctx &dev,
-        _In_ bool log_setup, _Inout_opt_ const URB* transfer_buffer = nullptr)
+auto send(_In_opt_ UDECXUSBENDPOINT endpoint, _Inout_ wsk_context_ptr &ctx, _In_ const send_options &opt = {})
 {
+        auto &dev = *ctx->dev;
         auto request = ctx->request; // can be WDF_NO_HANDLE, do not access after send
         auto &buf = ctx->wsk_buf;
 
-        auto st = prepare_wsk_buf(buf, *ctx, transfer_buffer);
+        auto st = prepare_wsk_buf(buf, *ctx, opt.transfer_buffer);
 
         if (!NT_SUCCESS(st)) {
                 return st;
         } else {
                 char str[DBG_USBIP_HDR_BUFSZ];
                 TraceEvents(TRACE_LEVEL_VERBOSE, FLAG_USBIP, "req %04x -> %Iu%s",
-                        ptr04x(request), buf.Length, dbg_usbip_hdr(str, sizeof(str), &ctx->hdr, log_setup));
+                        ptr04x(request), buf.Length, dbg_usbip_hdr(str, sizeof(str), &ctx->hdr, opt.log_setup));
         }
 
         libdrv::rundown_guard send_guard(dev.sends_rundown);
@@ -198,7 +205,7 @@ auto send(_In_opt_ UDECXUSBENDPOINT endpoint, _Inout_ wsk_context_ptr &ctx, _Ino
                 if (!NT_SUCCESS(st)) [[unlikely]] {
                         return st;
                 }
-                device::add_request_to_sent_list(dev, request, ctx->hdr.seqnum);
+                device::add_request_to_sent_list(dev, request, ctx->hdr.seqnum, opt.timeout_ms);
         }
 
         byteswap_header(ctx->hdr, swap_dir::host2net);
@@ -310,6 +317,8 @@ auto control_transfer(
                 endp.PipeHandle = r.PipeHandle;
         }
 
+        auto timeout_ms = urb.UrbHeader.Function == URB_FUNCTION_CONTROL_TRANSFER_EX ? r.Timeout : 0UL;
+
         {
                 char buf_flags[USBD_TRANSFER_FLAGS_BUFSZ];
                 char buf_setup[USB_SETUP_PKT_STR_BUFSZ];
@@ -318,7 +327,7 @@ auto control_transfer(
                         ptr04x(request), ptr04x(r.PipeHandle),
                         usbd_transfer_flags(buf_flags, sizeof(buf_flags), r.TransferFlags),
                         r.TransferBufferLength,
-                        urb.UrbHeader.Function == URB_FUNCTION_CONTROL_TRANSFER_EX ? r.Timeout : 0,
+                        timeout_ms,
                         usb_setup_pkt_str(buf_setup, sizeof(buf_setup), r.SetupPacket));
         }
 
@@ -361,7 +370,7 @@ auto control_transfer(
         static_assert(sizeof(ctx->hdr.cmd_submit.setup) == sizeof(pkt));
         RtlCopyMemory(ctx->hdr.cmd_submit.setup, &pkt, sizeof(pkt));
 
-        return send(endpoint, ctx, dev, true, &urb);
+        return send(endpoint, ctx, { .transfer_buffer = &urb, .timeout_ms = timeout_ms, .log_setup = true });
 }
 
 _IRQL_requires_same_
@@ -406,7 +415,7 @@ auto bulk_or_interrupt_transfer(
                 return st;
         }
 
-        return send(endpoint, ctx, dev, false, &urb);
+        return send(endpoint, ctx, { .transfer_buffer = &urb });
 }
 
 /*
@@ -506,7 +515,7 @@ auto isoch_transfer(
                 cmd->number_of_packets = r.NumberOfPackets;
         }
 
-        return send(endpoint, ctx, dev, false, &urb);
+        return send(endpoint, ctx, { .transfer_buffer = &urb });
 }
 
 _IRQL_requires_same_
@@ -570,7 +579,7 @@ auto send_ep0_out(
                 NT_ASSERT(is_transfer_dir_out(r));
         }
 
-        return ::send(dev.ep0, ctx, dev, true);
+        return ::send(dev.ep0, ctx, { .log_setup = true });
 }
 
 _IRQL_requires_same_
@@ -655,7 +664,7 @@ void usbip::device::send_cmd_unlink_and_complete(_In_ UDECXUSBDEVICE device, _In
                 TraceDbg("Unplugged, do not send unlink");
         } else if (auto ctx = wsk_context_ptr(&dev, WDFREQUEST(WDF_NO_HANDLE))) {
                 set_cmd_unlink_usbip_header(ctx->hdr, dev, req.seqnum);
-                ::send(WDF_NO_HANDLE, ctx, dev, false); // ignore error
+                ::send(WDF_NO_HANDLE, ctx); // ignore error
         } else {
                 Trace(TRACE_LEVEL_ERROR, "dev %04x, seqnum %u, wsk_context_ptr error", ptr04x(device), req.seqnum);
         }
