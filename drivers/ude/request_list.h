@@ -25,12 +25,21 @@ _IRQL_requires_(PASSIVE_LEVEL)
 PAGED NTSTATUS create_request_completion_dpc(_In_ UDECXUSBDEVICE device, _Inout_ device_ctx &dev);
 
 _IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED NTSTATUS create_request_timeout_timer(_In_ UDECXUSBDEVICE device, _Inout_ device_ctx &dev);
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED void stop_request_timeout_timer(_Inout_ device_ctx &dev);
+
+_IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS init_request_ctx(_In_ WDFREQUEST request, _In_ UDECXUSBENDPOINT endpoint);
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-void add_request_to_sent_list(_Inout_ device_ctx &dev, _In_ WDFREQUEST request, _In_ seqnum_t seqnum);
+void add_request_to_sent_list(
+        _Inout_ device_ctx &dev, _In_ WDFREQUEST request, _In_ seqnum_t seqnum, _In_ ULONG timeout_ms = 0);
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)

@@ -7,12 +7,15 @@
 #include "request_list.tmh"
 
 #include "context.h"
+#include "ioctl.h"
 #include "wsk_context.h"
 #include "device_ioctl.h"
+#include "urbtransfer.h"
 #include "wsk_receive.h"
 
 #include <libdrv/ioctl.h>
 #include <libdrv/lists.h>
+#include <libdrv/timeout.h>
 #include <libdrv/dbgcommon.h>
 
 namespace
@@ -40,6 +43,9 @@ inline void check_request_locked(_In_ [[maybe_unused]] const request_ctx &req)
 //      a request can only be marked cancelable after WskSend has completed and while still waiting in the sent list
         NT_ASSERT(!req.cancelable || (in_sent_list(req) && !req.send_completion_pending));
 
+//      a timeout deadline can only be armed while the request is waiting in the sent list after WskSend completed
+        NT_ASSERT(!req.timeout_due || (in_sent_list(req) && !req.send_completion_pending));
+
 //      once a response PDU claims the request, it is removed from the sent list and unmarked cancelable
         NT_ASSERT(!req.response_in_progress || (!in_sent_list(req) && !req.cancelable));
 
@@ -61,6 +67,28 @@ void remove_from_sent_list_locked(_Inout_ request_ctx &req)
         if (in_sent_list(req)) {
                 RemoveEntryList(&req.entry);
                 req.entry = {};
+        }
+        req.timeout_due = 0;
+}
+
+/*
+ * requests_lock must be held.
+ */
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void arm_timeout_timer_locked(_Inout_ device_ctx &dev, _In_ ULONGLONG deadline, _In_ ULONGLONG now)
+{
+        NT_ASSERT(deadline);
+
+        if (get_flag(dev.unplugged)) {
+                return;
+        }
+
+        if (!dev.next_timeout || deadline < dev.next_timeout) {
+                dev.next_timeout = deadline;
+                auto delta = deadline > now ? deadline - now : 1ULL;
+                auto due = wdm::make_timeout(static_cast<LONGLONG>(delta), wdm::period::relative);
+                WdfTimerStart(dev.request_timeout_timer, due.QuadPart);
         }
 }
 
@@ -206,6 +234,83 @@ void cancel(_In_ WDFREQUEST request)
         device::send_cmd_unlink_and_cancel(device, request);
 }
 
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+WDFREQUEST pop_expired_request(_Inout_ device_ctx &dev)
+{
+        auto now = KeQueryUnbiasedInterruptTime();
+        ULONGLONG earliest{};
+
+        wdf::spinlock lck(dev.requests_lock);
+
+        for (auto head = &dev.requests, entry = head->Flink; entry != head; ) {
+
+                auto next = entry->Flink;
+
+                if (auto &req = *CONTAINING_RECORD(entry, request_ctx, entry); !req.timeout_due) {
+                        // no timeout
+                } else if (req.timeout_due <= now) {
+                        remove_from_sent_list_locked(req);
+
+                        NT_ASSERT(!req.send_completion_pending);
+                        NT_ASSERT(!in_completion_queue(req));
+
+                        auto claimed = unmark_cancelable_locked(dev, req);
+                        check_request_locked(req);
+                        if (claimed) {
+                                return get_handle(&req);
+                        }
+                } else if (!earliest || req.timeout_due < earliest) {
+                        earliest = req.timeout_due;
+                }
+
+                entry = next;
+        }
+
+        dev.next_timeout = 0;
+        if (earliest) {
+                arm_timeout_timer_locked(dev, earliest, now);
+        }
+
+        return WDF_NO_HANDLE;
+}
+
+/*
+ * Enforces _URB_CONTROL_TRANSFER_EX::Timeout locally. USB/IP carries no URB
+ * timeout on the wire and Linux stub_rx.c submits asynchronous URBs via
+ * usb_submit_urb() without a timeout, so a device that neither replies nor
+ * stalls a control transfer (e.g. GET_DESCRIPTOR for MS OS String 0xEE) would
+ * hang enumeration or I/O indefinitely.
+ */
+_Function_class_(EVT_WDF_TIMER)
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void request_timeout_timer(_In_ WDFTIMER timer)
+{
+        auto device = static_cast<UDECXUSBDEVICE>(WdfTimerGetParentObject(timer));
+        auto &dev = *get_device_ctx(device);
+
+        while (auto request = pop_expired_request(dev)) {
+                auto &req = *get_request_ctx(request);
+
+                Trace(TRACE_LEVEL_WARNING, "dev %04x, req %04x, seqnum %u, timeout %lu ms expired",
+                        ptr04x(device), ptr04x(request), req.seqnum, req.timeout_ms);
+
+                auto st = STATUS_IO_TIMEOUT;
+
+                if (auto urb = try_get_urb(request)) {
+                        urb->UrbHeader.Status = USBD_STATUS_TIMEOUT;
+                        if (has_transfer_buffer(*urb)) {
+                                AsUrbTransfer(*urb).TransferBufferLength = 0;
+                                UdecxUrbSetBytesCompleted(request, 0);
+                        }
+                        st = STATUS_SUCCESS;
+                }
+
+                device::send_cmd_unlink_and_complete(device, request, st);
+        }
+}
+
 } // namespace
 
 
@@ -228,6 +333,38 @@ PAGED NTSTATUS usbip::device::create_request_completion_dpc(_In_ UDECXUSBDEVICE 
                 Trace(TRACE_LEVEL_ERROR, "WdfDpcCreate %!STATUS!", st);
         }
         return st;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED NTSTATUS usbip::device::create_request_timeout_timer(_In_ UDECXUSBDEVICE device, _Inout_ device_ctx &dev)
+{
+        PAGED_CODE();
+
+        WDF_TIMER_CONFIG cfg;
+        WDF_TIMER_CONFIG_INIT(&cfg, request_timeout_timer);
+        cfg.AutomaticSerialization = false;
+
+        WDF_OBJECT_ATTRIBUTES attr;
+        WDF_OBJECT_ATTRIBUTES_INIT(&attr);
+        attr.ParentObject = device;
+
+        auto st = WdfTimerCreate(&cfg, &attr, &dev.request_timeout_timer);
+        if (!NT_SUCCESS(st)) {
+                Trace(TRACE_LEVEL_ERROR, "WdfTimerCreate %!STATUS!", st);
+        }
+        return st;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED void usbip::device::stop_request_timeout_timer(_Inout_ device_ctx &dev)
+{
+        PAGED_CODE();
+
+        if (dev.request_timeout_timer) {
+                WdfTimerStop(dev.request_timeout_timer, true);
+        }
 }
 
 _IRQL_requires_same_
@@ -257,6 +394,7 @@ NTSTATUS usbip::device::init_request_ctx(_In_ WDFREQUEST request, _In_ UDECXUSBE
         NT_ASSERT(!in_completion_queue(*req));
         NT_ASSERT(!req->send_completion_pending);
         NT_ASSERT(!req->response_in_progress);
+        NT_ASSERT(!req->timeout_due);
 
         *req = request_ctx {
                 .endpoint = endpoint,
@@ -269,7 +407,8 @@ NTSTATUS usbip::device::init_request_ctx(_In_ WDFREQUEST request, _In_ UDECXUSBE
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-void usbip::device::add_request_to_sent_list(_Inout_ device_ctx &dev, _In_ WDFREQUEST request, _In_ seqnum_t seqnum)
+void usbip::device::add_request_to_sent_list(
+        _Inout_ device_ctx &dev, _In_ WDFREQUEST request, _In_ seqnum_t seqnum, _In_ ULONG timeout_ms)
 {
         auto &req = *get_request_ctx(request);
 
@@ -280,6 +419,7 @@ void usbip::device::add_request_to_sent_list(_Inout_ device_ctx &dev, _In_ WDFRE
 
         NT_ASSERT(is_valid_seqnum(seqnum));
         req.seqnum = seqnum;
+        req.timeout_ms = timeout_ms;
 
         NT_ASSERT(!req.send_completion_pending);
         req.send_completion_pending = true;
@@ -319,7 +459,7 @@ NTSTATUS usbip::device::on_send_complete(
                 NT_ASSERT(req.send_completion_pending);
 
                 if (req.seqnum != seqnum || !req.send_completion_pending) {
-                        return STATUS_INVALID_DEVICE_STATE;
+                        return STATUS_SUCCESS;
                 }
 
                 req.send_completion_pending = false;
@@ -344,6 +484,13 @@ NTSTATUS usbip::device::on_send_complete(
                         } else {
                                 req.cancelable = true;
                                 ++dev.cancelable_requests;
+
+                                if (req.timeout_ms && !get_flag(dev.unplugged)) {
+                                        auto now = KeQueryUnbiasedInterruptTime();
+                                        auto dur = req.timeout_ms*static_cast<ULONGLONG>(wdm::msec);
+                                        req.timeout_due = now + dur;
+                                        arm_timeout_timer_locked(dev, req.timeout_due, now);
+                                }
                         }
                 }
 
@@ -374,8 +521,7 @@ WDFREQUEST usbip::device::find_sent_request(_Inout_ device_ctx &dev, _In_ seqnum
                         continue;
                 }
 
-                RemoveEntryList(entry);
-                *entry = {};
+                remove_from_sent_list_locked(req);
 
                 NT_ASSERT(!in_completion_queue(req));
 
@@ -444,6 +590,7 @@ void usbip::device::cancel_all_sent_requests(_Inout_ device_ctx &dev, _In_ NTSTA
                         *entry = {};
 
                         auto &req = *CONTAINING_RECORD(entry, request_ctx, entry);
+                        req.timeout_due = 0;
 
                         if (unmark_cancelable_locked(dev, req)) {
                                 if (!req.terminal) {
@@ -457,6 +604,8 @@ void usbip::device::cancel_all_sent_requests(_Inout_ device_ctx &dev, _In_ NTSTA
 
                         check_request_locked(req);
                 }
+
+                dev.next_timeout = 0;
         }
 
         if (enqueue) {

@@ -176,6 +176,9 @@ struct device_ctx
         LIST_ENTRY requests; // list head, requests that are waiting for USBIP_RET_SUBMIT from a server
         WDFSPINLOCK requests_lock;
 
+        WDFTIMER request_timeout_timer;
+        ULONGLONG next_timeout; // earliest armed deadline in 100ns units, protected by requests_lock
+
         // requests whose terminal state is ready are completed by request_completion_dpc
         LIST_ENTRY request_completions; // protected by requests_lock
         WDFDPC request_completion_dpc;
@@ -249,6 +252,8 @@ struct request_ctx
 
         UDECXUSBENDPOINT endpoint;
         seqnum_t seqnum;
+        ULONG timeout_ms; // URB_FUNCTION_CONTROL_TRANSFER_EX::Timeout in milliseconds, 0 = none
+        ULONGLONG timeout_due; // KeQueryUnbiasedInterruptTime() deadline in 100ns units, 0 = none
 
         NTSTATUS completion_status;
         bool cancelable;
