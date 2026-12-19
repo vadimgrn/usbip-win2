@@ -38,7 +38,11 @@ reg add %LOG_UDE% /v Start /t REG_DWORD /d 1 /f
 reg add %LOG_FLT% /v Start /t REG_DWORD /d 1 /f
 reg add %LOG_VHCI_FLT% /v Start /t REG_DWORD /d 1 /f
 
-tracepdb.exe -f "C:\Program Files\USBip\*.pdb" -s -p %TEMP%\%NAME%
+rem pass the extracted symbols directory as the first argument, or edit the default below
+set SYMBOLS=%~1
+if "%SYMBOLS%"=="" set SYMBOLS=C:\Program Files\USBip\symbols
+
+tracepdb.exe -f "%SYMBOLS%\*.pdb" -s -p %TEMP%\%NAME%
 
 echo ##########################################
 echo ### Reboot the system to start logging ###

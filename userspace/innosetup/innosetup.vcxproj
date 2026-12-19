@@ -70,11 +70,13 @@
     <OutDir>$(SolutionDir)$(Platform)\$(Configuration)\</OutDir>
     <IntDir>$(Platform)\$(Configuration)\</IntDir>
     <InstallerStamp>$(IntDir)installer.stamp</InstallerStamp>
+    <SymbolsStamp>$(IntDir)symbols.stamp</SymbolsStamp>
   </PropertyGroup>
   <ItemDefinitionGroup>
   </ItemDefinitionGroup>
   <ItemGroup>
     <None Include="packages.config" />
+    <None Include="pack_symbols.cs" />
     <None Include="setup.iss" />
   </ItemGroup>
   <ItemGroup>
@@ -117,7 +119,6 @@
       <InstallerInputs Include="$(SolutionDir)userspace\resources\messages.h" />
       <InstallerInputs Include="$(OutDir)usbip.exe;$(OutDir)devnode.exe;$(OutDir)wusbip.exe" />
       <InstallerInputs Include="$(OutDir)*.dll;$(OutDir)libusbip.lib" />
-      <InstallerInputs Include="$(OutDir)*.pdb" Exclude="$(OutDir)wusbip.pdb;$(OutDir)libusbip_check.pdb" />
       <InstallerInputs Include="$(OutDir)package\*" />
       <InstallerInputs Include="$(OutDir)package.cer" Condition="Exists('$(OutDir)package.cer')" />
       <InstallerInputs Include="$([MSBuild]::EnsureTrailingSlash('$(VCToolsRedistInstallDir)'))vc_redist.$(Platform).exe" Condition="'$(VCToolsRedistInstallDir)' != ''" />
@@ -133,10 +134,39 @@
     <MakeDir Directories="$(IntDir)" Condition="!Exists('$(IntDir)')" />
     <Touch Files="$(InstallerStamp)" AlwaysCreate="true" />
   </Target>
+  <UsingTask TaskName="PackSymbolsTask"
+             TaskFactory="RoslynCodeTaskFactory"
+             AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <Task>
+      <Code Type="Class" Language="cs" Source="$(MSBuildThisFileDirectory)pack_symbols.cs" />
+    </Task>
+  </UsingTask>
+  <Target Name="PrepareSymbolsInputs">
+    <ItemGroup>
+      <_ExistingSymbols Include="$(OutDir)USBip-*-$(Configuration)-symbols.7z;$(OutDir)USBip-*-$(Configuration)-symbols.zip" />
+      <SymbolPdbFiles Include="$(OutDir)devnode.pdb;$(OutDir)libusbip.pdb;$(OutDir)resources.pdb;$(OutDir)usbip.pdb;$(OutDir)usbip2_filter.pdb;$(OutDir)usbip2_ude.pdb;$(OutDir)usbip2_vhci_flt.pdb;$(OutDir)wusbip.pdb" />
+      <SymbolsInputs Include="pack_symbols.cs;$(MSBuildProjectFile);$(OutDir)usbip.exe;@(SymbolPdbFiles)" />
+    </ItemGroup>
+    <Delete Files="$(SymbolsStamp)" Condition="'@(_ExistingSymbols)' == '' and Exists('$(SymbolsStamp)')" />
+  </Target>
+  <Target Name="PackSymbols"
+          BeforeTargets="AfterBuild"
+          DependsOnTargets="PrepareSymbolsInputs"
+          Inputs="@(SymbolsInputs)"
+          Outputs="$(SymbolsStamp)">
+    <PackSymbolsTask ExePath="$(OutDir)usbip.exe"
+                     Platform="$(Platform)"
+                     Configuration="$(Configuration)"
+                     PdbFiles="@(SymbolPdbFiles)"
+                     TarPath="$(SymbolsTarPath)" />
+    <MakeDir Directories="$(IntDir)" Condition="!Exists('$(IntDir)')" />
+    <Touch Files="$(SymbolsStamp)" AlwaysCreate="true" />
+  </Target>
   <Target Name="CleanInstaller" AfterTargets="CoreClean">
     <ItemGroup>
       <_InstallerCleanFiles Include="$(OutDir)USBip-*-$(Configuration).exe" />
-      <_InstallerCleanFiles Include="$(InstallerStamp)" />
+      <_InstallerCleanFiles Include="$(OutDir)USBip-*-$(Configuration)-symbols.7z;$(OutDir)USBip-*-$(Configuration)-symbols.zip" />
+      <_InstallerCleanFiles Include="$(InstallerStamp);$(SymbolsStamp)" />
     </ItemGroup>
     <Delete Files="@(_InstallerCleanFiles)" />
   </Target>

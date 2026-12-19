@@ -135,7 +135,6 @@ Name: "main"; Description: "Main Files"; Types: full compact custom; Flags: fixe
 Name: "client"; Description: "Client"; Types: full compact custom; Flags: fixed
 Name: "gui"; Description: "GUI"; Types: full
 Name: "sdk"; Description: "USBIP Software Development Kit"; Types: full
-Name: "pdb"; Description: "Program DataBase files"; Types: full
 
 [Icons]
 Name: "{group}\{#ProductName}"; Filename: "{app}\{#GuiExeName}"; Components: gui
@@ -153,11 +152,6 @@ Source: {#BuildDir + "*.dll"}; DestDir: "{app}"; Flags: ignoreversion; Component
 Source: {#SolutionDir + "userspace\libusbip\*.h"}; DestDir: "{app}\include\usbip"; Excludes: "resource.h"; Components: sdk
 Source: {#SolutionDir + "userspace\resources\messages.h"}; DestDir: "{app}\include\usbip"; Components: sdk
 Source: {#BuildDir + "libusbip.lib"}; DestDir: "{app}\lib"; Components: sdk
-
-Source: {#BuildDir + "*.pdb"}; DestDir: "{app}"; Excludes: "libusbip*.pdb, wusbip.pdb"; Components: pdb
-Source: {#BuildDir + "libusbip.pdb"}; DestDir: "{app}"; Components: pdb or sdk
-; Source: {#BuildDir + "wusbip.pdb"}; DestDir: "{app}"; Components: pdb and gui
-; wusbip.pdb is too large
 
 Source: {#BuildDir + "wusbip.exe"}; DestDir: "{app}"; Flags: ignoreversion; Components: gui
 

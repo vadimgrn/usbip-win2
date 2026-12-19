@@ -172,7 +172,7 @@ rd /S /Q "%APPDIR%"
 - WPP Software Tracing is used.
 - Use WDK tracing tools, such as TraceView, Tracelog, Tracefmt, and Tracepdb, to configure, start, and stop tracing sessions, and to display and filter trace messages.
 - These tools are included in the [Windows Driver Kit](https://learn.microsoft.com/en-us/windows-hardware/drivers/download-the-wdk#download-icon-step-3-install-windows-11-version-22h2-wdk).
-- **Select "Program DataBase files" under "Select Components" during USBip installation.**
+- Download and extract the matching `USBip-<version>-<arch>-release-symbols.7z` archive from [Releases](https://github.com/vadimgrn/usbip-win2/releases).
 - Enable verbose logging:
   - Run as Administrator: `%WINDIR%\system32\reg.exe add HKLM\SYSTEM\CurrentControlSet\Services\usbip2_ude\Parameters\Wdf /v VerboseOn /t REG_DWORD /d 1 /f`
   - Reboot the system.
@@ -183,13 +183,15 @@ rem change to your WDK version
 set PATH=%PATH%;C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64
 
 set NAME=usbip
+rem path to extracted symbols archive
+set SYMBOLS=C:\path\to\symbols
 
 tracelog.exe -stop %NAME%-flt
 tracelog.exe -stop %NAME%-ude
 tracelog.exe -stop %NAME%-vhci-flt
 
 del /F %NAME%-*.*
-tracepdb.exe -f "C:\Program Files\USBip\*.pdb" -s -p %TEMP%\%NAME%
+tracepdb.exe -f "%SYMBOLS%\*.pdb" -s -p %TEMP%\%NAME%
 
 tracelog.exe -start %NAME%-flt -guid #90c336ed-69fb-43d6-b800-1552d72d200b -f %NAME%-flt.etl -flag 0x3 -level 5
 tracelog.exe -start %NAME%-ude -guid #ed18c9c5-8322-48ae-bf78-d01d898a1562 -f %NAME%-ude.etl -flag 0xF -level 5
@@ -228,11 +230,12 @@ rem del /F sed*
 - Start a WPP tracing session for drivers as described in the previous section.
 - When a BSOD has occurred:
   - Reboot the PC if automatic restart is disabled.
+  - Extract the matching `USBip-<version>-<arch>-release-symbols.7z` archive if not already done.
   - Launch WinDbg (`WinDbg.exe`) as Administrator.
   - Press Ctrl+D to open the crash dump in `C:\Windows\MEMORY.DMP`.
-  - Run the following commands and copy the output:
+  - Run the following commands and copy the output (replace `C:\path\to\symbols` with the extracted symbols directory):
 ```
-.sympath+ C:\Program Files\USBip
+.sympath+ C:\path\to\symbols
 !wmitrace.searchpath +%TEMP%\usbip
 !analyze -v
 !wdfkd.wdfsearchpath %TEMP%\usbip
