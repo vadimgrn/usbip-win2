@@ -15,6 +15,7 @@
 
 #include <libusbip/persistent.h>
 #include <libusbip/src/file_ver.h>
+#include <libusbip/src/usb_ids.h>
 
 #include <wx/event.h>
 #include <wx/msgdlg.h>
@@ -158,29 +159,14 @@ void log(_In_ const wxTreeListCtrl &tree, _In_ wxTreeListItem dev, _In_ const wx
 
 auto load_license()
 {
-        wxString s;
-
-        auto hres = FindResource(nullptr, MAKEINTRESOURCE(IDR_LICENSE), RT_RCDATA);
-        if (!hres) {
+        win::Resource r(GetModuleHandle(nullptr), MAKEINTRESOURCE(IDR_LICENSE), RT_RCDATA);
+        if (!r) {
                 auto err = GetLastError();
-                return s = wxString::Format(_("FindResource error %lu\n%s"), err, wxSysErrorMsg(err));
+                return wxString::Format(_("Cannot load license resource\nError %lu\n%s"), err, wxSysErrorMsg(err));
         }
 
-        auto hmem = LoadResource(nullptr, hres);
-        if (!hmem) {
-                auto err = GetLastError();
-                return s = wxString::Format(_("LoadResource error %lu\n%s"), err, wxSysErrorMsg(err));
-        }
-
-        auto txt = LockResource(hmem);
-        if (!txt) {
-                auto err = GetLastError();
-                return s = wxString::Format(_("LockResource error %lu\n%s"), err, wxSysErrorMsg(err));
-        }
-
-        auto len = SizeofResource(nullptr, hres);
-
-        return s = wxString::FromAscii(static_cast<const char*>(txt), len);
+        auto txt = r.str();
+        return wxString::FromAscii(txt.data(), txt.size());
 }
 
 /*
@@ -430,7 +416,9 @@ auto get_exportable_devices(_In_ wxWindow *parent, _In_ const wxString &host, _I
         };
 
         auto msg = wxString::Format(L"%s:%s", host, port);
-        run_cancellable(parent, msg, _("Querying devices"), std::move(f));
+        if (!run_cancellable(parent, msg, _("Querying devices"), std::move(f))) {
+                return {};
+        }
 
         switch (err) {
         case ERROR_SUCCESS:
@@ -849,8 +837,8 @@ void MainFrame::on_device_state(_In_ DeviceStateEvent &event)
         auto [dc, flags] = make_device_columns(st);
         wxASSERT(flags);
 
-        if (auto &port = dc[COL_PORT]; !port.empty() && is_port_residual(st.state)) {
-                port.clear();
+        if (is_port_residual(st.state)) {
+                dc[COL_PORT].clear();
                 flags |= mkflag(COL_PORT);
         }
 
@@ -1077,6 +1065,9 @@ void MainFrame::on_log_verbose(wxCommandEvent &event)
 {
         bool checked = event.GetInt();
         m_log->SetLogLevel(checked ? VERBOSE_LOGLEVEL : DEFAULT_LOGLEVEL);
+        if (!checked) {
+                enable_library_log(false);
+        }
 }
 
 void MainFrame::on_log_library_update_ui(wxUpdateUIEvent &event)
@@ -1188,7 +1179,7 @@ DWORD MainFrame::attach(
                 }
         }
 
-        DWORD err{};
+        DWORD err = ERROR_CAN_NOT_COMPLETE;
         auto f = [this, &err, args = std::move(args), vhci = get_vhci().get()] (std::stop_token stoken)
         {
                 auto port = vhci::attach(vhci, args);
@@ -1200,7 +1191,9 @@ DWORD MainFrame::attach(
         };
 
         auto msg = wxString::Format(L"%s/%s", url, busid);
-        run_cancellable(this, msg, _("Attaching"), std::move(f), cancel_vhci_io);
+        if (!run_cancellable(this, msg, _("Attaching"), std::move(f), cancel_vhci_io)) {
+                return ERROR_CANCELLED;
+        }
 
         return err;
 }
@@ -1948,12 +1941,11 @@ void MainFrame::on_reload(wxCommandEvent &event)
         }
 }
 
-std::unique_ptr<wxMenu> MainFrame::create_menu(_In_ const menu_item_descr *items, _In_ int cnt)
+std::unique_ptr<wxMenu> MainFrame::create_menu(_In_ std::span<const menu_item_descr> items)
 {
         auto menu = std::make_unique<wxMenu>();
 
-        for (int i = 0; i < cnt; ++i) {
-                auto [id, src, handler] = items[i];
+        for (auto [id, src, handler]: items) {
                 if (id == wxID_SEPARATOR) {
                         menu->AppendSeparator();
                 } else if (src && clone_menu_item(*menu, id, *src) && handler) {
@@ -1987,7 +1979,7 @@ std::unique_ptr<wxMenu> MainFrame::create_tree_popup_menu()
                 { ID_EDIT_GEN_SERIAL, m_menu_edit, &MainFrame::on_edit_gen_serial },
         });
 
-        return create_menu(items.data(), items.size());
+        return create_menu(items);
 }
 
 void MainFrame::on_item_context_menu(wxTreeListEvent&)
@@ -2007,12 +1999,14 @@ void MainFrame::on_view_reset(wxCommandEvent&)
         wxMessageDialog dlg(this, _("Reset all settings and restart the app?"), _("Reset settings"),
                 wxOK | wxCANCEL | wxCANCEL_DEFAULT | wxICON_WARNING | wxCENTRE);
 
-        if (dlg.ShowModal() == wxID_CANCEL) {
+        if (dlg.ShowModal() != wxID_OK) {
                 return;
         }
 
         wxPersistenceManager::Get().DisableSaving();
-        wxConfig::Get()->DeleteGroup(L"Persistent_Options"); // FIXME: private key, defined in src\msw\regconf.cpp
+        if (auto cfg = wxConfig::Get()) {
+                cfg->DeleteGroup(L"Persistent_Options"); // FIXME: private key, defined in src\msw\regconf.cpp
+        }
         wxGetApp().delete_appearance();
 
         wchar_t** argv = wxGetApp().argv;

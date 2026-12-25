@@ -19,6 +19,16 @@ constexpr bool matches_source(_In_ ULONG current, _In_ std::optional<ULONG> expe
         return !expected || current == *expected;
 }
 
+bool contains_volume(
+        _In_ const std::vector<usbip::isolated_volume> &vols,
+        _In_ const usbip::isolated_volume &target) noexcept
+{
+        auto matches = [&target] (const auto &v) noexcept {
+                return v.drive_letter == target.drive_letter && v.nt_device == target.nt_device;
+        };
+        return std::ranges::any_of(vols, matches);
+}
+
 } // namespace
 
 
@@ -96,11 +106,16 @@ std::pair<DWORD, bool> VolumeIsolator::isolate_claimed(
 {
         auto vols = usbip::isolate_port_volumes(vhci, port, volume_isolation_timeout_ms, stoken);
         if (stoken.stop_requested()) {
-                erase_in_progress(port, expected_source_id);
-                if (vols) {
-                        usbip::cleanup_isolated_volumes(*vols);
+                auto removed = erase_in_progress(port, expected_source_id);
+                if (!expected_source_id) {
+                        if (vols) {
+                                usbip::cleanup_isolated_volumes(*vols);
+                        }
+                        if (removed) {
+                                usbip::vhci::detach(vhci, port);
+                        }
                 }
-                return {ERROR_SUCCESS, false};
+                return {ERROR_CANCELLED, false};
         }
 
         if (!vols) {
@@ -116,18 +131,28 @@ std::pair<DWORD, bool> VolumeIsolator::isolate_claimed(
         }
 
         bool still_active{};
+        std::vector<usbip::isolated_volume> displaced;
         {
                 std::scoped_lock lck(m_mtx);
                 if (auto it = m_in_progress.find(port);
                     it != m_in_progress.end() && matches_source(it->second, expected_source_id)) {
                         auto sid = it->second;
                         m_in_progress.erase(it);
-                        m_isolated[port] = { sid, std::move(*vols) };
+                        if (auto iso = m_isolated.find(port); iso != m_isolated.end()) {
+                                displaced = std::move(iso->second.second);
+                                auto in_new = [&vols] (const auto &v) noexcept { return contains_volume(*vols, v); };
+                                std::erase_if(displaced, in_new);
+                                iso->second = { sid, std::move(*vols) };
+                        } else {
+                                m_isolated.emplace(port, std::pair{ sid, std::move(*vols) });
+                        }
                         still_active = true;
                 }
         }
         if (!still_active) {
                 usbip::cleanup_isolated_volumes(*vols);
+        } else if (!displaced.empty()) {
+                usbip::cleanup_isolated_volumes(displaced);
         }
 
         return {ERROR_SUCCESS, still_active};

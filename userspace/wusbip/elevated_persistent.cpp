@@ -387,16 +387,6 @@ struct sid_deleter
         }
 };
 
-struct local_mem_deleter
-{
-        void operator()(_In_opt_ HLOCAL p) const noexcept
-        {
-                if (p) {
-                        LocalFree(p);
-                }
-        }
-};
-
 std::expected<std::vector<device_config>, DWORD> merge_persistent_devices(
         _In_ const std::vector<device_config> &existing,
         _In_ std::vector<device_config> desired,
@@ -446,32 +436,24 @@ bool usbip::is_current_process_admin() noexcept
 
 std::expected<std::string, DWORD> usbip::get_current_user_sid()
 {
-        HANDLE raw_tok{};
-        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw_tok)) {
+        alignas(TOKEN_USER) char buf[TOKEN_USER_MAX_SIZE];
+
+        DWORD actual{};
+        if (!GetTokenInformation(GetCurrentProcessToken(), TokenUser, buf, sizeof(buf), &actual)) {
                 return std::unexpected(GetLastError());
         }
-        Handle tok(raw_tok);
-
-        DWORD req_sz{};
-        if (!GetTokenInformation(tok.get(), TokenUser, nullptr, 0, &req_sz)) {
-                if (auto err = GetLastError(); err != ERROR_INSUFFICIENT_BUFFER) {
-                        return std::unexpected(err);
-                }
+        if (actual < sizeof(TOKEN_USER)) {
+                return std::unexpected(ERROR_INVALID_DATA);
         }
 
-        auto buf = std::make_unique_for_overwrite<BYTE[]>(req_sz);
-        if (!GetTokenInformation(tok.get(), TokenUser, buf.get(), req_sz, &req_sz)) {
-                return std::unexpected(GetLastError());
-        }
-
-        const auto &tu = *reinterpret_cast<const TOKEN_USER*>(buf.get());
-        char *raw_str{};
+        const auto &tu = *reinterpret_cast<const TOKEN_USER*>(buf);
+        LPSTR raw_str{};
         if (!ConvertSidToStringSidA(tu.User.Sid, &raw_str)) {
                 return std::unexpected(GetLastError());
         }
-        std::unique_ptr<char, local_mem_deleter> sid_str(raw_str);
+        HLocal sid_str(raw_str);
 
-        return std::string(sid_str.get());
+        return std::string(raw_str);
 }
 
 DWORD usbip::save_persistent_elevated(
@@ -509,7 +491,10 @@ DWORD usbip::save_persistent_elevated(
         if (!ShellExecuteExW(&sei)) {
                 return GetLastError();
         }
-        Handle proc(sei.hProcess);
+        NullableHandle proc(sei.hProcess);
+        if (!proc) {
+                return ERROR_CAN_NOT_COMPLETE;
+        }
 
         switch (WaitForSingleObject(proc.get(), 30'000)) {
         case WAIT_OBJECT_0: {

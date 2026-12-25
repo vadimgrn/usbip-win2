@@ -48,9 +48,9 @@ wxString make_server_url(_In_ const wxString &hostname, _In_ const wxString &ser
 
 bool split_server_url(_In_ const wxString &url, _Inout_ wxString &hostname, _Inout_ wxString &service);
 
-constexpr UINT32 make_devid(_In_ int busnum, _In_ int devnum) noexcept
+constexpr UINT32 make_devid(_In_ UINT32 busnum, _In_ UINT32 devnum) noexcept
 {
-        return (busnum << 16) | (devnum & USHRT_MAX);
+        return (busnum << 16) | (devnum & 0xFFFFU);
 }
 
 inline auto wstring_view(_In_ const wxString &s) noexcept
