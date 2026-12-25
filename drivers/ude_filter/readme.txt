@@ -15,12 +15,15 @@ The device stack of "USB Root Hub (USB 3.0)" located on "USBip 3.X Emulated Host
 \Driver\USBHUB3
 \Driver\usbip2_ude (PDO, filtered by \Driver\usbip2_vhci_flt)
 
-It catches IRP_MJ_PNP -> IRP_MN_QUERY_DEVICE_RELATIONS for this hub.
-For each newly added PDO (which is an emulated usb device) it creates Filter Device Object and catches
-IRP_MJ_INTERNAL_DEVICE_CONTROL -> IOCTL_INTERNAL_USB_SUBMIT_URB -> URB_FUNCTION_SELECT_CONFIGURATION | URB_FUNCTION_SELECT_INTERFACE.
+It catches IRP_MJ_PNP -> IRP_MN_QUERY_DEVICE_RELATIONS (BusRelations) on the virtual root hub
+(and on isolated composite/HID children) to attach Filter Device Objects.
+On each emulated USB device FiDO, it catches
+IRP_MJ_INTERNAL_DEVICE_CONTROL -> IOCTL_INTERNAL_USB_SUBMIT_URB for
+URB_FUNCTION_SELECT_CONFIGURATION, URB_FUNCTION_SELECT_INTERFACE, and pipe reset/clear-stall URBs.
 
-For each such request it creates _URB_CONTROL_TRANSFER_EX and passes it down.
-In such way usbip2_ude driver receives required information.
+After each such request completes down the stack, it sends INTERNAL_FILTER_USB_REQUEST
+directly to usbip2_ude so the host controller driver receives the updated configuration,
+interface, and pipe state.
 
 ### Historical notes (before usbip2_vhci_flt)
 

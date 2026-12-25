@@ -38,21 +38,24 @@ struct filter_ext
         IO_REMOVE_LOCK remove_lock;
         filter_ext *parent; // nullptr for root hub, hub for USB device, USB device or function for usbccgp/HidUsb child PDO
         DEVICE_RELATIONS *previous; // children (for root hub, composite parent device, or HidUsb function)
+        FAST_MUTEX children_lock;
+        LIST_ENTRY children; // direct child FiDOs linked via device.sibling_entry
+        LONG removing; // non-zero after IRP_MN_QUERY_REMOVE_DEVICE succeeds or IRP_MN_SURPRISE_REMOVAL
+        LONG surprise_removed; // non-zero after IRP_MN_SURPRISE_REMOVAL
         bool orig_secure_open; // true if target->Characteristics originally had FILE_DEVICE_SECURE_OPEN
 
         union {
                 struct {
                         DEVICE_OBJECT *vhci; // UDE host controller, must be dereferenced
-                        FAST_MUTEX children_lock;
-                        LIST_ENTRY children; // is_device() FiDOs linked via device.hub_entry
                 } hub; // is_hub()
 
                 struct {
                         FAST_MUTEX iso_lock;
-                        LIST_ENTRY hub_entry; // linked into parent->hub.children for is_device()
+                        LIST_ENTRY sibling_entry; // linked into parent->children for !is_hub()
                         vhci::isolation_data iso;
                         ULONG port;
                         UINT64 device_id; // valid only for is_device()
+                        LONG bus_present; // non-zero while PDO is still reported in parent->BusRelations
                 } device; // !is_hub() (both is_device() and is_function())
         };
 
@@ -157,6 +160,50 @@ inline ULONG get_device_port(_In_ const filter_ext &fltr)
         NT_ASSERT(!fltr.is_hub());
         return static_cast<ULONG>(InterlockedCompareExchange(
                 const_cast<LONG*>(reinterpret_cast<const LONG*>(&fltr.device.port)), 0, 0));
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+inline bool is_removing(_In_ const filter_ext &fltr)
+{
+        return InterlockedCompareExchange(const_cast<LONG*>(&fltr.removing), 0, 0) != 0;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+inline void set_removing(_Inout_ filter_ext &fltr, _In_ bool removing)
+{
+        InterlockedExchange(&fltr.removing, removing ? 1 : 0);
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+inline bool is_surprise_removed(_In_ const filter_ext &fltr)
+{
+        return InterlockedCompareExchange(const_cast<LONG*>(&fltr.surprise_removed), 0, 0) != 0;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+inline void set_surprise_removed(_Inout_ filter_ext &fltr, _In_ bool surprise_removed)
+{
+        InterlockedExchange(&fltr.surprise_removed, surprise_removed ? 1 : 0);
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+inline bool is_bus_present(_In_ const filter_ext &fltr)
+{
+        NT_ASSERT(!fltr.is_hub());
+        return InterlockedCompareExchange(const_cast<LONG*>(&fltr.device.bus_present), 0, 0) != 0;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+inline void set_bus_present(_Inout_ filter_ext &fltr, _In_ bool present)
+{
+        NT_ASSERT(!fltr.is_hub());
+        InterlockedExchange(&fltr.device.bus_present, present ? 1 : 0);
 }
 
 _IRQL_requires_same_

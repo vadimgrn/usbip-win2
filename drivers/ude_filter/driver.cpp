@@ -11,6 +11,7 @@
 #include "irp.h"
 #include "pnp.h"
 #include "int_dev_ctrl.h"
+#include "query_interface.h"
 
 #include <libdrv/dbgcommon.h>
 #include <libdrv/security.h>
@@ -32,6 +33,7 @@ PAGED void driver_unload(_In_ DRIVER_OBJECT *drvobj)
 {
         PAGED_CODE();
         Trace(TRACE_LEVEL_INFORMATION, "%04x", ptr04x(drvobj));
+        query_interface_cleanup();
         WPP_CLEANUP(drvobj);
 }
 
@@ -74,15 +76,13 @@ NTSTATUS dispatch_lower(_In_ DEVICE_OBJECT *devobj, _Inout_ IRP *irp)
 }
 
 _IRQL_requires_same_
-_IRQL_requires_max_(PASSIVE_LEVEL)
-PAGED auto is_user_access_allowed(_In_ const vhci::device_owner &owner, _In_ IRP *irp)
+_IRQL_requires_max_(APC_LEVEL)
+PAGED auto is_user_access_allowed(_In_ const vhci::device_owner &owner, _In_opt_ const sid_blob *caller_sid)
 {
         PAGED_CODE();
 
-        sid_blob sid;
-
-        return  NT_SUCCESS(get_requestor_sid(irp, sid)) &&
-                (is_service_sid(sid) || (owner.has_sid() && owner.sid == sid));
+        return  caller_sid &&
+                (is_service_sid(*caller_sid) || (owner.has_sid() && owner.sid == *caller_sid));
 }
 
 /*
@@ -92,27 +92,27 @@ PAGED auto is_user_access_allowed(_In_ const vhci::device_owner &owner, _In_ IRP
  * must fail closed. Session 0 callers are permitted only if their token is a built-in service SID.
  */
 _IRQL_requires_same_
-_IRQL_requires_max_(PASSIVE_LEVEL)
-PAGED auto is_session_access_allowed(_In_ const vhci::device_owner &owner, _In_ IRP *irp, _In_ ULONG session_id)
+_IRQL_requires_max_(APC_LEVEL)
+PAGED auto is_session_access_allowed(
+        _In_ const vhci::device_owner &owner, _In_opt_ const sid_blob *caller_sid, _In_ ULONG session_id)
 {
         PAGED_CODE();
 
         if (session_id == session::system) {
-                sid_blob sid;
-                auto st = get_requestor_sid(irp, sid);
-                return NT_SUCCESS(st) && is_service_sid(sid);
+                return caller_sid && is_service_sid(*caller_sid);
         }
 
         if (!(owner.has_session() && owner.session_id == session_id)) {
                 return false;
         }
 
-        return owner.has_sid() && is_user_access_allowed(owner, irp);
+        return owner.has_sid() && is_user_access_allowed(owner, caller_sid);
 }
 
 _IRQL_requires_same_
-_IRQL_requires_max_(PASSIVE_LEVEL)
-PAGED auto is_isolation_access_allowed(_In_ const vhci::isolation_data &iso, _In_ IRP *irp, _In_ ULONG session_id)
+_IRQL_requires_max_(APC_LEVEL)
+PAGED auto is_isolation_access_allowed(
+        _In_ const vhci::isolation_data &iso, _In_opt_ const sid_blob *caller_sid, _In_ ULONG session_id)
 {
         PAGED_CODE();
 
@@ -121,13 +121,28 @@ PAGED auto is_isolation_access_allowed(_In_ const vhci::isolation_data &iso, _In
         case isolation::none:
                 return true;
         case isolation::session:
-                return is_session_access_allowed(iso.owner, irp, session_id);
+                return is_session_access_allowed(iso.owner, caller_sid, session_id);
         case isolation::user:
-                return is_user_access_allowed(iso.owner, irp);
+                return is_user_access_allowed(iso.owner, caller_sid);
         }
 
         Trace(TRACE_LEVEL_ERROR, "invalid mode %d", static_cast<int>(iso.mode));
         return false;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(PASSIVE_LEVEL)
+PAGED auto is_isolation_access_allowed(_In_ const vhci::isolation_data &iso, _In_ IRP *irp, _In_ ULONG session_id)
+{
+        PAGED_CODE();
+
+        if (iso.mode == vhci::isolation::none) {
+                return true;
+        }
+
+        sid_blob sid;
+        auto st = get_requestor_sid(irp, sid);
+        return is_isolation_access_allowed(iso, NT_SUCCESS(st) ? &sid : nullptr, session_id);
 }
 
 _IRQL_requires_same_
@@ -177,12 +192,16 @@ PAGED bool is_hub_reset_allowed(_Inout_ filter_ext &hub, _In_ IRP *irp, _In_ ULO
         PAGED_CODE();
         NT_ASSERT(hub.is_hub());
 
-        wdm::fast_mutex lck(hub.hub.children_lock);
+        sid_blob sid;
+        auto st = get_requestor_sid(irp, sid);
+        const sid_blob *caller_sid = NT_SUCCESS(st) ? &sid : nullptr;
 
-        for (auto e = hub.hub.children.Flink; e != &hub.hub.children; e = e->Flink) {
-                auto child = CONTAINING_RECORD(e, filter_ext, device.hub_entry);
+        wdm::fast_mutex lck(hub.children_lock);
+
+        for (auto e = hub.children.Flink; e != &hub.children; e = e->Flink) {
+                auto child = CONTAINING_RECORD(e, filter_ext, device.sibling_entry);
                 auto iso = get_isolation(*child);
-                if (!is_isolation_access_allowed(iso, irp, session_id)) {
+                if (!is_isolation_access_allowed(iso, caller_sid, session_id)) {
                         return false;
                 }
         }
@@ -215,8 +234,8 @@ PAGED bool is_hub_ioctl_allowed(_Inout_ filter_ext &fltr, _In_ IRP *irp)
         }
 
         auto port = *static_cast<const ULONG*>(irp->AssociatedIrp.SystemBuffer);
-        if (!port) {
-                return true;
+        if (!(port && port <= static_cast<ULONG>(MAXINT))) {
+                return true; // invalid port number, let usbhub3 reject it
         }
 
         vhci::isolation_data iso;
@@ -308,6 +327,8 @@ CS_INIT EXTERN_C NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *drvobj, _In_ UNICODE_S
 
         WPP_INIT_TRACING(drvobj, RegistryPath);
         Trace(TRACE_LEVEL_INFORMATION, "%04x, '%!USTR!'", ptr04x(drvobj), RegistryPath);
+
+        query_interface_init();
 
         drvobj->DriverUnload = driver_unload;
         drvobj->DriverExtension->AddDevice = add_device;

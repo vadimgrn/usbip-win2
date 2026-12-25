@@ -206,7 +206,7 @@ NTSTATUS send_clear_endpoint_stall(
 {
         const auto &r = urb.UrbPipeRequest;
         if (r.Hdr.Length < sizeof(r)) {
-                Trace(TRACE_LEVEL_ERROR, "Invalid URB length %lu", r.Hdr.Length);
+                Trace(TRACE_LEVEL_ERROR, "Invalid URB length %hu", r.Hdr.Length);
                 fail_urb_irp(orig_irp, STATUS_INVALID_PARAMETER, USBD_STATUS_INVALID_PARAMETER);
                 return ContinueCompletion;
         }
@@ -311,12 +311,20 @@ NTSTATUS send_select_configuration(
 
         if (cd) {
                 auto intf = &r.Interface;
-                for (int i = 0; i < cd->bNumInterfaces && is_valid(intf, cfg_end); ++i, intf = next(intf)) {
+                int i{};
+                for (; i < cd->bNumInterfaces && is_valid(intf, cfg_end); ++i, intf = next(intf)) {
                         auto st = RtlULongAdd(pipe_count, intf->NumberOfPipes, &pipe_count);
                         if (!NT_SUCCESS(st)) {
                                 fail_urb_irp(orig_irp, STATUS_INVALID_PARAMETER, USBD_STATUS_INVALID_PARAMETER);
                                 return ContinueCompletion;
                         }
+                }
+
+                if (i != cd->bNumInterfaces) {
+                        Trace(TRACE_LEVEL_ERROR, "Invalid interface %d of %u in _URB_SELECT_CONFIGURATION",
+                              i, cd->bNumInterfaces);
+                        fail_urb_irp(orig_irp, STATUS_INVALID_PARAMETER, USBD_STATUS_INVALID_PARAMETER);
+                        return ContinueCompletion;
                 }
         }
 
@@ -334,11 +342,13 @@ NTSTATUS send_select_configuration(
 
                 ULONG idx{};
                 auto intf = &r.Interface;
-                for (int i = 0; i < cd->bNumInterfaces && is_valid(intf, cfg_end); ++i, intf = next(intf)) {
+                for (int i = 0; i < cd->bNumInterfaces; ++i, intf = next(intf)) {
+                        NT_ASSERT(is_valid(intf, cfg_end));
                         NT_ASSERT(idx + intf->NumberOfPipes <= pipe_count);
                         copy_pipes(req->pipes + idx, *intf);
                         idx += intf->NumberOfPipes;
                 }
+                NT_ASSERT(idx == pipe_count);
         }
 
         return send_request(fltr, vhci, lck, buf, buf_size, orig_irp);
@@ -482,6 +492,12 @@ auto vendor_class_to_control(_Inout_ URB &urb, _In_ UCHAR bmRequestType)
         auto &s = urb.UrbControlVendorClassRequest;
 
         static_assert(sizeof(d) == sizeof(s));
+        static_assert(offsetof(_URB_CONTROL_VENDOR_OR_CLASS_REQUEST, TransferFlags) ==
+                      offsetof(_URB_CONTROL_TRANSFER, TransferFlags));
+        static_assert(offsetof(_URB_CONTROL_VENDOR_OR_CLASS_REQUEST, RequestTypeReservedBits) ==
+                      offsetof(_URB_CONTROL_TRANSFER, SetupPacket));
+        static_assert(offsetof(_URB_CONTROL_VENDOR_OR_CLASS_REQUEST, Reserved1) ==
+                      offsetof(_URB_CONTROL_TRANSFER, SetupPacket) + 6);
         NT_ASSERT(d.Hdr.Length >= sizeof(d));
 
         legacy_ctrl_context ctx;
@@ -610,8 +626,9 @@ NTSTATUS usbip::int_dev_ctrl(_In_ DEVICE_OBJECT *devobj, _In_ IRP *irp)
 
         if (DeviceIoControlCode(irp) == IOCTL_INTERNAL_USB_SUBMIT_URB) {
                 auto urb = urb_from_irp(irp);
-                if (!urb) {
-                        Trace(TRACE_LEVEL_ERROR, "dev %04x, submit URB has no URB pointer", ptr04x(fltr.self));
+                if (!urb || urb->UrbHeader.Length < sizeof(urb->UrbHeader)) {
+                        Trace(TRACE_LEVEL_ERROR, "dev %04x, invalid URB (%04x, Length %hu)",
+                              ptr04x(fltr.self), ptr04x(urb), urb ? urb->UrbHeader.Length : USHORT{});
                         return CompleteRequest(irp, STATUS_INVALID_PARAMETER);
                 }
 

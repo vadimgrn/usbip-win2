@@ -37,6 +37,8 @@ PAGED auto init(_Inout_ filter_ext &f, _In_opt_ filter_ext *parent)
 {
         PAGED_CODE();
         IoInitializeRemoveLock(&f.remove_lock, unique_ptr::pooltag, 0, 0);
+        ExInitializeFastMutex(&f.children_lock);
+        InitializeListHead(&f.children);
 
         if (parent) {
                 auto st = IoAcquireRemoveLock(&parent->remove_lock, f.self);
@@ -46,11 +48,9 @@ PAGED auto init(_Inout_ filter_ext &f, _In_opt_ filter_ext *parent)
                 }
                 f.parent = parent;
                 ExInitializeFastMutex(&f.device.iso_lock);
-                InitializeListHead(&f.device.hub_entry);
+                InitializeListHead(&f.device.sibling_entry);
                 f.device.iso.mode = isolation_invalid;
-        } else {
-                ExInitializeFastMutex(&f.hub.children_lock);
-                InitializeListHead(&f.hub.children);
+                f.device.bus_present = 1;
         }
 
         return STATUS_SUCCESS;
@@ -65,13 +65,15 @@ PAGED void do_destroy(_Inout_ filter_ext &f)
 {
         PAGED_CODE();
         destroy_relations(f.previous);
+        NT_ASSERT(IsListEmpty(&f.children));
 
         if (!f.is_hub()) {
-                if (f.is_device() && !IsListEmpty(&f.device.hub_entry)) {
-                        auto &hub = f.parent->hub;
-                        wdm::fast_mutex lck(hub.children_lock);
-                        RemoveEntryList(&f.device.hub_entry);
-                        InitializeListHead(&f.device.hub_entry);
+                {
+                        wdm::fast_mutex lck(f.parent->children_lock);
+                        if (!IsListEmpty(&f.device.sibling_entry)) {
+                                RemoveEntryList(&f.device.sibling_entry);
+                                InitializeListHead(&f.device.sibling_entry);
+                        }
                 }
                 IoReleaseRemoveLock(&f.parent->remove_lock, f.self);
         } else if (auto &obj = f.hub.vhci) {
@@ -137,8 +139,8 @@ PAGED auto get_device_property_string(
         str = {};
         *buf = L'\0';
 
-        ULONG req_sz;
-        DEVPROPTYPE type;
+        ULONG req_sz{};
+        DEVPROPTYPE type{};
         auto st = IoGetDevicePropertyData(pdo, &key, LOCALE_NEUTRAL, 0,
                         (cch - 1)*sizeof(*buf), buf, &req_sz, &type);
 
@@ -146,8 +148,12 @@ PAGED auto get_device_property_string(
                 return st;
         }
 
-        NT_ASSERT(type == DEVPROP_TYPE_STRING);
-        buf[cch - 1] = L'\0';
+        if (type != DEVPROP_TYPE_STRING || (req_sz % sizeof(*buf)) != 0) {
+                return STATUS_OBJECT_TYPE_MISMATCH;
+        }
+
+        auto written_cch = req_sz / sizeof(*buf);
+        buf[min(written_cch, cch - 1)] = L'\0';
 
         return RtlUnicodeStringInit(&str, buf);
 }
@@ -252,7 +258,14 @@ PAGED DEVICE_RELATIONS* usbip::clone_relations(_In_ const DEVICE_RELATIONS &src)
         unique_ptr ptr(uninitialized, PagedPool, sz);
 
         if (ptr) {
-                RtlCopyMemory(ptr.get(), &src, sz);
+                auto dst = ptr.get<DEVICE_RELATIONS>();
+                if (src.Count) {
+                        auto copy_sz = offsetof(DEVICE_RELATIONS, Objects) +
+                                       static_cast<size_t>(src.Count) * sizeof(*src.Objects);
+                        RtlCopyMemory(dst, &src, copy_sz);
+                } else {
+                        *dst = {};
+                }
 
                 for (ULONG i = 0; i < src.Count; ++i) {
                         NT_ASSERT(src.Objects[i]);
@@ -405,6 +418,11 @@ PAGED NTSTATUS usbip::query_port_isolation(
                 *device_id = 0;
         }
 
+        if (port <= 0) {
+                Trace(TRACE_LEVEL_ERROR, "invalid port %d", port);
+                return STATUS_INVALID_PARAMETER;
+        }
+
         DEVICE_OBJECT *vhci;
         auto st = get_vhci_device(hub, vhci);
         if (!NT_SUCCESS(st)) {
@@ -481,10 +499,10 @@ PAGED bool usbip::get_hub_port_isolation(
                 return false;
         }
 
-        wdm::fast_mutex lck(hub.hub.children_lock);
+        wdm::fast_mutex lck(hub.children_lock);
 
-        for (auto e = hub.hub.children.Flink; e != &hub.hub.children; e = e->Flink) {
-                auto child = CONTAINING_RECORD(e, filter_ext, device.hub_entry);
+        for (auto e = hub.children.Flink; e != &hub.children; e = e->Flink) {
+                auto child = CONTAINING_RECORD(e, filter_ext, device.sibling_entry);
                 ULONG child_port{};
                 vhci::isolation_data child_iso;
                 get_device_isolation(*child, child_port, child_iso);
@@ -604,10 +622,9 @@ PAGED NTSTATUS usbip::do_add_device(
         Trace(TRACE_LEVEL_INFORMATION, "FiDO %04x, pdo %04x (DeviceType %#lx), target %04x (DeviceType %#lx)",
                 ptr04x(fido), ptr04x(pdo), pdo->DeviceType, ptr04x(target), target->DeviceType);
 
-        if (fltr->is_device()) {
-                auto &hub = fltr->parent->hub;
-                wdm::fast_mutex lck(hub.children_lock);
-                InsertTailList(&hub.children, &fltr->device.hub_entry);
+        if (!fltr->is_hub()) {
+                wdm::fast_mutex lck(fltr->parent->children_lock);
+                InsertTailList(&fltr->parent->children, &fltr->device.sibling_entry);
         }
 
         if (out_fltr) {
