@@ -24,7 +24,7 @@
     <ProjectGuid>{0B54108E-9FB0-45EA-B252-CEBC68A5CCF0}</ProjectGuid>
     <Keyword>Win32Proj</Keyword>
     <WindowsTargetPlatformVersion />
-    <SolutionDir Condition="'$(SolutionDir)' == ''">$(MSBuildProjectDirectory)\..\..\</SolutionDir>
+    <SolutionDir Condition="'$(SolutionDir)' == ''">$([MSBuild]::EnsureTrailingSlash($([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\..\..'))))</SolutionDir>
     <DisableFastUpToDateCheck>true</DisableFastUpToDateCheck>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
@@ -83,22 +83,27 @@
     <ProjectReference Include="..\..\drivers\package\package.vcxproj">
       <Project>{b7b9ac6f-45cc-4c98-9136-3d6e8f50ad1c}</Project>
       <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+      <AdditionalProperties>SolutionDir=$(SolutionDir)</AdditionalProperties>
     </ProjectReference>
     <ProjectReference Include="..\devnode\devnode.vcxproj">
       <Project>{7a610672-f2ef-4048-883a-41195d0977dc}</Project>
       <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+      <AdditionalProperties>SolutionDir=$(SolutionDir)</AdditionalProperties>
     </ProjectReference>
     <ProjectReference Include="..\resources\resources.vcxproj">
       <Project>{ef113e88-152a-4eb5-811c-1d499c3248a0}</Project>
       <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+      <AdditionalProperties>SolutionDir=$(SolutionDir)</AdditionalProperties>
     </ProjectReference>
     <ProjectReference Include="..\usbip\usbip.vcxproj">
       <Project>{36cee68d-d6cf-4413-978c-794488f44555}</Project>
       <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+      <AdditionalProperties>SolutionDir=$(SolutionDir)</AdditionalProperties>
     </ProjectReference>
     <ProjectReference Include="..\wusbip\wusbip.vcxproj">
       <Project>{dcee5171-b4d9-d234-64b0-4a94110b21fe}</Project>
       <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+      <AdditionalProperties>SolutionDir=$(SolutionDir)</AdditionalProperties>
     </ProjectReference>
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
@@ -111,14 +116,14 @@
   </Target>
   <Target Name="PrepareInstallerInputs">
     <ItemGroup>
-      <_ExistingInstaller Include="$(OutDir)USBip-*-$(Configuration).exe" />
+      <_ExistingInstaller Include="$(OutDir)USBip-*-$(Platform)-$(Configuration).exe" />
       <InstallerInputs Include="setup.iss;$(MSBuildProjectFile)" />
       <InstallerInputs Include="48.bmp;64.bmp;128.bmp;164.bmp;192.bmp;256.bmp;384.bmp;512.bmp" />
       <InstallerInputs Include="$(SolutionDir)LICENSE.txt;$(SolutionDir)README.md" />
       <InstallerInputs Include="$(SolutionDir)userspace\libusbip\*.h" Exclude="$(SolutionDir)userspace\libusbip\resource.h" />
       <InstallerInputs Include="$(SolutionDir)userspace\resources\messages.h" />
       <InstallerInputs Include="$(OutDir)usbip.exe;$(OutDir)devnode.exe;$(OutDir)wusbip.exe" />
-      <InstallerInputs Include="$(OutDir)*.dll;$(OutDir)libusbip.lib" />
+      <InstallerInputs Include="$(OutDir)libusbip.dll;$(OutDir)resources.dll;$(OutDir)libusbip.lib" />
       <InstallerInputs Include="$(OutDir)package\*" />
       <InstallerInputs Include="$(OutDir)package.cer" Condition="Exists('$(OutDir)package.cer')" />
       <InstallerInputs Include="$([MSBuild]::EnsureTrailingSlash('$(VCToolsRedistInstallDir)'))vc_redist.$(Platform).exe" Condition="'$(VCToolsRedistInstallDir)' != ''" />
@@ -130,6 +135,10 @@
           DependsOnTargets="PrepareInstallerInputs"
           Inputs="@(InstallerInputs)"
           Outputs="$(InstallerStamp)">
+    <ItemGroup>
+      <_StaleInstallers Include="$(OutDir)USBip-*-$(Platform)-$(Configuration).exe" />
+    </ItemGroup>
+    <Delete Files="@(_StaleInstallers)" />
     <Exec Command="&quot;$(InnoSetupCompiler)&quot; /DSolutionDir=&quot;$(SolutionDir)&quot; /DPlatform=$(Platform) /DConfiguration=$(Configuration) /DExePath=&quot;$(OutDir)usbip.exe&quot; /DGuiExePath=&quot;$(OutDir)wusbip.exe&quot; /DVCToolsRedistInstallDir=&quot;$(VCToolsRedistInstallDir)&quot; setup.iss" />
     <MakeDir Directories="$(IntDir)" Condition="!Exists('$(IntDir)')" />
     <Touch Files="$(InstallerStamp)" AlwaysCreate="true" />
@@ -143,7 +152,7 @@
   </UsingTask>
   <Target Name="PrepareSymbolsInputs">
     <ItemGroup>
-      <_ExistingSymbols Include="$(OutDir)USBip-*-$(Configuration)-symbols.7z;$(OutDir)USBip-*-$(Configuration)-symbols.zip" />
+      <_ExistingSymbols Include="$(OutDir)USBip-*-$(Platform)-$(Configuration)-symbols.7z;$(OutDir)USBip-*-$(Platform)-$(Configuration)-symbols.zip" />
       <SymbolPdbFiles Include="$(OutDir)devnode.pdb;$(OutDir)libusbip.pdb;$(OutDir)resources.pdb;$(OutDir)usbip.pdb;$(OutDir)usbip2_filter.pdb;$(OutDir)usbip2_ude.pdb;$(OutDir)usbip2_vhci_flt.pdb;$(OutDir)wusbip.pdb" />
       <SymbolsInputs Include="pack_symbols.cs;$(MSBuildProjectFile);$(OutDir)usbip.exe;@(SymbolPdbFiles)" />
     </ItemGroup>
@@ -164,8 +173,8 @@
   </Target>
   <Target Name="CleanInstaller" AfterTargets="CoreClean">
     <ItemGroup>
-      <_InstallerCleanFiles Include="$(OutDir)USBip-*-$(Configuration).exe" />
-      <_InstallerCleanFiles Include="$(OutDir)USBip-*-$(Configuration)-symbols.7z;$(OutDir)USBip-*-$(Configuration)-symbols.zip" />
+      <_InstallerCleanFiles Include="$(OutDir)USBip-*-$(Platform)-$(Configuration).exe" />
+      <_InstallerCleanFiles Include="$(OutDir)USBip-*-$(Platform)-$(Configuration)-symbols.7z;$(OutDir)USBip-*-$(Platform)-$(Configuration)-symbols.zip;$(OutDir)USBip-*-$(Platform)-$(Configuration)-symbols.*.tmp" />
       <_InstallerCleanFiles Include="$(InstallerStamp);$(SymbolsStamp)" />
     </ItemGroup>
     <Delete Files="@(_InstallerCleanFiles)" />

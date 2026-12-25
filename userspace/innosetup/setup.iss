@@ -1,7 +1,7 @@
 ; Copyright (c) 2023-2026 Vadym Hrynchyshyn <vadimgrn@gmail.com>
 
-#if Ver < EncodeVer(7,1,0,0)
-        #error This script requires Inno Setup 7.1.0 or later
+#if Ver < EncodeVer(7,1,1,0)
+        #error This script requires Inno Setup 7.1.1 or later
 #endif
 
 #ifdef SolutionDir
@@ -29,7 +29,7 @@
 #endif
 
 #if !FileExists(ExePath)
-        #error File not found: ExePath
+        #pragma error "File not found: " + ExePath
 #endif
 
 #ifndef GuiExePath
@@ -37,14 +37,23 @@
 #endif
 
 #if !FileExists(GuiExePath)
-        #error File not found: GuiExePath
+        #pragma error "File not found: " + GuiExePath
 #endif
 
 #ifndef VCToolsRedistInstallDir
-        #error Use option /DVCToolsRedistInstallDir
+        #error Use option /DVCToolsRedistInstallDir=<path>
+#endif
+
+#if VCToolsRedistInstallDir == ""
+        #error Use option /DVCToolsRedistInstallDir=<path>
 #endif
 
 #define VCToolsRedistExe "vc_redist." + Platform + ".exe"
+#define VCToolsRedistPath AddBackslash(VCToolsRedistInstallDir) + VCToolsRedistExe
+
+#if !FileExists(VCToolsRedistPath)
+        #pragma error "File not found: " + VCToolsRedistPath
+#endif
 
 #define AppExeName ExtractFileName(ExePath)
 #define GuiExeName ExtractFileName(GuiExePath)
@@ -67,15 +76,18 @@
 ; But it is required during the development.
 #define CertFileName "package.cer"
 #define CertFilePath BuildDir + CertFileName
-#define CertThumbprint "adee898dfb328eab1a839227a6cd8a1400e0822f"
 
 ; whether drivers are signed by the project's test certificate
 #define TEST_SIGNED_DRIVERS
 
 #define INSTALL_TEST_CERTIFICATE Defined(TEST_SIGNED_DRIVERS)
 
-#if INSTALL_TEST_CERTIFICATE && !FileExists(CertFilePath)
-        #error File not found: CertFilePath
+#if INSTALL_TEST_CERTIFICATE
+        #if !FileExists(CertFilePath)
+                #pragma error "File not found: " + CertFilePath
+        #endif
+        ; package.cer is DER-encoded, so its SHA-1 hash equals the Windows certificate thumbprint
+        #define CertThumbprint GetSHA1OfFile(CertFilePath)
 #endif
 
 #if Platform == "arm64"
@@ -140,19 +152,20 @@ Name: "{commondesktop}\{#ProductName}"; Filename: "{app}\{#GuiExeName}"; Tasks: 
 
 [Files]
 
-Source: {#SolutionDir + "Readme.md"}; DestDir: "{app}"; Flags: isreadme; Components: main
+Source: {#SolutionDir + "README.md"}; DestDir: "{app}"; Flags: isreadme; Components: main
 
-Source: {#BuildDir + "usbip.exe"}; DestDir: "{app}"; Flags: ignoreversion; Components: main
+Source: {#ExePath}; DestDir: "{app}"; Flags: ignoreversion; Components: main
 Source: {#BuildDir + "devnode.exe"}; DestDir: "{app}"; Flags: ignoreversion; Components: main
-Source: {#BuildDir + "*.dll"}; DestDir: "{app}"; Flags: ignoreversion; Components: main
+Source: {#BuildDir + "libusbip.dll"}; DestDir: "{app}"; Flags: ignoreversion; Components: main
+Source: {#BuildDir + "resources.dll"}; DestDir: "{app}"; Flags: ignoreversion; Components: main
 
 Source: {#SolutionDir + "userspace\libusbip\*.h"}; DestDir: "{app}\include\usbip"; Excludes: "resource.h"; Components: sdk
 Source: {#SolutionDir + "userspace\resources\messages.h"}; DestDir: "{app}\include\usbip"; Components: sdk
 Source: {#BuildDir + "libusbip.lib"}; DestDir: "{app}\lib"; Components: sdk
 
-Source: {#BuildDir + "wusbip.exe"}; DestDir: "{app}"; Flags: ignoreversion; Components: gui
+Source: {#GuiExePath}; DestDir: "{app}"; Flags: ignoreversion; Components: gui
 
-Source: {#AddBackslash(VCToolsRedistInstallDir) + VCToolsRedistExe}; DestDir: "{tmp}"; Flags: nocompression; Components: main
+Source: {#VCToolsRedistPath}; DestDir: "{tmp}"; Flags: nocompression; Components: main
 Source: {#BuildDir + "package\*"}; DestDir: "{tmp}"; Components: client
 
 #if INSTALL_TEST_CERTIFICATE
@@ -217,7 +230,11 @@ begin
 
   Status := NtQuerySystemInformation(SystemCodeIntegrityInformation, Info, SizeOf(Info), RetLen);
   if Status = 0 then
-    Result := (Info.CodeIntegrityOptions and CODEINTEGRITY_OPTION_TESTSIGN) <> 0
+  begin
+    Result := (Info.CodeIntegrityOptions and CODEINTEGRITY_OPTION_TESTSIGN) <> 0;
+    if not Result then
+      Log(Format('Test signing mode is disabled (CodeIntegrityOptions=0x%.8x)', [Info.CodeIntegrityOptions]));
+  end
   else
     Log(Format('NtQuerySystemInformation(SystemCodeIntegrityInformation) failed with NTSTATUS 0x%.8x', [Status]));
 end;
@@ -246,10 +263,16 @@ begin
     Scheduler := CreateOleObject('Schedule.Service');
     Scheduler.Connect();
     RootFolder := Scheduler.GetFolder('\');
+  except
+    Log('Failed to connect to Task Scheduler: ' + GetExceptionMessage());
+    Exit;
+  end;
+
+  try
     RootFolder.DeleteTask('{#DetachTaskName}', 0);
     Log('Detach task unregistered successfully');
   except
-    Log('Failed to unregister detach task: ' + GetExceptionMessage());
+    Log('Detach task was not removed (may not exist): ' + GetExceptionMessage());
   end;
 end;
 
@@ -268,13 +291,52 @@ begin
     UnregisterDetachTask();
 end;
 
+const
+  TASKKILL_NOT_FOUND = 128;
+
 procedure StopRunningApps();
 var
   ResultCode: Integer;
 begin
   Log('Stopping running applications');
+  if ExecSysTool('taskkill.exe', '/IM "{#GuiExeName}"', ResultCode) then
+  begin
+    if ResultCode = 0 then
+    begin
+      Log('Sent close signal to {#GuiExeName}; waiting for graceful exit');
+      Sleep(1000);
+    end
+    else if ResultCode = TASKKILL_NOT_FOUND then
+      Log('{#GuiExeName} is not running')
+    else
+      Log(Format('taskkill (graceful) returned exit code %d', [ResultCode]));
+  end;
+
   if ExecSysTool('taskkill.exe', '/F /IM "{#GuiExeName}" /IM "{#AppExeName}"', ResultCode) then
-    Log(Format('taskkill returned exit code %d', [ResultCode]));
+  begin
+    if ResultCode = TASKKILL_NOT_FOUND then
+      Log('No running application processes found')
+    else
+      Log(Format('taskkill /F returned exit code %d', [ResultCode]));
+  end;
+end;
+
+function IsOemInfName(const InfName: String): Boolean;
+var
+  LowerName: String;
+  I, Len: Integer;
+begin
+  Result := False;
+  LowerName := Lowercase(InfName);
+  Len := Length(LowerName);
+  if (Len < 8) or (Copy(LowerName, 1, 3) <> 'oem') or (Copy(LowerName, Len - 3, 4) <> '.inf') then
+    Exit;
+
+  for I := 4 to Len - 4 do
+    if (LowerName[I] < '0') or (LowerName[I] > '9') then
+      Exit;
+
+  Result := True;
 end;
 
 const
@@ -284,6 +346,12 @@ procedure DeleteOemInf(const InfName, SourceInfo: String);
 var
   ResultCode: Integer;
 begin
+  if not IsOemInfName(InfName) then
+  begin
+    Log(Format('Skipping invalid OEM INF name "%s" (%s)', [InfName, SourceInfo]));
+    Exit;
+  end;
+
   Log(Format('Deleting OEM driver %s (%s)', [InfName, SourceInfo]));
   if ExecSysTool('pnputil.exe', '/delete-driver "' + InfName + '" /uninstall /force', ResultCode) then
   begin
@@ -314,10 +382,16 @@ var
   I, J, Count: Integer;
   OemName, KeyName: String;
 begin
-  if not RegGetSubkeyNames(HKEY_LOCAL_MACHINE_64, DriverPackagesKey, Names) then
+  Count := GetArrayLength(DriverNames);
+  if Count = 0 then
     Exit;
 
-  Count := GetArrayLength(DriverNames);
+  if not RegGetSubkeyNames(HKEY_LOCAL_MACHINE_64, DriverPackagesKey, Names) then
+  begin
+    Log('Failed to enumerate registry key: ' + DriverPackagesKey);
+    Exit;
+  end;
+
   SetArrayLength(ExactInfs, Count);
   SetArrayLength(Prefixes, Count);
   for J := 0 to Count - 1 do
@@ -348,15 +422,14 @@ end;
 procedure DeleteOemDriversFromFileSearch(const DriverNames: TArrayOfString);
 var
   FindRec: TFindRec;
-  CatFiles, SysFiles: TArrayOfString;
+  CatFiles, SysFiles, MatchedInfs, MatchedDrivers: TArrayOfString;
   InfDir, InfPath, CatVal: String;
-  J, Count: Integer;
+  I, J, Count, MatchCount: Integer;
 begin
-  InfDir := ExpandConstant('{win}\INF\');
-  if not FindFirst(InfDir + 'oem*.inf', FindRec) then
+  Count := GetArrayLength(DriverNames);
+  if Count = 0 then
     Exit;
 
-  Count := GetArrayLength(DriverNames);
   SetArrayLength(CatFiles, Count);
   SetArrayLength(SysFiles, Count);
   for J := 0 to Count - 1 do
@@ -364,10 +437,16 @@ begin
     CatFiles[J] := DriverNames[J] + '.cat';
     SysFiles[J] := DriverNames[J] + '.sys';
   end;
+  MatchCount := 0;
+
+  InfDir := ExpandConstant('{win}\INF\');
+  if not FindFirst(InfDir + 'oem*.inf', FindRec) then
+    Exit;
 
   try
     repeat
-      if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0 then
+      if ((FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0) and
+         IsOemInfName(FindRec.Name) then
       begin
         InfPath := InfDir + FindRec.Name;
         CatVal := RemoveQuotes(StripInfComment(GetIniString('Version', 'CatalogFile', '', InfPath)));
@@ -377,7 +456,11 @@ begin
              SameText(CatVal, DriverNames[J]) or
              (StripInfComment(GetIniString('SourceDisksFiles', SysFiles[J], '', InfPath)) <> '') then
           begin
-            DeleteOemInf(FindRec.Name, DriverNames[J]);
+            SetArrayLength(MatchedInfs, MatchCount + 1);
+            SetArrayLength(MatchedDrivers, MatchCount + 1);
+            MatchedInfs[MatchCount] := FindRec.Name;
+            MatchedDrivers[MatchCount] := DriverNames[J];
+            Inc(MatchCount);
             Break;
           end;
         end;
@@ -386,6 +469,9 @@ begin
   finally
     FindClose(FindRec);
   end;
+
+  for I := 0 to MatchCount - 1 do
+    DeleteOemInf(MatchedInfs[I], MatchedDrivers[I]);
 end;
 
 // Both registry lookup and file search are intentionally executed sequentially
@@ -420,6 +506,11 @@ begin
   Result := True;
 end;
 
+function IsExistingExe(const Path: String): Boolean;
+begin
+  Result := (Path <> '') and SameText(ExtractFileExt(Path), '.exe') and FileExists(Path);
+end;
+
 function ExtractUninstallExePath(UninstStr: String; var UninstPath: String): Boolean;
 var
   LowerStr, Candidate: String;
@@ -437,14 +528,18 @@ begin
     Delete(UninstStr, 1, 1);
     P := Pos('"', UninstStr);
     if P > 0 then
-      UninstPath := Trim(Copy(UninstStr, 1, P - 1))
+      Candidate := Trim(Copy(UninstStr, 1, P - 1))
     else
-      UninstPath := Trim(UninstStr);
-    Result := (UninstPath <> '') and FileExists(UninstPath);
+      Candidate := Trim(UninstStr);
+    if IsExistingExe(Candidate) then
+    begin
+      UninstPath := Candidate;
+      Result := True;
+    end;
     Exit;
   end;
 
-  if FileExists(UninstStr) then
+  if IsExistingExe(UninstStr) then
   begin
     UninstPath := UninstStr;
     Result := True;
@@ -455,26 +550,19 @@ begin
   // misidentifying directory names containing '.exe' as the executable
   LowerStr := Lowercase(UninstStr);
   Len := Length(LowerStr);
-  for I := Len - 3 downto 1 do
+  for I := Len - 4 downto 1 do
   begin
     if (Copy(LowerStr, I, 4) = '.exe') and
-       ((I + 3 = Len) or (UninstStr[I + 4] = ' ')) then
+       ((UninstStr[I + 4] = ' ') or (UninstStr[I + 4] = #9)) then
     begin
       Candidate := Trim(Copy(UninstStr, 1, I + 3));
-      if FileExists(Candidate) then
+      if IsExistingExe(Candidate) then
       begin
         UninstPath := Candidate;
         Result := True;
         Exit;
       end;
     end;
-  end;
-
-  P := Pos(' ', UninstStr);
-  if P > 0 then
-  begin
-    UninstPath := Trim(Copy(UninstStr, 1, P - 1));
-    Result := (UninstPath <> '') and FileExists(UninstPath);
   end;
 end;
 
@@ -487,26 +575,15 @@ begin
     ExtractUninstallExePath(UninstStr, UninstPath);
 end;
 
-// Check if an existing version of USBip is installed and locate its uninstaller
-function GetInstalledUninstallerPath(var UninstPath: String): Boolean;
-begin
-  Result := QueryInstalledUninstaller(HKEY_LOCAL_MACHINE_64, UninstPath) or
-            QueryInstalledUninstaller(HKEY_LOCAL_MACHINE_32, UninstPath);
-end;
-
 const
   UninstParams = '/VERYSILENT /NORESTART /SUPPRESSMSGBOXES';
+  UninstDeleteWaitAttempts = 50;
 
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+function RunPreviousUninstaller(const UninstPath: String): String;
 var
-  UninstPath: String;
   ExitCode, I: Integer;
 begin
   Result := '';
-  if not GetInstalledUninstallerPath(UninstPath) then
-    Exit;
-
-  StopRunningApps();
   Log('Uninstalling previous package: ' + UninstPath + ' ' + UninstParams);
   if not Exec(UninstPath, UninstParams, '', SW_HIDE, ewWaitUntilTerminated, ExitCode) then
   begin
@@ -524,11 +601,35 @@ begin
 
   Log('Installed package uninstall completed successfully');
   I := 0;
-  while FileExists(UninstPath) and (I < 20) do
+  while FileExists(UninstPath) and (I < UninstDeleteWaitAttempts) do
   begin
     Sleep(100);
     Inc(I);
   end;
   if FileExists(UninstPath) then
     Log('Warning: previous uninstaller still exists after waiting: ' + UninstPath);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  UninstPath64, UninstPath32: String;
+  Has64, Has32: Boolean;
+begin
+  Result := '';
+  Has64 := QueryInstalledUninstaller(HKEY_LOCAL_MACHINE_64, UninstPath64);
+  Has32 := QueryInstalledUninstaller(HKEY_LOCAL_MACHINE_32, UninstPath32);
+  if not (Has64 or Has32) then
+    Exit;
+
+  StopRunningApps();
+
+  if Has64 then
+  begin
+    Result := RunPreviousUninstaller(UninstPath64);
+    if Result <> '' then
+      Exit;
+  end;
+
+  if Has32 and (not (Has64 and SameText(UninstPath32, UninstPath64))) and FileExists(UninstPath32) then
+    Result := RunPreviousUninstaller(UninstPath32);
 end;

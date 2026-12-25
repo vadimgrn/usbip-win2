@@ -20,6 +20,7 @@ enum wait_unit : LONGLONG
 };
 
 enum class period { absolute, relative };
+
 /*
  * Timeout value for KeWaitForSingleObject and other. 
  */
