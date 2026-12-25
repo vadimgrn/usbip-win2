@@ -73,7 +73,7 @@ bool usbip::cmd_port(const port_args &args)
         std::vector<int> map_ports;
 
         for (const auto &d: *devices) {
-                assert(d.port);
+                assert(d.port > 0);
                 if (args.ports.empty() || remaining.erase(d.port)) {
                         if (!header_printed) {
                                 header_printed = true;
@@ -84,9 +84,8 @@ bool usbip::cmd_port(const port_args &args)
                         if (persistent) {
                                 if (d.config.iso_mode == isolation::session) {
                                         if (args.ports.empty()) {
-                                                std::println(stderr,
-                                                        "warning: skipping port {}: session-isolated devices cannot be stashed as persistent",
-                                                        d.port);
+                                                log::warning("skipping port {}: session-isolated devices cannot be stashed as persistent",
+                                                             d.port);
                                         } else {
                                                 log::error("port {} is session-isolated and cannot be stashed as persistent; use '--isolate user'",
                                                            d.port);

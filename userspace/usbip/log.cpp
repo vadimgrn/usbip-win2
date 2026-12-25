@@ -4,6 +4,7 @@
 
 #include "log.h"
 
+#include <atomic>
 #include <cstdio>
 #include <print>
 #include <windows.h>
@@ -11,7 +12,7 @@
 namespace
 {
 
-bool g_debug;
+std::atomic<bool> g_debug{};
 
 bool set_color_support() noexcept
 {
@@ -55,12 +56,12 @@ void usbip::log::init() noexcept
 
 void usbip::log::set_debug(bool enable) noexcept
 {
-        g_debug = enable;
+        g_debug.store(enable, std::memory_order_relaxed);
 }
 
 bool usbip::log::is_debug() noexcept
 {
-        return g_debug;
+        return g_debug.load(std::memory_order_relaxed);
 }
 
 void usbip::log::critical(std::string_view msg)
@@ -83,16 +84,26 @@ void usbip::log::verror(std::string_view fmt, std::format_args args)
         error(std::vformat(fmt, args));
 }
 
+void usbip::log::warning(std::string_view msg)
+{
+        print_msg("\x1b[33mwarning\x1b[0m", "warning", msg);
+}
+
+void usbip::log::vwarning(std::string_view fmt, std::format_args args)
+{
+        warning(std::vformat(fmt, args));
+}
+
 void usbip::log::debug(std::string_view msg)
 {
-        if (g_debug) {
+        if (g_debug.load(std::memory_order_relaxed)) {
                 print_msg("\x1b[36mdebug\x1b[0m", "debug", msg);
         }
 }
 
 void usbip::log::vdebug(std::string_view fmt, std::format_args args)
 {
-        if (g_debug) {
+        if (g_debug.load(std::memory_order_relaxed)) {
                 debug(std::vformat(fmt, args));
         }
 }

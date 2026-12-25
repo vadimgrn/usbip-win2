@@ -33,6 +33,15 @@ void error(std::format_string<Args...> fmt, Args&&... args)
         verror(fmt.get(), std::make_format_args(args...));
 }
 
+void warning(std::string_view msg);
+void vwarning(std::string_view fmt, std::format_args args);
+
+template <typename... Args>
+void warning(std::format_string<Args...> fmt, Args&&... args)
+{
+        vwarning(fmt.get(), std::make_format_args(args...));
+}
+
 void debug(std::string_view msg);
 void vdebug(std::string_view fmt, std::format_args args);
 
