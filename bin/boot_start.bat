@@ -1,7 +1,8 @@
 @echo off
+setlocal
 
 rem change to your WDK version
-set PATH=%PATH%;C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64
+set "PATH=%PATH%;C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64"
 
 set NAME=usbip
 
@@ -39,10 +40,10 @@ reg add %LOG_FLT% /v Start /t REG_DWORD /d 1 /f
 reg add %LOG_VHCI_FLT% /v Start /t REG_DWORD /d 1 /f
 
 rem pass the extracted symbols directory as the first argument, or edit the default below
-set SYMBOLS=%~1
-if "%SYMBOLS%"=="" set SYMBOLS=C:\Program Files\USBip\symbols
+set "SYMBOLS=%~1"
+if not defined SYMBOLS set "SYMBOLS=%ProgramFiles%\USBip\symbols"
 
-tracepdb.exe -f "%SYMBOLS%\*.pdb" -s -p %TEMP%\%NAME%
+tracepdb.exe -f "%SYMBOLS%\*.pdb" -s -p "%TEMP%\%NAME%"
 
 echo ##########################################
 echo ### Reboot the system to start logging ###

@@ -1,19 +1,19 @@
 CodeQL and the Static Tools Logo Test
 
-mkdir D:/codeql-home
-cd D:/codeql-home
+mkdir D:\codeql-home
+cd /d D:\codeql-home
 
 # Select the appropriate CodeQL version for your driver
-# CLI_VERSION(2.20.1), microsoft/windows-drivers PACK_VERSION(1.8.0)
+# CLI_VERSION(2.20.1), microsoft/windows-drivers PACK_VERSION(1.8.2)
 
-# Download and extract required CLI_VERSION of codeql-win64.zip
+# Download and extract the required CLI_VERSION of codeql-win64.zip
 
 cd codeql
 codeql pack download microsoft/cpp-queries@0.0.4
-codeql pack download microsoft/windows-drivers@1.8.0
+codeql pack download microsoft/windows-drivers@1.8.2
 
-run "Developer Command Prompt for VS"
-cd usbip-win2/whlk
+Open "Developer Command Prompt for VS"
+cd /d usbip-win2\whlk
 run.bat
 
-Use https://jsonformatter.org to format .sarif
+Use https://jsonformatter.org to format .sarif files (run.bat formats them automatically).
