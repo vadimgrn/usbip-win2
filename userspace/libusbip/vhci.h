@@ -159,7 +159,7 @@ namespace usbip::vhci
 USBIP_API Handle open(_In_ bool overlapped = false);
 
 /**
- * @param dev handle of the driver device
+ * @param dev handle of the driver device opened for serialized (non-overlapped) I/O
  * @return imported devices if the result contains a value, otherwise call GetLastError()
  */
 USBIP_API std::optional<std::vector<imported_device>> get_imported_devices(_In_ HANDLE dev);
@@ -171,7 +171,7 @@ struct attach_args
 };
 
 /**
- * @param dev handle of the driver device
+ * @param dev handle of the driver device opened for serialized (non-overlapped) I/O
  * @param args arguments
  * @return hub port number, >= 1. Call GetLastError() if zero is returned.
  * @note Does not call isolate_port_volumes(). Attach only triggers virtual hardware
@@ -187,7 +187,7 @@ struct attach_args
 USBIP_API int attach(_In_ HANDLE dev, _In_ const attach_args &args);
 
 /**
- * @param dev handle of the driver device
+ * @param dev handle of the driver device opened for serialized (non-overlapped) I/O
  * @param location stop attach attempts to this device or stop all active attach attempts if NULL
  * @return number of canceled requests, call GetLastError() if -1 is returned
  */
@@ -198,7 +198,7 @@ enum { port_all = -1 };
 /**
  * Detaches a port. Automatically cleans up any session-isolated volumes before detaching.
  *
- * @param dev handle of the driver device
+ * @param dev handle of the driver device opened for serialized (non-overlapped) I/O
  * @param port hub port number starting from 1
  *        port_all - detach all ports
  * @return call GetLastError() if false is returned

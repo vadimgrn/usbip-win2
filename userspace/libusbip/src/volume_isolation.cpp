@@ -19,12 +19,21 @@
 
 #include <thread>
 #include <algorithm>
+#include <mutex>
 
 namespace
 {
 
 using namespace usbip;
 static_assert(max_device_id_len == MAX_DEVICE_ID_LEN);
+
+// Leaf lock synchronizing drive-letter lookup, definition, and removal within the process.
+std::mutex g_drive_letter_mtx;
+
+constexpr bool is_drive_letter(_In_ wchar_t ch) noexcept
+{
+        return (ch >= L'A' && ch <= L'Z') || (ch >= L'a' && ch <= L'z');
+}
 
 constexpr DWORD win32_from_hresult(_In_ HRESULT hr) noexcept
 {
@@ -70,14 +79,16 @@ auto to_dos_device_name(_In_ std::wstring_view path) noexcept
 }
 
 /*
- * Resolves a volume GUID path to its target NT device path (e.g. \Device\HarddiskVolumeN).
+ * Resolves a volume path — either a Win32 volume GUID path (`\\?\Volume{guid}\`)
+ * or a `GUID_DEVINTERFACE_VOLUME` device interface symbolic link (`\\?\STORAGE#Volume#...`)
+ * — to its target NT device path (e.g. \Device\HarddiskVolumeN) via QueryDosDevice.
  * Returns std::nullopt on failure (logged to debug output); callers skip unresolvable
  * volumes as non-viable candidates during discovery without requiring error codes.
  *
- * Volume{guid} resolves to a single NT target (\Device\HarddiskVolumeN, ~25 chars),
+ * Volume paths resolve to a single NT target (\Device\HarddiskVolumeN, ~25 chars),
  * so MAX_PATH easily fits the multi-string result.
  *
- * @param vol_guid_path volume GUID path
+ * @param vol_guid_path volume GUID path or GUID_DEVINTERFACE_VOLUME symbolic link
  * @see to_dos_device_name
  */
 std::optional<std::wstring> resolve_volume_device(_In_ std::wstring_view vol_guid_path)
@@ -153,6 +164,15 @@ DWORD sleep_or_cancel(_In_ DWORD ms, _In_opt_ HANDLE cancel_event) noexcept
         }
 }
 
+DWORD remaining_sleep_ms(
+        _In_ std::chrono::steady_clock::time_point deadline,
+        _In_ std::chrono::steady_clock::time_point now,
+        _In_ DWORD max_ms) noexcept
+{
+        auto rem = std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count();
+        return rem <= 0 ? 0 : static_cast<DWORD>(std::min<long long>(rem, max_ms));
+}
+
 /*
  * Repeatedly invokes `probe()` until it returns a ready result (non-nullopt) or error,
  * `cancel_event` is signaled (ERROR_CANCELLED), or `deadline` expires (WAIT_TIMEOUT).
@@ -179,11 +199,13 @@ auto poll_until(
                         return std::move(*r);
                 }
 
-                if (std::chrono::steady_clock::now() >= deadline) {
+                auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) {
                         return std::unexpected(WAIT_TIMEOUT);
                 }
 
-                if (auto err = sleep_or_cancel(interval_ms, cancel_event)) {
+                if (auto ms = remaining_sleep_ms(deadline, now, interval_ms);
+                    auto err = sleep_or_cancel(ms, cancel_event)) {
                         return std::unexpected(err);
                 }
         }
@@ -228,21 +250,15 @@ int get_device_address(_In_ DEVINST devinst) noexcept
                 return 0;
         }
 
-        DEVPROPTYPE typ;
-        ULONG port;
+        DEVPROPTYPE typ{};
+        ULONG port{};
         ULONG len = sizeof(port);
 
         auto ret = CM_Get_DevNode_Property(devinst, &DEVPKEY_Device_Address, &typ,
                                            reinterpret_cast<BYTE*>(&port), &len, 0);
 
-        if (ret != CR_SUCCESS) {
-                return 0;
-        }
-
-        assert(typ == DEVPROP_TYPE_UINT32);
-        assert(len == sizeof(port));
-
-        return static_cast<int>(port);
+        return ret == CR_SUCCESS && typ == DEVPROP_TYPE_UINT32 && len == sizeof(port) ?
+               static_cast<int>(port) : 0;
 }
 
 /*
@@ -283,26 +299,55 @@ auto get_disk_port_number(_In_ DEVINST disk_devinst, _In_ DEVINST vhci_devinst) 
 std::optional<std::wstring> get_device_interface_path(_In_ HDEVINFO di, _In_ SP_DEVICE_INTERFACE_DATA &idata)
 {
         DWORD req_sz{};
-        [[maybe_unused]] auto ok = SetupDiGetDeviceInterfaceDetail(di, &idata, nullptr, 0, &req_sz, nullptr);
-        assert(!ok);
+        if (SetupDiGetDeviceInterfaceDetail(di, &idata, nullptr, 0, &req_sz, nullptr)) {
+                assert(!"SetupDiGetDeviceInterfaceDetail");
+                return std::nullopt;
+        }
 
         if (auto err = GetLastError(); err != ERROR_INSUFFICIENT_BUFFER) {
                 libusbip::output("SetupDiGetDeviceInterfaceDetail error {}", err);
                 return std::nullopt;
         }
 
+        SP_DEVICE_INTERFACE_DETAIL_DATA *detail;
+
+        if (req_sz < sizeof(*detail)) {
+                return std::nullopt;
+        }
+
         auto buf = std::make_unique_for_overwrite<BYTE[]>(req_sz);
 
-        auto &detail = *reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA*>(buf.get());
-        detail.cbSize = sizeof(detail);
+        detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA*>(buf.get());
+        detail->cbSize = sizeof(*detail);
 
-        if (!SetupDiGetDeviceInterfaceDetail(di, &idata, &detail, req_sz, nullptr, nullptr)) {
+        if (!SetupDiGetDeviceInterfaceDetail(di, &idata, detail, req_sz, nullptr, nullptr)) {
                 auto err = GetLastError();
                 libusbip::output("SetupDiGetDeviceInterfaceDetail error {}", err);
                 return std::nullopt;
         }
 
-        return detail.DevicePath;
+        return detail->DevicePath;
+}
+
+std::optional<STORAGE_DEVICE_NUMBER> query_storage_device_number(_In_ HANDLE dev) noexcept
+{
+        STORAGE_DEVICE_NUMBER sdn{};
+        DWORD bytes_returned; // must be set if the last arg is NULL
+
+        if (!DeviceIoControl(dev, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0, &sdn, sizeof(sdn), &bytes_returned, nullptr)) {
+                auto err = GetLastError();
+                libusbip::output("DeviceIoControl(IOCTL_STORAGE_GET_DEVICE_NUMBER) error {}", err);
+                return std::nullopt;
+        }
+
+        if (bytes_returned < sizeof(sdn)) {
+                libusbip::output("DeviceIoControl(IOCTL_STORAGE_GET_DEVICE_NUMBER) returned {} bytes (expected {})",
+                                  bytes_returned, sizeof(sdn));
+
+                return std::nullopt;
+        }
+
+        return sdn;
 }
 
 /*
@@ -322,19 +367,11 @@ std::optional<DWORD> get_storage_device_number(_In_ const std::wstring &device_p
                 return std::nullopt;
         }
 
-        STORAGE_DEVICE_NUMBER sdn;
-        DWORD bytes_returned; // must be set if the last arg is NULL
-
-        if (!DeviceIoControl(disk.get(), IOCTL_STORAGE_GET_DEVICE_NUMBER,
-                             nullptr, 0, &sdn, sizeof(sdn), &bytes_returned, nullptr)) {
-
-                auto err = GetLastError();
-                libusbip::output("DeviceIoControl(IOCTL_STORAGE_GET_DEVICE_NUMBER) error {}", err);
-                return std::nullopt;
+        if (auto sdn = query_storage_device_number(disk.get())) {
+                return sdn->DeviceNumber;
         }
 
-        assert(bytes_returned == sizeof(sdn));
-        return sdn.DeviceNumber;
+        return std::nullopt;
 }
 
 std::optional<DWORD> get_iface_device_number(_In_ HDEVINFO di, _In_ SP_DEVINFO_DATA &dd, _In_ const GUID &iface_guid)
@@ -420,12 +457,45 @@ DWORD query_disk_extents(
         return err;
 }
 
+std::optional<std::vector<DWORD>> get_volume_disk_numbers(_In_ HANDLE vol, _In_ DWORD cnt)
+{
+        auto req_sz = sizeof_anysize_struct(VOLUME_DISK_EXTENTS, Extents, cnt);
+
+        auto buf = std::make_unique_for_overwrite<char[]>(req_sz);
+        auto pextents = reinterpret_cast<VOLUME_DISK_EXTENTS*>(buf.get());
+
+        DWORD bytes_returned;
+        if (query_disk_extents(vol, pextents, static_cast<DWORD>(req_sz), bytes_returned) != ERROR_SUCCESS) {
+                return std::nullopt;
+        }
+
+        if (bytes_returned < sizeof(*pextents)) {
+                return std::nullopt;
+        }
+
+        auto n = pextents->NumberOfDiskExtents;
+        if (!(n && n <= cnt && // 1 is OK, can shrink between the two DeviceIoControl calls
+              bytes_returned >= sizeof_anysize_struct(VOLUME_DISK_EXTENTS, Extents, n))) {
+                return std::nullopt;
+        }
+
+        std::vector<DWORD> disks;
+        disks.reserve(n);
+
+        for (DWORD i = 0; i < n; ++i) {
+                disks.push_back(pextents->Extents[i].DiskNumber);
+        }
+
+        return disks;
+}
+
 /*
- * Retrieves the physical disk extents spanned by a volume via IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS.
+ * Retrieves the physical disk numbers backing a volume via IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+ * falling back to IOCTL_STORAGE_GET_DEVICE_NUMBER for removable media/unsupported responses.
  * Returns std::nullopt on failure (logged to debug output). Non-disk, raw, or virtual volumes
  * naturally fail this query and are skipped as non-matching without propagating an error code.
  */
-std::optional<std::vector<DISK_EXTENT>> get_volume_disk_extents(_In_ HANDLE vol)
+std::optional<std::vector<DWORD>> get_volume_disk_numbers(_In_ HANDLE vol)
 {
         VOLUME_DISK_EXTENTS extents{};
 
@@ -437,44 +507,37 @@ std::optional<std::vector<DISK_EXTENT>> get_volume_disk_extents(_In_ HANDLE vol)
         switch (query_disk_extents(vol, &extents, sizeof(extents), bytes_returned, true)) {
         case ERROR_SUCCESS:
                 if (bytes_returned == sizeof(extents) && cnt == 1) {
-                        return std::vector<DISK_EXTENT>(extents.Extents, extents.Extents + 1);
+                        return std::vector<DWORD>{ extents.Extents[0].DiskNumber };
                 }
                 return std::nullopt;
         case ERROR_MORE_DATA: // &cnt is a first member, see static_assert above
-                if (!(bytes_returned >= sizeof(cnt) && cnt > 1 && cnt <= 64)) { // arbitrary upper limit, matches drivers/ude/isolation.cpp
-                        return std::nullopt;
+                if (bytes_returned >= sizeof(cnt) && cnt > 1 && cnt <= 64) { // arbitrary upper limit, matches drivers/ude/volume_isolation.cpp
+                        return get_volume_disk_numbers(vol, cnt);
                 }
-                break;
+                return std::nullopt;
+        case ERROR_NOT_READY:
+        case ERROR_NO_MEDIA_IN_DRIVE:
+        case ERROR_BAD_COMMAND:
+        case ERROR_INVALID_FUNCTION:
+        case ERROR_NOT_SUPPORTED:
+                if (auto sdn = query_storage_device_number(vol);
+                    sdn && sdn->DeviceType == FILE_DEVICE_DISK) {
+                        return std::vector<DWORD>{ sdn->DeviceNumber };
+                }
+                return std::nullopt;
         default:
                 return std::nullopt;
         }
-
-        const auto req_sz = sizeof_anysize_struct(VOLUME_DISK_EXTENTS, Extents, cnt);
-
-        auto buf = std::make_unique_for_overwrite<char[]>(req_sz);
-        auto pextents = reinterpret_cast<VOLUME_DISK_EXTENTS*>(buf.get());
-
-        if (query_disk_extents(vol, pextents, static_cast<DWORD>(req_sz), bytes_returned) != ERROR_SUCCESS) {
-                return std::nullopt;
-        }
-
-        if (const auto &n = pextents->NumberOfDiskExtents;
-            bytes_returned >= sizeof(*pextents) &&
-            n && n <= cnt && // 1 is OK, can shrink between the two DeviceIoControl calls
-            bytes_returned >= sizeof_anysize_struct(VOLUME_DISK_EXTENTS, Extents, n)) {
-
-                return std::vector<DISK_EXTENT>(pextents->Extents, pextents->Extents + n);
-        }
-
-        return std::nullopt;
 }
 
 /*
- * Evaluates whether all extents of a volume interface belong to the specified disks and resolves its NT path.
- * Returns std::nullopt if the volume cannot be opened, has any extent outside the target disks, or cannot
- * be resolved. Acts as a filtering projection where non-matching/inaccessible volumes are skipped.
+ * Evaluates whether the disks backing a volume interface match the specified disks and resolves its NT path.
+ * When match_all is true, every extent must belong to disk_numbers; when false, any matching extent suffices
+ * (so spanned volumes are surfaced to ISOLATE_PORT_VOLUME for fail-closed STATUS_ACCESS_DENIED).
+ * Returns std::nullopt if the volume cannot be opened, fails matching, or cannot be resolved.
  */
-std::optional<std::wstring> get_volume_nt_device(_In_ const std::wstring &path, _In_ const std::vector<DWORD> &disk_numbers)
+std::optional<std::wstring> get_volume_nt_device(
+        _In_ const std::wstring &path, _In_ const std::vector<DWORD> &disk_numbers, _In_ bool match_all)
 {
         Handle vol(CreateFile(path.c_str(), 0,
                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -485,24 +548,26 @@ std::optional<std::wstring> get_volume_nt_device(_In_ const std::wstring &path, 
                 return std::nullopt;
         }
 
-        auto extents = get_volume_disk_extents(vol.get());
-        if (!extents) {
+        auto vol_disks = get_volume_disk_numbers(vol.get());
+        if (!vol_disks) {
                 return std::nullopt;
         }
 
-        auto pred = [&disk_numbers] (const auto &extent)
+        auto pred = [&disk_numbers] (auto num)
         {
-                return std::ranges::contains(disk_numbers, extent.DiskNumber);
+                return std::ranges::contains(disk_numbers, num);
         };
 
-        if (!std::ranges::all_of(*extents, std::move(pred))) {
+        auto matched = match_all ? std::ranges::all_of(*vol_disks, pred) : std::ranges::any_of(*vol_disks, pred);
+        if (!matched) {
                 return std::nullopt;
         }
 
         return resolve_volume_device(path);
 }
 
-std::expected<std::vector<std::wstring>, DWORD> get_volumes_for_disks(_In_ const std::vector<DWORD> &disk_numbers)
+std::expected<std::vector<std::wstring>, DWORD> get_volumes_for_disks(
+        _In_ const std::vector<DWORD> &disk_numbers, _In_ bool match_all = true)
 {
         std::vector<std::wstring> volumes;
 
@@ -532,7 +597,7 @@ std::expected<std::vector<std::wstring>, DWORD> get_volumes_for_disks(_In_ const
                 }
 
                 if (auto path = get_device_interface_path(di.get(), idata)) {
-                        if (auto nt_dev = get_volume_nt_device(*path, disk_numbers)) {
+                        if (auto nt_dev = get_volume_nt_device(*path, disk_numbers, match_all)) {
                                 volumes.push_back(std::move(*nt_dev));
                         }
                 }
@@ -541,10 +606,10 @@ std::expected<std::vector<std::wstring>, DWORD> get_volumes_for_disks(_In_ const
         return volumes;
 }
 
-bool remove_drive_letter(_In_ const wchar_t *drive, _In_ const std::wstring &nt_device)
+bool remove_drive_letter(_In_ const wchar_t *drive, _In_ const wchar_t *nt_device) noexcept
 {
         if (constexpr DWORD flags = DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE | DDD_RAW_TARGET_PATH;
-            !DefineDosDevice(flags, drive, nt_device.c_str())) {
+            !DefineDosDevice(flags, drive, nt_device)) {
                 auto err = GetLastError();
                 libusbip::output(L"DefineDosDevice(remove '{}' -> '{}') error {}", drive, nt_device, err);
                 return false;
@@ -559,10 +624,12 @@ void remove_volume_drive_letters(_In_ const std::wstring &nt_device)
                 return;
         }
 
+        std::scoped_lock lck(g_drive_letter_mtx);
+
         for (auto ch = L'A'; ch <= L'Z'; ++ch) {
                 const wchar_t drive[] { ch, L':', L'\0' };
                 while (is_drive_target(drive, nt_device)) {
-                        if (!remove_drive_letter(drive, nt_device)) {
+                        if (!remove_drive_letter(drive, nt_device.c_str())) {
                                 break;
                         }
                 }
@@ -592,7 +659,11 @@ DWORD isolate_volume_kernel(
                 auto err = GetLastError();
                 libusbip::output(L"DeviceIoControl(ISOLATE_PORT_VOLUME, port={}, '{}') error {}", port, nt_device, err);
                 return err;
-        } else if (!drive_letter && bytes_returned >= outlen) {
+        } else if (bytes_returned != outlen) [[unlikely]] {
+                libusbip::output(L"DeviceIoControl(ISOLATE_PORT_VOLUME, port={}, '{}') returned {} bytes (expected {})",
+                                 port, nt_device, bytes_returned, outlen);
+                return USBIP_ERROR_DRIVER_RESPONSE;
+        } else if (!drive_letter) {
                 drive_letter = req.drive_letter;
         }
 
@@ -642,7 +713,7 @@ bool is_removable_volume_target(_In_ std::wstring_view target) noexcept
                 equal_ordinal(target.substr(0, cd_prefix.size()), cd_prefix, true));
 }
 
-bool try_cleanup_stale_drive(_In_ const wchar_t *drive)
+bool try_cleanup_stale_drive(_In_ const wchar_t *drive) noexcept
 {
         wchar_t target[MAX_PATH];
         if (!QueryDosDevice(drive, target, std::size(target))) {
@@ -696,11 +767,34 @@ wchar_t find_free_drive_letter() noexcept
         return L'\0';
 }
 
+wchar_t find_existing_drive_letter(_In_ std::wstring_view nt_device) noexcept
+{
+        for (auto ch = L'A'; ch <= L'Z'; ++ch) {
+                const wchar_t drive[] { ch, L':', L'\0' };
+                if (is_drive_target(drive, nt_device)) {
+                        return ch;
+                }
+        }
+
+        return L'\0';
+}
+
 bool define_session_drive_letter(_Inout_ wchar_t &drive_letter, _In_ const std::wstring &nt_device)
 {
+        if (!is_drive_letter(drive_letter) || nt_device.empty()) {
+                return false;
+        }
+
+        std::scoped_lock lck(g_drive_letter_mtx);
+
         wchar_t drive[] { drive_letter, L':', L'\0' };
 
         if (is_drive_target(drive, nt_device)) {
+                return true;
+        }
+
+        if (auto existing = find_existing_drive_letter(nt_device)) {
+                drive_letter = existing;
                 return true;
         }
 
@@ -751,6 +845,85 @@ constexpr const char *to_string(_In_ vhci::port_storage st) noexcept
         return "unknown";
 }
 
+std::expected<port_storage_devices, DWORD> get_port_storage_devices(_In_ DEVINST vhci_devinst, _In_ int port)
+{
+        auto disks = get_storage_devices_for_port(vhci_devinst, port, GUID_DEVINTERFACE_DISK);
+        if (!disks) {
+                return std::unexpected(disks.error());
+        }
+
+        auto cdroms = get_storage_devices_for_port(vhci_devinst, port, GUID_DEVINTERFACE_CDROM);
+        if (!cdroms) {
+                return std::unexpected(cdroms.error());
+        }
+
+        return port_storage_devices {
+                .disks = std::move(*disks),
+                .cdroms = std::move(*cdroms),
+        };
+}
+
+/*
+ * Polls `query()` until it yields a non-empty result or the port is no longer maybe_storage,
+ * then sleeps briefly (up to 400 ms) so additional sibling devices/volumes can settle before
+ * taking a final snapshot.
+ */
+template<typename QueryFn>
+auto wait_for_port_items(
+        _In_ HANDLE vhci, _In_ int port, _In_ QueryFn &&query,
+        _In_ std::chrono::steady_clock::time_point deadline,
+        _In_opt_ HANDLE cancel_event)
+        -> std::expected<typename std::invoke_result_t<QueryFn&>::value_type, DWORD>
+{
+        using T = typename std::invoke_result_t<QueryFn&>::value_type;
+
+        auto probe = [vhci, port, &query] -> std::expected<std::optional<T>, DWORD>
+        {
+                if (auto res = query(); !res) {
+                        return std::unexpected(res.error());
+                } else if (!res->empty()) {
+                        return std::move(*res);
+                }
+
+                if (auto st = vhci::get_port_storage(vhci, port); !st) {
+                        return std::unexpected(st.error());
+                } else if (*st != vhci::port_storage::maybe_storage) {
+                        libusbip::output("Port {} device is {}; skipping volume wait", port, to_string(*st));
+                        return T{};
+                }
+
+                return std::nullopt;
+        };
+
+        auto res = poll_until(probe, deadline, 200, cancel_event);
+        if (!res || res->empty()) {
+                return res;
+        }
+
+        auto ms = remaining_sleep_ms(deadline, std::chrono::steady_clock::now(), 400);
+        if (!ms) {
+                return res;
+        }
+
+        if (auto err = sleep_or_cancel(ms, cancel_event)) {
+                return std::unexpected(err);
+        }
+
+        if (auto updated = query()) {
+                if (!updated->empty()) {
+                        return updated;
+                }
+
+                if (auto st = vhci::get_port_storage(vhci, port); !st) {
+                        return std::unexpected(st.error());
+                } else if (*st != vhci::port_storage::maybe_storage) {
+                        return T{};
+                }
+        }
+
+        return res;
+}
+
 std::expected<port_storage_devices, DWORD> wait_for_port_storage_devices(
         _In_ HANDLE vhci, _In_ int port,
         _In_ std::chrono::steady_clock::time_point deadline,
@@ -761,59 +934,16 @@ std::expected<port_storage_devices, DWORD> wait_for_port_storage_devices(
                 return std::unexpected(vhci_devinst.error());
         }
 
-        auto query_both = [dev = *vhci_devinst, port] () -> std::expected<port_storage_devices, DWORD>
+        auto query = [dev = *vhci_devinst, port]
         {
-                auto disks = get_storage_devices_for_port(dev, port, GUID_DEVINTERFACE_DISK);
-                if (!disks) {
-                        return std::unexpected(disks.error());
-                }
-
-                auto cdroms = get_storage_devices_for_port(dev, port, GUID_DEVINTERFACE_CDROM);
-                if (!cdroms) {
-                        return std::unexpected(cdroms.error());
-                }
-
-                return port_storage_devices { std::move(*disks), std::move(*cdroms) };
+                return get_port_storage_devices(dev, port);
         };
 
-        auto probe = [vhci, port, &query_both] () -> std::expected<std::optional<port_storage_devices>, DWORD>
-        {
-                auto devs = query_both();
-                if (!devs) {
-                        return std::unexpected(devs.error());
-                }
-                if (!devs->empty()) {
-                        return std::move(*devs);
-                }
-
-                if (auto st = vhci::get_port_storage(vhci, port); !st) {
-                        return std::unexpected(st.error());
-                } else if (*st != vhci::port_storage::maybe_storage) {
-                        libusbip::output("Port {} device is {}; skipping volume wait", port, to_string(*st));
-
-                        return port_storage_devices{};
-                }
-
-                return std::nullopt;
-        };
-
-        auto res = poll_until(probe, deadline, 200, cancel_event);
-        if (res && !res->empty()) {
-                auto settle = std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(400));
-                if (auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(settle - std::chrono::steady_clock::now()).count();
-                    ms > 0) {
-                        if (auto err = sleep_or_cancel(static_cast<DWORD>(ms), cancel_event)) {
-                                return std::unexpected(err);
-                        }
-                        if (auto updated = query_both(); updated && !updated->empty()) {
-                                return updated;
-                        }
-                }
-        }
-        return res;
+        return wait_for_port_items(vhci, port, query, deadline, cancel_event);
 }
 
 std::expected<std::vector<std::wstring>, DWORD> wait_for_disk_volumes(
+        _In_ HANDLE vhci, _In_ int port,
         _In_ const std::vector<DWORD> &disks,
         _In_ std::chrono::steady_clock::time_point deadline,
         _In_opt_ HANDLE cancel_event)
@@ -822,31 +952,8 @@ std::expected<std::vector<std::wstring>, DWORD> wait_for_disk_volumes(
                 return std::vector<std::wstring>{};
         }
 
-        auto probe = [&disks]() -> std::expected<std::optional<std::vector<std::wstring>>, DWORD>
-        {
-                if (auto res = get_volumes_for_disks(disks); !res) {
-                        return std::unexpected(res.error());
-                } else if (!res->empty()) {
-                        return std::move(*res);
-                }
-
-                return std::nullopt;
-        };
-
-        auto res = poll_until(probe, deadline, 200, cancel_event);
-        if (res && !res->empty()) {
-                auto settle = std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(400));
-                if (auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(settle - std::chrono::steady_clock::now()).count();
-                    ms > 0) {
-                        if (auto err = sleep_or_cancel(static_cast<DWORD>(ms), cancel_event)) {
-                                return std::unexpected(err);
-                        }
-                        if (auto updated = get_volumes_for_disks(disks); updated && !updated->empty()) {
-                                return updated;
-                        }
-                }
-        }
-        return res;
+        auto query = [&disks] { return get_volumes_for_disks(disks, false); };
+        return wait_for_port_items(vhci, port, query, deadline, cancel_event);
 }
 
 std::expected<std::vector<std::wstring>, DWORD> wait_for_port_volumes(
@@ -862,7 +969,15 @@ std::expected<std::vector<std::wstring>, DWORD> wait_for_port_volumes(
         std::vector<std::wstring> result;
 
         if (!devs->disks.empty()) {
-                auto vols = wait_for_disk_volumes(devs->disks, deadline, cancel_event);
+                auto disk_deadline = deadline;
+                if (!devs->cdroms.empty()) {
+                        auto now = std::chrono::steady_clock::now();
+                        if (now < deadline) {
+                                disk_deadline = now + (deadline - now) / 2;
+                        }
+                }
+
+                auto vols = wait_for_disk_volumes(vhci, port, devs->disks, disk_deadline, cancel_event);
                 if (!vols) {
                         if (vols.error() != WAIT_TIMEOUT || devs->cdroms.empty()) {
                                 return std::unexpected(vols.error());
@@ -944,6 +1059,12 @@ auto usbip::isolate_port_volumes(
                 pending.push_back(i);
         }
 
+        auto isolate_deadline = deadline;
+        if (timeout_ms) {
+                auto min_budget = std::chrono::milliseconds(std::min<unsigned long>(timeout_ms, 1000));
+                isolate_deadline = std::max(deadline, std::chrono::steady_clock::now() + min_budget);
+        }
+
         std::optional<std::chrono::steady_clock::time_point> first_mapped_time;
 
         while (!pending.empty()) {
@@ -966,7 +1087,11 @@ auto usbip::isolate_port_volumes(
                                         }
                                         next_pending.push_back(idx);
                                 } else if (!hardened[idx]) {
-                                        dacl_errors[idx] = err;
+                                        libusbip::output(L"Volume '{}' DACL hardening failed: error {}",
+                                                         v.nt_device, err);
+                                        cleanup_isolated_volumes(volumes);
+                                        SetLastError(err);
+                                        return std::nullopt;
                                 }
                         } else {
                                 hardened[idx] = true;
@@ -995,14 +1120,15 @@ auto usbip::isolate_port_volumes(
                 });
 
                 auto effective_deadline = first_mapped_time && all_hardened ?
-                        std::min(deadline, *first_mapped_time + std::chrono::milliseconds(500)) :
-                        deadline;
+                        std::min(isolate_deadline, *first_mapped_time + std::chrono::milliseconds(500)) :
+                        isolate_deadline;
 
-                if (std::chrono::steady_clock::now() >= effective_deadline) {
+                auto now = std::chrono::steady_clock::now();
+                if (now >= effective_deadline) {
                         break;
                 }
 
-                if (auto err = sleep_or_cancel(50, cancel_event)) {
+                if (auto err = sleep_or_cancel(remaining_sleep_ms(effective_deadline, now, 50), cancel_event)) {
                         cleanup_isolated_volumes(volumes);
                         SetLastError(err);
                         return std::nullopt;
@@ -1046,35 +1172,35 @@ bool usbip::cleanup_port_volumes(_In_ int port)
         }
 
         auto disks = get_storage_devices_for_port(*vhci_devinst, port, GUID_DEVINTERFACE_DISK);
-        if (!disks) {
-                SetLastError(disks.error());
-                return false;
-        }
-
         auto cdroms = get_storage_devices_for_port(*vhci_devinst, port, GUID_DEVINTERFACE_CDROM);
-        if (!cdroms) {
-                SetLastError(cdroms.error());
-                return false;
-        }
 
-        if (disks->empty() && cdroms->empty()) {
-                return true;
-        }
+        DWORD err = ERROR_SUCCESS;
 
-        if (!disks->empty()) {
-                auto volumes = get_volumes_for_disks(*disks);
-                if (!volumes) {
-                        SetLastError(volumes.error());
-                        return false;
+        if (!disks) {
+                err = disks.error();
+        } else if (!disks->empty()) {
+                if (auto volumes = get_volumes_for_disks(*disks, true)) {
+                        for (const auto &nt_device: *volumes) {
+                                remove_volume_drive_letters(nt_device);
+                        }
+                } else {
+                        err = volumes.error();
                 }
+        }
 
-                for (const auto &nt_device: *volumes) {
+        if (!cdroms) {
+                if (!err) {
+                        err = cdroms.error();
+                }
+        } else {
+                for (const auto &nt_device: format_cdrom_devices(*cdroms)) {
                         remove_volume_drive_letters(nt_device);
                 }
         }
 
-        for (const auto &nt_device: format_cdrom_devices(*cdroms)) {
-                remove_volume_drive_letters(nt_device);
+        if (err) {
+                SetLastError(err);
+                return false;
         }
 
         return true;
@@ -1082,10 +1208,12 @@ bool usbip::cleanup_port_volumes(_In_ int port)
 
 void usbip::cleanup_isolated_volumes(_In_ const std::vector<isolated_volume> &volumes)
 {
+        std::scoped_lock lck(g_drive_letter_mtx);
+
         for (const auto &v: volumes) {
-                if (v.drive_letter && !v.nt_device.empty()) {
+                if (is_drive_letter(v.drive_letter) && !v.nt_device.empty()) {
                         const wchar_t drive[] { v.drive_letter, L':', L'\0' };
-                        remove_drive_letter(drive, v.nt_device);
+                        remove_drive_letter(drive, v.nt_device.c_str());
                 }
         }
 }

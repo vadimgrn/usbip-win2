@@ -23,7 +23,7 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\libusbip\libusbip.vcxproj">
-      <Project>{2c173853-88c0-4334-85bf-0b46cfd5a007}</Project>
+      <Project>{35196d26-e918-4002-b87e-1eec2bf54444}</Project>
     </ProjectReference>
   </ItemGroup>
   <PropertyGroup Label="Globals">

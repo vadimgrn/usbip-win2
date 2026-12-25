@@ -7,6 +7,7 @@
 #include "../generic_handle.h"
 
 #include <cassert>
+#include <windows.h>
 #include <SetupAPI.h>
 
 namespace usbip

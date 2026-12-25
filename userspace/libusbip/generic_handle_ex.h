@@ -92,4 +92,20 @@ inline void swap(generic_handle<HandleTraits> &a, generic_handle<HandleTraits> &
         a.swap(b);
 }
 
+template<typename HandleTraits>
+inline bool operator==(const generic_handle<HandleTraits> &a, const generic_handle<HandleTraits> &b) noexcept
+{
+        return a.get() == b.get();
+}
+
+/*
+ * Required for C++17 compatibility (public API target): C++20 synthesizes
+ * operator!= from operator==, but C++17 does not.
+ */
+template<typename HandleTraits>
+inline bool operator!=(const generic_handle<HandleTraits> &a, const generic_handle<HandleTraits> &b) noexcept
+{
+        return !(a == b);
+}
+
 } // namespace usbip

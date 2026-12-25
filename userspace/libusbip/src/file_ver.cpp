@@ -5,7 +5,9 @@
 #include "file_ver.h"
 #include <usbip/hex.h>
 
+#include <algorithm>
 #include <cassert>
+#include <climits>
 #include <cstring>
 #include <system_error>
 #include <vector>
@@ -16,6 +18,7 @@
   */
 std::wstring win::get_module_filename()
 {
+        constexpr DWORD max_cch = 65536;
         std::wstring path(MAX_PATH, L'\0');
 
         for (auto ok = true; ok; ) {
@@ -23,7 +26,11 @@ std::wstring win::get_module_filename()
 
                 if (ok = cch == path.size(); ok) {
                         assert(GetLastError() == ERROR_INSUFFICIENT_BUFFER);
-                        cch *= 2;
+                        if (cch >= max_cch) {
+                                SetLastError(ERROR_INSUFFICIENT_BUFFER);
+                                return {};
+                        }
+                        cch = std::min(cch * 2, max_cch);
                 }
 
                 path.resize(cch);
@@ -62,8 +69,8 @@ public:
         Impl() = default;
         Impl(std::wstring_view filename);
 
-        explicit operator bool () const { return !m_info.empty(); }
-        auto operator !() const { return m_info.empty(); }
+        explicit operator bool () const noexcept { return !m_info.empty(); }
+        auto operator !() const noexcept { return m_info.empty(); }
 
         DWORD SetFile(std::wstring_view path);
         std::wstring VerLanguageName() const;
@@ -254,8 +261,8 @@ auto win::FileVersion::operator =(FileVersion&& obj) noexcept -> FileVersion&
         return *this;
 }
 
-win::FileVersion::operator bool () const { return m_impl && static_cast<bool>(*m_impl); }
-bool win::FileVersion::operator !() const { return !bool(*this); }
+win::FileVersion::operator bool () const noexcept { return m_impl && static_cast<bool>(*m_impl); }
+bool win::FileVersion::operator !() const noexcept { return !bool(*this); }
 
 DWORD win::FileVersion::SetFile(std::wstring_view path)
 {

@@ -21,8 +21,8 @@ auto init_wsa()
         }
 
         if (!(LOBYTE(wsaData.wVersion) == MAJOR && HIBYTE(wsaData.wVersion) == MINOR)) {
-                libusbip::output("WinSock2 version {}.{} is not available", MAJOR, MINOR);
                 WSACleanup();
+                libusbip::output("WinSock2 version {}.{} is not available", MAJOR, MINOR);
                 SetLastError(WSAEINVAL);
                 return false;
         }

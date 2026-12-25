@@ -11,6 +11,7 @@
 
 #include <sddl.h>
 #include <format>
+#include <iterator>
 
 namespace
 {
@@ -128,12 +129,17 @@ std::expected<std::string, DWORD> lookup_account_sid(_In_ PSID sid, _In_ std::op
         DWORD domain_cch{};
         SID_NAME_USE name_use;
 
-        [[maybe_unused]] auto ok = LookupAccountSid(nullptr, sid, nullptr, &name_cch,
-                                                    nullptr, &domain_cch, &name_use);
+        if (LookupAccountSid(nullptr, sid, nullptr, &name_cch, nullptr, &domain_cch, &name_use)) {
+                assert(!"LookupAccountSid");
+                return std::unexpected(ERROR_INVALID_DATA);
+        }
 
-        assert(!ok);
         if (auto err = GetLastError(); err != ERROR_INSUFFICIENT_BUFFER) {
                 return std::unexpected(err);
+        }
+
+        if (!name_cch) {
+                return std::unexpected(ERROR_NONE_MAPPED);
         }
 
         auto name = std::make_unique_for_overwrite<wchar_t[]>(name_cch);
@@ -144,6 +150,10 @@ std::expected<std::string, DWORD> lookup_account_sid(_In_ PSID sid, _In_ std::op
         }
 
         if (use && *use != name_use) {
+                return std::unexpected(ERROR_NONE_MAPPED);
+        }
+
+        if (!name_cch) {
                 return std::unexpected(ERROR_NONE_MAPPED);
         }
 
@@ -186,10 +196,11 @@ auto lookup_account_name(_In_ const std::wstring &account_name, _In_ std::option
         DWORD domain_cch{};
         SID_NAME_USE name_use;
 
-        [[maybe_unused]] auto ok = LookupAccountName(nullptr, account_name.c_str(),
-                                        nullptr, &sid.length, nullptr, &domain_cch, &name_use);
+        if (LookupAccountName(nullptr, account_name.c_str(), nullptr, &sid.length, nullptr, &domain_cch, &name_use)) {
+                assert(!"LookupAccountName");
+                return std::unexpected(ERROR_INVALID_DATA);
+        }
 
-        assert(!ok);
         if (auto err = GetLastError(); err != ERROR_INSUFFICIENT_BUFFER) {
                 return std::unexpected(err);
         }

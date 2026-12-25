@@ -6,6 +6,8 @@
 
 #include "../dllspec.h"
 
+#include <sal.h>
+
 #include <string>
 #include <string_view>
 #include <vector>

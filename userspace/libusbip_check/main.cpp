@@ -15,6 +15,8 @@
 #include <libusbip/src/setupapi.h>
 #include <libusbip/src/hkey.h>
 
+#include <unordered_set>
+
 int main()
 {
         using namespace usbip;
@@ -32,6 +34,8 @@ int main()
 
         // win_handle.h
         Handle h;
+        std::unordered_set<Handle> handles;
+        handles.emplace();
         NullableHandle nh;
         HModule module;
         HLocal hl;
@@ -53,7 +57,7 @@ int main()
         [[maybe_unused]] auto cancel_evt_signaled = create_cancel_event(true);
         auto s1 = connect("", "1234");
         auto s2 = connect("", "1234", cancel_evt.get());
-#if __cplusplus >= 202002L
+#if __cplusplus >= 202002L || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002L)
         std::stop_source ssrc;
         auto s3 = connect("", "1234", ssrc.get_token());
 #endif
@@ -108,7 +112,7 @@ int main()
                 [[maybe_unused]] auto &nt_dev = vols->front().nt_device;
                 cleanup_isolated_volumes(*vols);
         }
-#if __cplusplus >= 202002L
+#if __cplusplus >= 202002L || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002L)
         if (auto vols = isolate_port_volumes(dev.get(), 1, 100, ssrc.get_token()); vols && !vols->empty()) {
                 [[maybe_unused]] auto &nt_dev = vols->front().nt_device;
         }

@@ -35,7 +35,7 @@ public:
         USBIP_API DWORD load(_In_opt_ HMODULE hModule, _In_ LPCTSTR name, _In_ LPCTSTR type);
 
         USBIP_API void* data() const noexcept;
-        USBIP_API DWORD size(HMODULE hModule) const noexcept;
+        USBIP_API DWORD size() const noexcept;
 
         USBIP_API std::string_view str() const noexcept;
 

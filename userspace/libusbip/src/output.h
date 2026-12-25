@@ -20,20 +20,24 @@ inline auto is_output_enabled() noexcept
 }
 
 template<typename... Args>
-inline void output(std::format_string<Args...> fmt, Args&&... args)
+inline void output(std::format_string<Args...> fmt, Args&&... args) noexcept
 {
-        if (output_function) {
-                output_function(std::format(fmt, std::forward<Args>(args)...));
-        }
+        try {
+                if (output_function) {
+                        output_function(std::format(fmt, std::forward<Args>(args)...));
+                }
+        } catch (...) {}
 }
 
 template<typename... Args>
-inline void output(std::wformat_string<Args...> fmt, Args&&... args)
+inline void output(std::wformat_string<Args...> fmt, Args&&... args) noexcept
 {
-        if (output_function) {
-                auto ws = std::format(fmt, std::forward<Args>(args)...);
-                output_function(usbip::wchar_to_utf8_or(ws));
-        }
+        try {
+                if (output_function) {
+                        auto ws = std::format(fmt, std::forward<Args>(args)...);
+                        output_function(usbip::wchar_to_utf8_or(ws));
+                }
+        } catch (...) {}
 }
 
 } // namespace libusbip

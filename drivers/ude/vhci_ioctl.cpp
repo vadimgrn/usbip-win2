@@ -1127,7 +1127,8 @@ PAGED NTSTATUS get_imported_devices(
                 }
                 auto &dev = *get_device_ctx(device.get());
 
-                if (!is_admin && is_access_denied(dev, owner)) {
+                bool denied = is_access_denied(dev, owner);
+                if (!is_admin && denied) {
                         continue; // owned by another session or user with isolation enabled, hide it from this non-admin caller
                 }
 
@@ -1135,10 +1136,14 @@ PAGED NTSTATUS get_imported_devices(
                         return STATUS_BUFFER_TOO_SMALL;
                 }
 
-                auto res = fill(out->devices[cnt++], dev);
+                auto &out_dev = out->devices[cnt++];
+
+                auto res = fill(out_dev, dev);
                 if (!NT_SUCCESS(res)) {
                         return res;
                 }
+
+                out_dev.caller_owned = dev.is_isolated() && !denied;
         }
 
         TraceDbg("%lu device(s) reported", cnt);

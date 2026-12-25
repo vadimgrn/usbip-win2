@@ -29,8 +29,10 @@ std::expected<sid_blob, DWORD> get_user_sid() noexcept;
 std::expected<std::string, DWORD> to_string(_In_ const sid_blob &sid);
 
 /**
- * Parses a string SID in "S-1-..." format.
- * @param sid_str string SID, only real user accounts (SidTypeUser) are accepted
+ * Parses an explicit string SID in "S-1-..." format (rejecting SDDL aliases
+ * and embedded nulls) without calling LookupAccountSid. User-account SID
+ * validation is enforced by the driver.
+ * @param sid_str string SID
  * @return binary sid_blob on success, otherwise error code
  * @see has_sid_prefix
  * @see to_string
@@ -39,14 +41,14 @@ std::expected<sid_blob, DWORD> parse_sid(_In_ const std::string &sid_str) noexce
 
 /**
  * @param sid binary SID blob
- * @return hex encoding, '0'-'f' characters only
+ * @return lowercase hex encoding ('0'-'9', 'a'-'f'), or empty string if sid is invalid
  * @see parse_sid_hex
  */
 std::string to_string_hex(_In_ const sid_blob &sid);
 
 /**
- * @param hex encoding, '0'-'f' characters only, result of to_string_hex
- * @return SID blob on success, otherwise error code
+ * @param hex hex encoding ('0'-'9', 'a'-'f', 'A'-'F'), result of to_string_hex
+ * @return SID blob on success, otherwise std::nullopt
  * @see to_string_hex
  */
 std::optional<sid_blob> parse_sid_hex(_In_ std::wstring_view hex) noexcept;
