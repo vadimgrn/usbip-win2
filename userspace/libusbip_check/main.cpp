@@ -4,6 +4,7 @@
 
 // Test libusbip API for C++17 compatibility.
 
+#include <resources/messages.h>
 #include <libusbip/format_message.h>
 #include <libusbip/win_handle.h>
 #include <libusbip/win_socket.h>
@@ -20,6 +21,10 @@
 int main()
 {
         using namespace usbip;
+
+        // messages.h
+        static_assert(USBIP_ERROR_SUCCESS == 0);
+        [[maybe_unused]] USBIP_STATUS msg_err = USBIP_ERROR_SERIAL_NUMBER;
 
         // output.h
         libusbip::set_debug_output([] (std::string) {});
