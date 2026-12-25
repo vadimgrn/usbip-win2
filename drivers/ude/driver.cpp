@@ -23,53 +23,53 @@ _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED void driver_cleanup(_In_ WDFOBJECT Object)
 {
-	PAGED_CODE();
+        PAGED_CODE();
 
-	auto drv = static_cast<WDFDRIVER>(Object);
-	Trace(TRACE_LEVEL_INFORMATION, "%04x", ptr04x(drv));
+        auto drv = static_cast<WDFDRIVER>(Object);
+        Trace(TRACE_LEVEL_INFORMATION, "%04x", ptr04x(drv));
 
-	wsk::shutdown();
-	delete_wsk_context_list();
+        wsk::shutdown();
+        delete_wsk_context_list();
 
-	auto drvobj = WdfDriverWdmGetDriverObject(drv);
-	WPP_CLEANUP(drvobj);
+        auto drvobj = WdfDriverWdmGetDriverObject(drv);
+        WPP_CLEANUP(drvobj);
 }
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 CS_INIT auto driver_create(_In_ DRIVER_OBJECT *DriverObject, _In_ UNICODE_STRING *RegistryPath)
 {
-	PAGED_CODE();
+        PAGED_CODE();
 
-	WDF_OBJECT_ATTRIBUTES attr;
-	WDF_OBJECT_ATTRIBUTES_INIT(&attr);
-	attr.EvtCleanupCallback = driver_cleanup;
+        WDF_OBJECT_ATTRIBUTES attr;
+        WDF_OBJECT_ATTRIBUTES_INIT(&attr);
+        attr.EvtCleanupCallback = driver_cleanup;
 
-	WDF_DRIVER_CONFIG cfg;
-	WDF_DRIVER_CONFIG_INIT(&cfg, DeviceAdd);
-	cfg.DriverPoolTag = unique_ptr::pooltag;
+        WDF_DRIVER_CONFIG cfg;
+        WDF_DRIVER_CONFIG_INIT(&cfg, DeviceAdd);
+        cfg.DriverPoolTag = unique_ptr::pooltag;
 
-	return WdfDriverCreate(DriverObject, RegistryPath, &attr, &cfg, nullptr);
+        return WdfDriverCreate(DriverObject, RegistryPath, &attr, &cfg, nullptr);
 }
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 CS_INIT auto init()
 {
-	PAGED_CODE();
+        PAGED_CODE();
 
         auto st = init_wsk_context_list();
         if (!NT_SUCCESS(st)) {
-		Trace(TRACE_LEVEL_CRITICAL, "ExInitializeLookasideListEx %!STATUS!", st);
-		return st;
-	}
+                Trace(TRACE_LEVEL_CRITICAL, "ExInitializeLookasideListEx %!STATUS!", st);
+                return st;
+        }
 
         st = wsk::initialize();
         if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_CRITICAL, "WskRegister %!STATUS!", st);
                 delete_wsk_context_list();
         }
-	return st;
+        return st;
 }
 
 } // namespace
@@ -80,20 +80,20 @@ _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 CS_INIT EXTERN_C NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *DriverObject, _In_ UNICODE_STRING *RegistryPath)
 {
-	ExInitializeDriverRuntime(0); // @see ExAllocatePool2
+        ExInitializeDriverRuntime(0); // @see ExAllocatePool2
 
         auto st = driver_create(DriverObject, RegistryPath);
         if (!NT_SUCCESS(st)) {
                 return st;
         }
 
-	WPP_INIT_TRACING(DriverObject, RegistryPath);
-	Trace(TRACE_LEVEL_INFORMATION, "RegistryPath '%!USTR!'", RegistryPath);
+        WPP_INIT_TRACING(DriverObject, RegistryPath);
+        Trace(TRACE_LEVEL_INFORMATION, "RegistryPath '%!USTR!'", RegistryPath);
 
         st = init();
         if (!NT_SUCCESS(st)) {
                 return st;
         }
 
-	return STATUS_SUCCESS;
+        return STATUS_SUCCESS;
 }

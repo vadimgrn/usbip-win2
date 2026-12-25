@@ -33,7 +33,7 @@ constexpr auto& get_ret_submit(_In_ const header &hdr)
 
 constexpr auto check(ULONG TransferBufferLength, int actual_length)
 {
-        return  actual_length >= 0 && static_cast<ULONG>(actual_length) <= TransferBufferLength ? 
+        return  actual_length >= 0 && static_cast<ULONG>(actual_length) <= TransferBufferLength ?
                 STATUS_SUCCESS : STATUS_INVALID_BUFFER_SIZE;
 }
 

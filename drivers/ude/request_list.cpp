@@ -528,7 +528,7 @@ NTSTATUS usbip::device::on_send_complete(
         }
 
         if (enqueue) {
-                NT_VERIFY(WdfDpcEnqueue(dev.request_completion_dpc));
+                WdfDpcEnqueue(dev.request_completion_dpc);
         }
 
         return mark_status;
@@ -599,7 +599,7 @@ void usbip::device::enqueue_for_completion(_In_ WDFREQUEST request, _In_ NTSTATU
         }
 
         if (enqueue) {
-                NT_VERIFY(WdfDpcEnqueue(dev.request_completion_dpc));
+                WdfDpcEnqueue(dev.request_completion_dpc);
         }
 }
 
@@ -637,6 +637,6 @@ void usbip::device::cancel_all_sent_requests(_Inout_ device_ctx &dev, _In_ NTSTA
         }
 
         if (enqueue) {
-                NT_VERIFY(WdfDpcEnqueue(dev.request_completion_dpc));
+                WdfDpcEnqueue(dev.request_completion_dpc);
         }
 }

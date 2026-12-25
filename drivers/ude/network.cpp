@@ -62,10 +62,10 @@ PAGED USBIP_STATUS usbip::recv_op_common(_In_ SOCKET *sock, _In_ UINT16 expected
         }
         byteswap(r);
 
-	if (r.version != USBIP_VERSION) {
-		Trace(TRACE_LEVEL_ERROR, "version(%#x) != expected(%#x)", r.version, USBIP_VERSION);
-		return USBIP_ERROR_VERSION;
-	}
+        if (r.version != USBIP_VERSION) {
+                Trace(TRACE_LEVEL_ERROR, "version(%#x) != expected(%#x)", r.version, USBIP_VERSION);
+                return USBIP_ERROR_VERSION;
+        }
 
         if (r.code != expected_code) {
                 Trace(TRACE_LEVEL_ERROR, "code(%#x) != expected(%#x)", r.code, expected_code);
@@ -138,7 +138,7 @@ NTSTATUS usbip::make_transfer_buffer_mdl(
                 return mdl ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
         }
 
-        if (!r.TransferBuffer) { 
+        if (!r.TransferBuffer) {
                 Trace(TRACE_LEVEL_ERROR, "TransferBuffer and TransferBufferMDL are NULL");
                 return STATUS_INVALID_PARAMETER;
         }
@@ -211,7 +211,7 @@ PAGED bool usbip::close_socket(_In_ SOCKET *sock, _In_ bool abortive)
  * Because AFD.sys has no buffer to absorb incoming stream data during that window, the local TCP stack
  * will freeze its advertised window size to 0, choking the network sender and stalling the connection
  * pipeline.
- * 
+ *
  * @param size pass zero to bypasses AFD.sys copying completely
  */
 _IRQL_requires_same_

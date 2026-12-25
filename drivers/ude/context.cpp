@@ -108,17 +108,17 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 auto usbip::next_seqnum(_Inout_ device_ctx &dev, _In_ bool dir_in) -> seqnum_t
 {
-	static_assert(!direction::out);
-	static_assert(direction::in);
+        static_assert(!direction::out);
+        static_assert(direction::in);
 
-	auto &seqnum = dev.seqnum;
-	static_assert(sizeof(seqnum) == sizeof(LONG));
+        auto &seqnum = dev.seqnum;
+        static_assert(sizeof(seqnum) == sizeof(LONG));
 
-	while (true) {
-		if (seqnum_t num = InterlockedIncrement(reinterpret_cast<LONG*>(&seqnum)) << 1) {
-			return num |= seqnum_t(dir_in);
-		}
-	}
+        while (true) {
+                if (seqnum_t num = InterlockedIncrement(reinterpret_cast<LONG*>(&seqnum)) << 1) {
+                        return num |= seqnum_t(dir_in);
+                }
+        }
 }
 
 _IRQL_requires_same_

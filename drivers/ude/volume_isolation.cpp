@@ -309,19 +309,22 @@ PAGED auto is_usb_pdo_child(_In_ DEVICE_OBJECT *usb_pdo, _In_ const UNICODE_STRI
         auto st = IoGetDevicePropertyData(usb_pdo, &DEVPKEY_Device_Children, LOCALE_NEUTRAL, 0,
                                           0, nullptr, &req_sz, &prop_type);
 
-        if (st != STATUS_BUFFER_TOO_SMALL || req_sz < sizeof(wchar_t) || req_sz > 64*1024) {
+        if (st != STATUS_BUFFER_TOO_SMALL || req_sz < sizeof(wchar_t) ||
+            req_sz > 64*1024 || (req_sz % sizeof(wchar_t))) {
                 return false;
         }
 
-        unique_ptr buf(PagedPool, req_sz + sizeof(wchar_t)); // extra zeroed wchar guarantees termination
+        const auto buf_sz = req_sz;
+        unique_ptr buf(PagedPool, buf_sz + sizeof(wchar_t)); // extra zeroed wchar guarantees termination
         if (!buf) {
                 return false;
         }
 
         st = IoGetDevicePropertyData(usb_pdo, &DEVPKEY_Device_Children, LOCALE_NEUTRAL, 0,
-                                     req_sz, buf.get(), &req_sz, &prop_type);
+                                     buf_sz, buf.get(), &req_sz, &prop_type);
 
-        if (!(NT_SUCCESS(st) && prop_type == DEVPROP_TYPE_STRING_LIST)) {
+        if (!(NT_SUCCESS(st) && prop_type == DEVPROP_TYPE_STRING_LIST &&
+              req_sz >= sizeof(wchar_t) && req_sz <= buf_sz && !(req_sz % sizeof(wchar_t)))) {
                 return false;
         }
 
@@ -398,11 +401,10 @@ PAGED auto is_disk_pdo_on_device(
                         sizeof(parent_buf) - sizeof(*parent_buf), parent_buf, &req_sz, &prop_type);
 
         UNICODE_STRING parent;
-        if (!(NT_SUCCESS(st) && NT_SUCCESS(RtlUnicodeStringInit(&parent, parent_buf)))) {
+        if (!(NT_SUCCESS(st) && prop_type == DEVPROP_TYPE_STRING &&
+              NT_SUCCESS(RtlUnicodeStringInit(&parent, parent_buf)))) {
                 return false;
         }
-
-        NT_ASSERT(prop_type == DEVPROP_TYPE_STRING);
 
         if (has_text(expected_id) && RtlEqualUnicodeString(&parent, &expected_id, true)) {
                 return true;
@@ -417,7 +419,8 @@ PAGED auto is_disk_pdo_on_device(
                 st = IoGetDevicePropertyData(usb_pdo, &DEVPKEY_Device_InstanceId, LOCALE_NEUTRAL, 0,
                                 sizeof(usb_id_buf) - sizeof(*usb_id_buf), usb_id_buf, &req_sz, &prop_type);
                 UNICODE_STRING usb_id;
-                if (NT_SUCCESS(st) && NT_SUCCESS(RtlUnicodeStringInit(&usb_id, usb_id_buf)) &&
+                if (NT_SUCCESS(st) && prop_type == DEVPROP_TYPE_STRING &&
+                    NT_SUCCESS(RtlUnicodeStringInit(&usb_id, usb_id_buf)) &&
                     RtlEqualUnicodeString(&parent, &usb_id, true)) {
                         return true;
                 }
@@ -693,6 +696,10 @@ PAGED volume_match verify_volume_on_device(
                         return verify_multi_extent_volume(vol_handle, single.NumberOfDiskExtents,
                                                           iso, user_sid, logon_sid, harden_st, transient_error);
                 }
+                Trace(TRACE_LEVEL_WARNING,
+                      "IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS overflow: info %Iu, extents %lu",
+                      iost.Information, single.NumberOfDiskExtents);
+                transient_error = true;
                 return volume_match::none;
         case STATUS_DEVICE_NOT_READY:
         case STATUS_NO_MEDIA_IN_DEVICE:
@@ -714,6 +721,15 @@ PAGED volume_match verify_volume_on_device(
                 }
                 break;
         }
+        default:
+                if (!(is_missing_device_status(st) ||
+                      st == STATUS_INVALID_DEVICE_REQUEST ||
+                      st == STATUS_NOT_SUPPORTED ||
+                      st == STATUS_NOT_IMPLEMENTED)) {
+                        Trace(TRACE_LEVEL_WARNING, "IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS %!STATUS!", st);
+                        transient_error = true;
+                }
+                break;
         }
 
         return volume_match::none;
@@ -1077,9 +1093,13 @@ PAGED void handle_disk_or_cdrom_arrival(
                         }
 
                         if (!ok) {
-                                Trace(TRACE_LEVEL_WARNING,
-                                      "Unable to resolve cdrom NT device for port %d ('%!USTR!'); skipping global drive letter removal",
+                                if (attempt < MAX_ATTEMPTS - 1 && !wait_stop_or_timeout(vol, RETRY_DELAY_MS)) {
+                                        continue;
+                                }
+                                Trace(TRACE_LEVEL_ERROR,
+                                      "Fail-closed: unable to resolve cdrom NT device for port %d ('%!USTR!'), detaching",
                                       dev.port, &link);
+                                usbip::device::async_detach_and_delete(device.get<UDECXUSBDEVICE>(), false);
                                 return;
                         }
 
@@ -1353,11 +1373,9 @@ PAGED void usbip::session::save_pdo_properties(
                                         sizeof(inst_buf) - sizeof(*inst_buf),
                                         inst_buf, &req_sz, &type);
 
-                if (!NT_SUCCESS(st)) {
-                        Trace(TRACE_LEVEL_WARNING, "IoGetDevicePropertyData(InstanceId) %!STATUS!", st);
+                if (!(NT_SUCCESS(st) && type == DEVPROP_TYPE_STRING)) {
+                        Trace(TRACE_LEVEL_WARNING, "IoGetDevicePropertyData(InstanceId) %!STATUS!, type %lu", st, type);
                         *inst_buf = L'\0';
-                } else {
-                        NT_ASSERT(type == DEVPROP_TYPE_STRING);
                 }
 
                 ObReferenceObject(pdo);

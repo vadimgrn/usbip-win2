@@ -90,7 +90,7 @@ inline auto number_of_packets(_In_ const wsk_context &ctx)
         return ctx.mdl_isoc.size()/sizeof(*ctx.isoc);
 }
 
-class wsk_context_ptr 
+class wsk_context_ptr
 {
 public:
         template<typename... Args>

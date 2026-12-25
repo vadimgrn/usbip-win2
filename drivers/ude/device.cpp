@@ -73,6 +73,7 @@ void device_cleanup(_In_ WDFOBJECT object)
         }
 
         // all resources must be freed
+        NT_ASSERT(IsListEmpty(&dev.endpoints));
         NT_ASSERT(empty(&dev.pending_sends));
         NT_ASSERT(IsListEmpty(&dev.requests));
         NT_ASSERT(IsListEmpty(&dev.request_completions));
@@ -83,8 +84,8 @@ void device_cleanup(_In_ WDFOBJECT object)
 }
 
 /*
- * @see UDECX_WDF_DEVICE_CONFIG.UDECX_WDF_DEVICE_RESET_ACTION, 
- *      default is UdecxWdfDeviceResetActionResetEachUsbDevice. 
+ * @see UDECX_WDF_DEVICE_CONFIG.UDECX_WDF_DEVICE_RESET_ACTION,
+ *      default is UdecxWdfDeviceResetActionResetEachUsbDevice.
  */
 _Function_class_(EVT_UDECX_USB_DEVICE_POST_ENUMERATION_RESET)
 _IRQL_requires_same_
@@ -92,7 +93,7 @@ inline void device_reset(
         _In_ WDFDEVICE vhci, _In_ UDECXUSBDEVICE dev, _In_ WDFREQUEST request, _In_ BOOLEAN AllDevicesReset)
 {
         if (AllDevicesReset) {
-                Trace(TRACE_LEVEL_ERROR, "vhci %04x, dev %04x, AllDevicesReset(true) is not supported", 
+                Trace(TRACE_LEVEL_ERROR, "vhci %04x, dev %04x, AllDevicesReset(true) is not supported",
                         ptr04x(vhci), ptr04x(dev));
 
                 WdfRequestComplete(request, STATUS_NOT_SUPPORTED);
@@ -158,7 +159,7 @@ void endpoint_purge(_In_ UDECXUSBENDPOINT endpoint)
         TraceDbg("dev %04x, endp %04x, queue %04x", ptr04x(endp.device), ptr04x(endpoint), ptr04x(endp.queue));
 
         auto purge_complete = [] ([[maybe_unused]] auto queue, auto ctx) // EVT_WDF_IO_QUEUE_STATE
-        { 
+        {
                 auto endpoint = static_cast<UDECXUSBENDPOINT>(ctx);
                 NT_ASSERT(get_endpoint(queue) == endpoint);
 
@@ -179,8 +180,8 @@ void endpoint_start(_In_ UDECXUSBENDPOINT endp)
 
 /*
  * Bring the device from low power state and enter working state.
- * The power request may be completed asynchronously by returning STATUS_PENDING, 
- * and then later completing it by calling UdecxUsbDeviceLinkPowerExitComplete 
+ * The power request may be completed asynchronously by returning STATUS_PENDING,
+ * and then later completing it by calling UdecxUsbDeviceLinkPowerExitComplete
  * with the actual completion code.
  */
 _Function_class_(EVT_UDECX_USB_DEVICE_D0_ENTRY)
@@ -193,9 +194,9 @@ NTSTATUS d0_entry(_In_ WDFDEVICE vhci, _In_ UDECXUSBDEVICE dev)
 
 /*
  * Send the virtual USB device to a low power state.
- * The power request may be completed asynchronously by returning STATUS_PENDING, 
+ * The power request may be completed asynchronously by returning STATUS_PENDING,
  * and then later calling UdecxUsbDeviceLinkPowerExitComplete with the actual completion code.
- * 
+ *
  * @see UdecxUsbDeviceSignalWake, UdecxUsbDeviceSignalFunctionWake
  */
 _Function_class_(EVT_UDECX_USB_DEVICE_D0_EXIT)
@@ -203,7 +204,7 @@ _IRQL_requires_same_
 NTSTATUS d0_exit(_In_ WDFDEVICE vhci, _In_ UDECXUSBDEVICE dev, _In_ UDECX_USB_DEVICE_WAKE_SETTING WakeSetting)
 {
         TraceDbg("vhci %04x, dev %04x, %!UDECX_USB_DEVICE_WAKE_SETTING!", ptr04x(vhci), ptr04x(dev), WakeSetting);
-        
+
         switch (WakeSetting) {
         case UdecxUsbDeviceWakeDisabled:
                 break;
@@ -225,12 +226,12 @@ NTSTATUS d0_exit(_In_ WDFDEVICE vhci, _In_ UDECXUSBDEVICE dev, _In_ UDECX_USB_DE
 _Function_class_(EVT_UDECX_USB_DEVICE_SET_FUNCTION_SUSPEND_AND_WAKE)
 _IRQL_requires_same_
 NTSTATUS function_suspend_and_wake(
-        _In_ WDFDEVICE vhci, 
-        _In_ UDECXUSBDEVICE dev, 
-        _In_ ULONG Interface, 
+        _In_ WDFDEVICE vhci,
+        _In_ UDECXUSBDEVICE dev,
+        _In_ ULONG Interface,
         _In_ UDECX_USB_DEVICE_FUNCTION_POWER FunctionPower)
 {
-        TraceDbg("vhci %04x, dev %04x, Interface %lu, %!UDECX_USB_DEVICE_FUNCTION_POWER!", 
+        TraceDbg("vhci %04x, dev %04x, Interface %lu, %!UDECX_USB_DEVICE_FUNCTION_POWER!",
                   ptr04x(vhci), ptr04x(dev), Interface, FunctionPower);
 
         NT_ASSERT(get_device_ctx(dev)->speed() >= USB_SPEED_SUPER);
@@ -265,18 +266,18 @@ void cancel_queued_request(_In_ WDFQUEUE queue, _In_ WDFREQUEST request)
 
 /*
  * UDE can call EvtIoInternalDeviceControl concurrently for different queues of the same device.
- * I've caught concurrent CTRL and BULK transfer for a flash drive. 
+ * I've caught concurrent CTRL and BULK transfer for a flash drive.
  * FIXME: can UDE reorder requests?
  *
- * WdfSynchronizationScopeDevice can't be used to serialize calls of WskSend because 
+ * WdfSynchronizationScopeDevice can't be used to serialize calls of WskSend because
  * it can be called concurrently from UDECX_USB_ENDPOINT_CALLBACKS.EvtUsbEndpointPurge.
- * If set SynchronizationScopeDevice for UDECXUSBENDPOINT, UdecxUsbEndpointCreate 
+ * If set SynchronizationScopeDevice for UDECXUSBENDPOINT, UdecxUsbEndpointCreate
  * will return STATUS_WDF_SYNCHRONIZATION_SCOPE_INVALID. For these reasons,
  * device_ctx.pending_sends is used to serialize WskSend calls.
- * 
- * Using power-managed queues for I/O requests that require the device to be in its working state, 
+ *
+ * Using power-managed queues for I/O requests that require the device to be in its working state,
  * and using queues that are not power-managed for all other requests.
- * Virtual device does not require power. For that reason all queues are not power-managed. 
+ * Virtual device does not require power. For that reason all queues are not power-managed.
  * @see Power Management for I/O Queues
  */
 _IRQL_requires_same_
@@ -298,7 +299,7 @@ PAGED auto create_endpoint_queue(
         attr.ParentObject = endpoint;
 
         auto &endp = *get_endpoint_ctx(endpoint);
-        auto &dev = *get_device_ctx(endp.device); 
+        auto &dev = *get_device_ctx(endp.device);
 
         auto st = WdfIoQueueCreate(dev.vhci, &cfg, &attr, &queue);
         if (!NT_SUCCESS(st)) {
@@ -428,7 +429,6 @@ PAGED NTSTATUS default_endpoint_add(_In_ UDECXUSBDEVICE dev, _In_ _UDECXUSBENDPO
 
         if (NT_SUCCESS(st)) {
                 auto &d = *get_device_ctx(dev);
-                d.ep0 = ep;
                 d.ep0_added = true;
         }
 
@@ -439,12 +439,12 @@ PAGED NTSTATUS default_endpoint_add(_In_ UDECXUSBDEVICE dev, _In_ _UDECXUSBENDPO
  * WdfRequestGetIoQueue(request) returns queue that does not belong to the device (not its EP0 or others).
  * get_endpoint(WdfRequestGetIoQueue(request)) causes BSOD.
  *
- * Completing a request with an error status after UdecxUsbDevicePlugOutAndDelete causes 
+ * Completing a request with an error status after UdecxUsbDevicePlugOutAndDelete causes
  * hanging of the driver during the unloading because UDE will not destroy UDECXUSBDEVICE.
  *
  * UDEX does not call ConfigurationChange for composite devices.
  * UDEX passes wrong InterfaceNumber, NewInterfaceSetting for InterfaceSettingChange.
- * For that reasons the Upper Filter Driver is used that intercepts SELECT_CONFIGURATION, 
+ * For that reasons the Upper Filter Driver is used that intercepts SELECT_CONFIGURATION,
  * SELECT_INTERFACE URBs and notifies this driver.
  *
  * @see ude_filter/int_dev_ctrl.cpp, int_dev_ctrl
@@ -459,12 +459,12 @@ void endpoints_configure(
         NT_ASSERT(!has_urb(request)); // but MajorFunction == IRP_MJ_INTERNAL_DEVICE_CONTROL
 
         if (auto n = params->EndpointsToConfigureCount) {
-                TraceDbg("dev %04x, EndpointsToConfigure[%lu]%!BIN!", ptr04x(device), n, 
+                TraceDbg("dev %04x, EndpointsToConfigure[%lu]%!BIN!", ptr04x(device), n,
                           WppBinary(params->EndpointsToConfigure, USHORT(n*sizeof(*params->EndpointsToConfigure))));
         }
 
         if (auto n = params->ReleasedEndpointsCount) {
-                TraceDbg("dev %04x, ReleasedEndpoints[%lu]%!BIN!", ptr04x(device), n, 
+                TraceDbg("dev %04x, ReleasedEndpoints[%lu]%!BIN!", ptr04x(device), n,
                           WppBinary(params->ReleasedEndpoints, USHORT(n*sizeof(*params->ReleasedEndpoints))));
         }
 
@@ -476,7 +476,7 @@ void endpoints_configure(
                 TraceDbg("dev %04x, ConfigurationValue %d", ptr04x(device), params->NewConfigurationValue);
                 break;
         case UdecxEndpointsConfigureTypeInterfaceSettingChange:
-                TraceDbg("dev %04x, InterfaceNumber %d, NewInterfaceSetting %d", 
+                TraceDbg("dev %04x, InterfaceNumber %d, NewInterfaceSetting %d",
                           ptr04x(device), params->InterfaceNumber, params->NewInterfaceSetting);
                 break;
         case UdecxEndpointsConfigureTypeEndpointsReleasedOnly:
@@ -495,7 +495,7 @@ struct device_init_ptr
 {
         device_init_ptr(WDFDEVICE vhci) : ptr(UdecxUsbDeviceInitAllocate(vhci)) {}
 
-        ~device_init_ptr() 
+        ~device_init_ptr()
         {
                 if (ptr) {
                         UdecxUsbDeviceInitFree(ptr);
@@ -517,7 +517,7 @@ PAGED auto prepare_init(_In_ _UDECXUSBDEVICE_INIT *init, _In_ usb_device_speed s
         PAGED_CODE();
         NT_ASSERT(init);
 
-        UDECX_USB_DEVICE_SPEED udex_speed; 
+        UDECX_USB_DEVICE_SPEED udex_speed;
         auto st = to_udex_speed(udex_speed, speed);
         if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "invalid usb_device_speed %d", speed);
@@ -531,13 +531,13 @@ PAGED auto prepare_init(_In_ _UDECXUSBDEVICE_INIT *init, _In_ usb_device_speed s
 
         cb.EvtUsbDeviceLinkPowerEntry = d0_entry; // required if the device supports USB remote wake
         cb.EvtUsbDeviceLinkPowerExit = d0_exit;
-        
+
         if (speed >= USB_SPEED_SUPER) { // required
                 cb.EvtUsbDeviceSetFunctionSuspendAndWake = function_suspend_and_wake;
         }
 
 //      cb.EvtUsbDeviceReset = device_reset; // server returns EPIPE always
-        
+
         cb.EvtUsbDeviceDefaultEndpointAdd = default_endpoint_add;
         cb.EvtUsbDeviceEndpointAdd = endpoint_add;
         cb.EvtUsbDeviceEndpointsConfigure = endpoints_configure;
@@ -577,10 +577,21 @@ PAGED auto init_device(_In_ UDECXUSBDEVICE device, _Inout_ device_ctx &dev)
         dev.id = static_cast<UINT64>(InterlockedIncrement64(&dev_id));
         NT_ASSERT(dev.id);
 
+        InitializeListHead(&dev.endpoints);
         InitializeListHead(&dev.requests);
         InitializeListHead(&dev.request_completions);
         InitializeSListHead(&dev.pending_sends);
         ExInitializeRundownProtection(&dev.sends_rundown);
+
+        WDF_OBJECT_ATTRIBUTES attr;
+        WDF_OBJECT_ATTRIBUTES_INIT(&attr);
+        attr.ParentObject = device;
+
+        auto st = WdfWaitLockCreate(&attr, &dev.state_lock);
+        if (!NT_SUCCESS(st)) {
+                Trace(TRACE_LEVEL_ERROR, "WdfWaitLockCreate %!STATUS!", st);
+                return st;
+        }
 
         WDFSPINLOCK *v[] = {
                 &dev.endpoint_list_lock,
@@ -588,13 +599,13 @@ PAGED auto init_device(_In_ UDECXUSBDEVICE device, _Inout_ device_ctx &dev)
         };
 
         for (auto i: v) {
-                auto st = create_spin_lock(i, device);
+                st = create_spin_lock(i, device);
                 if (!NT_SUCCESS(st)) {
                         return st;
                 }
         }
 
-        auto st = device::create_request_completion_dpc(device, dev);
+        st = device::create_request_completion_dpc(device, dev);
         if (!NT_SUCCESS(st)) {
                 return st;
         }
@@ -628,16 +639,16 @@ auto create_detach_request_inbuf(
 /*
  * Call UdecxUsbDevicePlugOutAndDelete if UdecxUsbDevicePlugIn was successful.
  * After UdecxUsbDevicePlugOutAndDelete the client driver can no longer use UDECXUSBDEVICE.
- * 
+ *
  * If call UdecxUsbDevicePlugOutAndDelete shortly after UdecxUsbDevicePlugIn,
- * it is highly likely it will not delete UDECXUSBDEVICE immediately. In such case 
+ * it is highly likely it will not delete UDECXUSBDEVICE immediately. In such case
  * UDECXUSBDEVICE.EvtCleanupCallback will be called during the deletion of VHCI device.
- * 
- * This only happens if UdecxUsbDevicePlugOutAndDelete was called when endpoints 
+ *
+ * This only happens if UdecxUsbDevicePlugOutAndDelete was called when endpoints
  * were not created and EVT_UDECX_USB_DEVICE_ENDPOINTS_CONFIGURE was not called.
  * In such case WdfObjectDelete will destroy the device immediately and without a BSOD.
- * 
- * We have to close a socket and free a port in detach() instead of device_cleanup, 
+ *
+ * We have to close a socket and free a port in detach() instead of device_cleanup,
  * otherwise next plugin_hardware will fail with ST_DEV_BUSY because the socket is still connected.
  *
  * @param ext its WDFMEMORY must be WdfObjectReference-d before the call
@@ -744,7 +755,7 @@ PAGED NTSTATUS usbip::device::create(_Out_ UDECXUSBDEVICE &device, _In_ WDFDEVIC
         attr.EvtCleanupCallback = device_cleanup;
         attr.ParentObject = vhci;
 
-        st = UdecxUsbDeviceCreate(&init.ptr, &attr, &device); 
+        st = UdecxUsbDeviceCreate(&init.ptr, &attr, &device);
         if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "UdecxUsbDeviceCreate %!STATUS!", st);
                 return st;
@@ -814,17 +825,17 @@ void usbip::async_detach_and_delete_all(_In_ WDFDEVICE vhci, _In_ const detach_a
  *
  * Call UdecxUsbDevicePlugOutAndDelete if UdecxUsbDevicePlugIn was successful.
  * After UdecxUsbDevicePlugOutAndDelete the client driver can no longer use UDECXUSBDEVICE.
- * 
+ *
  * FIXME:
  * If call UdecxUsbDevicePlugOutAndDelete shortly after UdecxUsbDevicePlugIn,
  * it is highly likely it will not delete UDECXUSBDEVICE immediately.
  * In such case UDECXUSBDEVICE.EvtCleanupCallback will be called during the deletion of VHCI device only.
  * The reason is unknown, there are no any clarifications in API documentation about that.
- * 
- * Therefore we have to close a socket and free a port here instead of device_cleanup, 
+ *
+ * Therefore we have to close a socket and free a port here instead of device_cleanup,
  * otherwise next plugin_hardware will fail with ST_DEV_BUSY because the socket is still connected.
  *
- * FIXME: inability to delete UDECXUSBDEVICE causes leak of resources, drivers' memory consumption 
+ * FIXME: inability to delete UDECXUSBDEVICE causes leak of resources, drivers' memory consumption
  * raises over the time. Driver Verifier cannot detect it because all will be freed on driver unload.
  */
 _IRQL_requires_same_
@@ -841,6 +852,12 @@ PAGED wdm::object_reference usbip::device::detach(
         if (set_flag(dev.unplugged)) {
                 TraceDbg("dev %04x, already unplugged", ptr04x(device));
                 return thread;
+        }
+
+        bool was_plugged{};
+        {
+                wdf::waitlock lck(dev.state_lock);
+                was_plugged = dev.plugged;
         }
 
         bool socket_closed{};
@@ -868,13 +885,17 @@ PAGED wdm::object_reference usbip::device::detach(
         session::clear_pdo_properties(dev);
 
         if (plugout_and_delete) {
-                auto force_delete = !dev.ep0_added;
-                ::plugout_and_delete(vhci, device, ext.attr, port, force_delete);
+                if (was_plugged) {
+                        auto force_delete = !dev.ep0_added;
+                        ::plugout_and_delete(vhci, device, ext.attr, port, force_delete);
+                } else {
+                        WdfObjectDelete(device);
+                }
         }
 
         if (reattach) {
                 auto ctx = get_vhci_ctx(vhci);
-                auto delayed = plugout_and_delete;
+                auto delayed = plugout_and_delete && was_plugged;
                 start_attach_attempts(vhci, *ctx, ext.attr, delayed); // keep the same owner across reattach
         }
 

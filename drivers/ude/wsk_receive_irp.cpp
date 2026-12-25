@@ -39,21 +39,21 @@ _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED auto make_mdl_chain(_In_ wsk_context &ctx, _In_ [[maybe_unused]] bool has_buf_tail)
 {
-	PAGED_CODE();
-	MDL *head{};
+        PAGED_CODE();
+        MDL *head{};
 
-	if (!ctx.is_isoc) { // IN
-		head = ctx.mdl_buf.get();
-		NT_ASSERT(static_cast<bool>(ctx.mdl_buf.next()) == has_buf_tail);
-	} else if (auto &chain = ctx.mdl_buf) { // isoch IN
-		auto t = tail(chain);
-		t->Next = ctx.mdl_isoc.get();
-		head = chain.get();
-	} else { // isoch OUT or IN with zero actual_length
-		head = ctx.mdl_isoc.get();
-	}
+        if (!ctx.is_isoc) { // IN
+                head = ctx.mdl_buf.get();
+                NT_ASSERT(static_cast<bool>(ctx.mdl_buf.next()) == has_buf_tail);
+        } else if (auto &chain = ctx.mdl_buf) { // isoch IN
+                auto t = tail(chain);
+                t->Next = ctx.mdl_isoc.get();
+                head = chain.get();
+        } else { // isoch OUT or IN with zero actual_length
+                head = ctx.mdl_isoc.get();
+        }
 
-	return head;
+        return head;
 }
 
 _IRQL_requires_same_
@@ -172,7 +172,7 @@ PAGED auto prepare_transfer_mdl(
 /*
  * If response from a server has data (actual_length > 0), URB function MUST copy it to URB
  * even if UrbHeader.Status != USBD_STATUS_SUCCESS.
- * 
+ *
  * Ensure that URB has TransferBuffer and its size is sufficient.
  * Do others checks when payload will be read.
  *
@@ -220,67 +220,67 @@ _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED auto receive(_Inout_ wsk_context &ctx, _Inout_ WSK_BUF &buf)
 {
-	PAGED_CODE();
+        PAGED_CODE();
 
-	auto &dev = *ctx.dev;
-	NT_ASSERT(verify(buf, ctx.is_isoc));
+        auto &dev = *ctx.dev;
+        NT_ASSERT(verify(buf, ctx.is_isoc));
 
-	SIZE_T actual{};
-	auto st = receive(dev.sock(), &buf, WSK_FLAG_WAITALL, &actual);
+        SIZE_T actual{};
+        auto st = receive(dev.sock(), &buf, WSK_FLAG_WAITALL, &actual);
 
-	TraceWSK("req %04x, %!STATUS!, %Iu byte(s)", ptr04x(ctx.request), st, actual);
+        TraceWSK("req %04x, %!STATUS!, %Iu byte(s)", ptr04x(ctx.request), st, actual);
 
-	static_assert(!NT_SUCCESS(STATUS_PARTIAL_COPY));
-	static_assert(!NT_SUCCESS(STATUS_CONNECTION_DISCONNECTED));
+        static_assert(!NT_SUCCESS(STATUS_PARTIAL_COPY));
+        static_assert(!NT_SUCCESS(STATUS_CONNECTION_DISCONNECTED));
 
-	return  !NT_SUCCESS(st) ? st :
-		actual == buf.Length ? STATUS_SUCCESS :
-		actual ? STATUS_PARTIAL_COPY :
-		STATUS_CONNECTION_DISCONNECTED; // EOF
+        return  !NT_SUCCESS(st) ? st :
+                actual == buf.Length ? STATUS_SUCCESS :
+                actual ? STATUS_PARTIAL_COPY :
+                STATUS_CONNECTION_DISCONNECTED; // EOF
 }
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED auto drain_payload(_Inout_ wsk_context &ctx, _In_ size_t length)
 {
-	PAGED_CODE();
-	NT_ASSERT(length);
+        PAGED_CODE();
+        NT_ASSERT(length);
 
-	enum : size_t { MAX_CHUNK = 64*1024 };
-	auto buf_len = static_cast<ULONG>(min(length, MAX_CHUNK));
+        enum : size_t { MAX_CHUNK = 64*1024 };
+        auto buf_len = static_cast<ULONG>(min(length, MAX_CHUNK));
 
-	unique_ptr payload;
-	Mdl mdl;
+        unique_ptr payload;
+        Mdl mdl;
 
-	auto st = make_mdl(mdl, payload, buf_len);
-	if (!NT_SUCCESS(st)) {
-		return st;
-	}
+        auto st = make_mdl(mdl, payload, buf_len);
+        if (!NT_SUCCESS(st)) {
+                return st;
+        }
 
-	while (length) {
-		auto chunk = static_cast<ULONG>(min(length, MAX_CHUNK));
+        while (length) {
+                auto chunk = static_cast<ULONG>(min(length, MAX_CHUNK));
 
                 WSK_BUF buf {
                         .Mdl = mdl.get(),
                         .Length = chunk
                 };
 
-		st = receive(ctx, buf);
-		if (!NT_SUCCESS(st)) {
-			break;
-		}
+                st = receive(ctx, buf);
+                if (!NT_SUCCESS(st)) {
+                        break;
+                }
 
                 length -= chunk;
-	}
+        }
 
-	return st;
+        return st;
 }
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED auto recv_payload(_Inout_ wsk_context &ctx, _In_ size_t length)
 {
-	PAGED_CODE();
+        PAGED_CODE();
         WSK_BUF buf{ .Length = length };
 
         auto st = prepare_wsk_mdl(buf.Mdl, ctx);
@@ -298,38 +298,38 @@ _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED auto recv_usbip_header(_Inout_ wsk_context &ctx)
 {
-	PAGED_CODE();
+        PAGED_CODE();
 
         ctx.is_isoc = false;
         ctx.reset_mdl_buf();
 
-	WSK_BUF buf {
+        WSK_BUF buf {
                 .Mdl = ctx.mdl_hdr.get(),
                 .Length = sizeof(ctx.hdr)
         };
 
         auto st = receive(ctx, buf);
-	if (!NT_SUCCESS(st)) {
-		return st;
-	}
+        if (!NT_SUCCESS(st)) {
+                return st;
+        }
 
-	return validate(ctx.hdr) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+        return validate(ctx.hdr) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
 }
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED void recv_loop(_Inout_ device_ctx &dev, _Inout_ wsk_context &ctx)
 {
-	PAGED_CODE();
+        PAGED_CODE();
 
-	for (NTSTATUS status{}; NT_SUCCESS(status); ) {
+        for (NTSTATUS status{}; NT_SUCCESS(status); ) {
 
                 if (get_flag(dev.unplugged) || !NT_SUCCESS(recv_usbip_header(ctx))) [[unlikely]] {
                         break;
                 }
 
-		NT_ASSERT(!ctx.request); // must be completed and zeroed on every loop
-		ctx.request = ret_command(ctx.hdr, dev);
+                NT_ASSERT(!ctx.request); // must be completed and zeroed on every loop
+                ctx.request = ret_command(ctx.hdr, dev);
 
                 if (size_t sz; !get_payload_size(sz, ctx.hdr)) [[unlikely]] {
                         Trace(TRACE_LEVEL_ERROR, "invalid PDU");
@@ -343,11 +343,11 @@ PAGED void recv_loop(_Inout_ device_ctx &dev, _Inout_ wsk_context &ctx)
                         status = f(ctx, sz);
                 }
 
-		if (auto &req = ctx.request) {
-			auto st = !NT_SUCCESS(status) ? status : ret_submit(ctx);
-			complete_and_set_null(req, st);
-		}
-	}
+                if (auto &req = ctx.request) {
+                        auto st = !NT_SUCCESS(status) ? status : ret_submit(ctx);
+                        complete_and_set_null(req, st);
+                }
+        }
 }
 
 _Function_class_(KSTART_ROUTINE)
@@ -355,32 +355,34 @@ _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED void recv_thread_function(_In_ void *context)
 {
-	PAGED_CODE();
+        PAGED_CODE();
 
-	auto device = static_cast<UDECXUSBDEVICE>(context);
-	TraceDbg("dev %04x", ptr04x(device));
+        auto device = static_cast<UDECXUSBDEVICE>(context);
+        wdf::ObjectRef dev_ref(device, false);
+        TraceDbg("dev %04x", ptr04x(device));
 
-	auto &dev = *get_device_ctx(device);
+        auto &dev = *get_device_ctx(device);
 
-	if (auto ctx = alloc_wsk_context(&dev, WDF_NO_HANDLE)) {
-		recv_loop(dev, *ctx);
-		NT_ASSERT(!ctx->request);
-		free(ctx, true);
-	}
+        if (auto ctx = alloc_wsk_context(&dev, WDF_NO_HANDLE)) {
+                recv_loop(dev, *ctx);
+                NT_ASSERT(!ctx->request);
+                free(ctx, true);
+        }
 
-	if (!get_flag(dev.unplugged)) {
-		TraceDbg("dev %04x, detaching", ptr04x(device));
-		device::async_detach_and_delete(device, true); // detach will be called by this thread
-	}
+        if (!get_flag(dev.unplugged)) {
+                TraceDbg("dev %04x, detaching", ptr04x(device));
+                device::async_detach_and_delete(device, true); // detach will be called by this thread
+        }
 
-	TraceDbg("dev %04x, exited", ptr04x(device));
+        TraceDbg("dev %04x, exited", ptr04x(device));
 }
 
 } // namespace
 
 
 /*
- * ObDereferenceObject must be called as soon as it is done with this thread
+ * Caller must hold device_ctx::state_lock.
+ * ObDereferenceObject must be called as soon as it is done with this thread.
  */
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -388,6 +390,8 @@ PAGED NTSTATUS usbip::start_receive_data_irp(_In_ UDECXUSBDEVICE device)
 {
         PAGED_CODE();
         const auto access = THREAD_ALL_ACCESS;
+
+        wdf::ObjectRef dev_ref(device); // transferred to recv_thread_function on success
 
         HANDLE handle{};
         auto st = PsCreateSystemThread(&handle, access, nullptr, nullptr, nullptr, recv_thread_function, device);
@@ -399,10 +403,18 @@ PAGED NTSTATUS usbip::start_receive_data_irp(_In_ UDECXUSBDEVICE device)
         auto dev = get_device_ctx(device);
 
         PVOID thread{};
-        NT_VERIFY(NT_SUCCESS(ObReferenceObjectByHandle(handle, access, *PsThreadType, KernelMode, &thread, nullptr)));
-
-        NT_VERIFY(!InterlockedExchangePointer(reinterpret_cast<PVOID*>(&dev->recv_thread), thread));
+        st = ObReferenceObjectByHandle(handle, access, *PsThreadType, KernelMode, &thread, nullptr);
         NT_VERIFY(NT_SUCCESS(ZwClose(handle)));
+
+        if (!NT_SUCCESS(st)) {
+                Trace(TRACE_LEVEL_ERROR, "ObReferenceObjectByHandle %!STATUS!", st);
+                dev_ref.release(); // recv_thread_function owns this reference
+                close_socket(dev->sock(), true); // unblock recv_thread_function so it exits promptly
+                return st;
+        }
+
+        dev_ref.release(); // recv_thread_function owns this reference
+        NT_VERIFY(!InterlockedExchangePointer(reinterpret_cast<PVOID*>(&dev->recv_thread), thread));
 
         TraceDbg("dev %04x", ptr04x(device));
         return STATUS_SUCCESS;

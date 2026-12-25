@@ -259,7 +259,7 @@ for i in range(1000): # ReattachMaxAttempts
         total = total + delay
         if total > max_total:
             break
-        
+
         hours = int(total/(60*60))
 
         mins = int((total - 60*60*hours)/60)
@@ -308,7 +308,7 @@ PAGED void init_constants(_Inout_ vhci_ctx &vhci, _In_opt_ WDFKEY key)
         enum { // seconds
                 HOUR = 60*60,
                 DEF_FIRST_DELAY = 30, DEF_MAX_DELAY = 8*60, // see .inf
-                DEF_MAX_ATTEMPTS = get_max_attach_attempts(DEF_FIRST_DELAY, DEF_MAX_DELAY, 2*HOUR), 
+                DEF_MAX_ATTEMPTS = get_max_attach_attempts(DEF_FIRST_DELAY, DEF_MAX_DELAY, 2*HOUR),
                 MIN_DELAY = 1, MAX_DELAY = HOUR, MAX_TOTAL_DELAY = 72*HOUR
         };
         static_assert(DEF_MAX_ATTEMPTS == 20); // see.inf
@@ -451,11 +451,11 @@ NTSTATUS query_usb_capability(
         _Out_ ULONG *ResultLength)
 {
         const GUID* supported[] = {
-                &GUID_USB_CAPABILITY_CHAINED_MDLS, 
+                &GUID_USB_CAPABILITY_CHAINED_MDLS,
                 &GUID_USB_CAPABILITY_SELECTIVE_SUSPEND, // class extension reports it as supported without invoking the callback
 //              &GUID_USB_CAPABILITY_FUNCTION_SUSPEND,
-                &GUID_USB_CAPABILITY_DEVICE_CONNECTION_HIGH_SPEED_COMPATIBLE, 
-                &GUID_USB_CAPABILITY_DEVICE_CONNECTION_SUPER_SPEED_COMPATIBLE 
+                &GUID_USB_CAPABILITY_DEVICE_CONNECTION_HIGH_SPEED_COMPATIBLE,
+                &GUID_USB_CAPABILITY_DEVICE_CONNECTION_SUPER_SPEED_COMPATIBLE
         };
 
         auto st = STATUS_NOT_SUPPORTED;
@@ -472,12 +472,12 @@ NTSTATUS query_usb_capability(
 }
 
 /*
- * If TargetState is WdfPowerDeviceD3Final, you should assume that the system is being turned off, 
+ * If TargetState is WdfPowerDeviceD3Final, you should assume that the system is being turned off,
  * the device is about to be removed, or a resource rebalance is in progress.
- * 
- * Cannot be used for actions that are done in EVT_WDF_DEVICE_QUERY_REMOVE 
- * because if the device is in D1-3 state, this callback will not be called again. 
- * The second reason is that if something (app, driver) holds a reference to WDFDEVICE, 
+ *
+ * Cannot be used for actions that are done in EVT_WDF_DEVICE_QUERY_REMOVE
+ * because if the device is in D1-3 state, this callback will not be called again.
+ * The second reason is that if something (app, driver) holds a reference to WDFDEVICE,
  * EVT_WDF_DEVICE_D0_EXIT(WdfPowerDeviceD3Final) will not be called.
  */
 _Function_class_(EVT_WDF_DEVICE_D0_EXIT)
@@ -524,14 +524,14 @@ PAGED void purge_read_queue(_In_ WDFDEVICE vhci)
         WdfIoQueuePurgeSynchronously(ctx.reads);
 }
 
-/* 
+/*
  * Windows does not call the EvtDeviceQueryRemove callback
  * during a standard system reboot or shutdown.
- * 
+ *
  * This callback determines whether a specified device can be stopped and removed.
- * The framework does not synchronize the EvtDeviceQueryRemove callback function 
+ * The framework does not synchronize the EvtDeviceQueryRemove callback function
  * with other PnP and power management callback functions.
- * 
+ *
  * VHCI device will not be removed until all FILEOBJECT-s will be closed.
  * The uninstaller will block on the command that removes VHCI device node.
  * Cancelling read requests forces apps to close handle of VHCI device.
@@ -545,7 +545,7 @@ PAGED NTSTATUS vhci_query_remove(_In_ WDFDEVICE vhci)
 {
         PAGED_CODE();
         TraceDbg("%04x", ptr04x(vhci));
-        
+
         auto &ctx = *get_vhci_ctx(vhci);
         set_flag(ctx.removing);
 
@@ -731,7 +731,7 @@ PAGED void file_cleanup(_In_ WDFFILEOBJECT fileobj)
         PAGED_CODE();
         TraceDbg("fobj %04x", ptr04x(fileobj));
 
-        auto &fobj = *get_fileobject_ctx(fileobj); 
+        auto &fobj = *get_fileobject_ctx(fileobj);
         auto vhci = WdfFileObjectGetDevice(fileobj);
         auto &ctx = *get_vhci_ctx(vhci);
 
@@ -739,7 +739,7 @@ PAGED void file_cleanup(_In_ WDFFILEOBJECT fileobj)
 
         RemoveEntryList(&fobj.entry);
         InitializeListHead(&fobj.entry);
-        
+
         if (fobj.process_events) {
                 --ctx.events_subscribers;
         }
@@ -839,7 +839,7 @@ PAGED auto add_usbdevice_emulation(_In_ WDFDEVICE vhci)
         if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "UdecxWdfDeviceAddUsbDeviceEmulation %!STATUS!", st);
         } else {
-                Trace(TRACE_LEVEL_INFORMATION, "NumberOfUsb20Ports %d, NumberOfUsb30Ports %d", 
+                Trace(TRACE_LEVEL_INFORMATION, "NumberOfUsb20Ports %d, NumberOfUsb30Ports %d",
                                                 cfg.NumberOfUsb20Ports, cfg.NumberOfUsb30Ports);
         }
 
@@ -912,7 +912,7 @@ PAGED auto create_vhci(_Out_ WDFDEVICE &vhci, _In_ WDFDEVICE_INIT *init)
         }
 
         init_func_t* const functions[] {
-                init_context, configure, create_interfaces, 
+                init_context, configure, create_interfaces,
                 add_usbdevice_emulation, vhci::create_queues,
                 session::register_volume_notification,
                 session::register_session_notification,
@@ -1204,26 +1204,28 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 int usbip::vhci::reclaim_roothub_port(_In_ UDECXUSBDEVICE device)
 {
         auto &dev = *get_device_ctx(device);
-        auto &vhci = *get_vhci_ctx(dev.vhci); 
+        auto &vhci = *get_vhci_ctx(dev.vhci);
 
         int portnum = 0;
-        wdf::spinlock lck(vhci.devices_lock); 
+        {
+                wdf::spinlock lck(vhci.devices_lock);
 
-        if (auto &port = dev.port) {
-                NT_ASSERT(is_valid_port(vhci, port));
-                portnum = port;
+                if (auto &port = dev.port) {
+                        NT_ASSERT(is_valid_port(vhci, port));
+                        portnum = port;
 
-                auto &handle = vhci.devices[port - 1];
-                NT_ASSERT(handle == device);
+                        auto &handle = vhci.devices[port - 1];
+                        NT_ASSERT(handle == device);
 
-                handle = WDF_NO_HANDLE;
-                port = 0;
+                        handle = WDF_NO_HANDLE;
+                        port = 0;
+                }
         }
 
         if (portnum) {
                 WdfObjectDereference(device);
         }
-        
+
         return portnum;
 }
 
@@ -1234,7 +1236,7 @@ bool usbip::vhci::has_device(_In_ WDFDEVICE vhci, _In_ ULONG location_hash)
         NT_ASSERT(location_hash);
 
         auto &ctx = *get_vhci_ctx(vhci);
-        wdf::spinlock lck(ctx.devices_lock); 
+        wdf::spinlock lck(ctx.devices_lock);
 
         for (int i = 0; i < ctx.devices_cnt; ++i) {
 
@@ -1403,9 +1405,7 @@ PAGED void usbip::vhci::complete_read(_In_ WDFREQUEST request, _In_ WDFMEMORY ev
         PAGED_CODE();
 
         device_state *dst;
-        size_t dst_sz;
-
-        auto st = wdf::retrieve_output_buffer(request, dst, &dst_sz);
+        auto st = wdf::retrieve_output_buffer(request, dst);
         if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "retrieve_output_buffer %!STATUS!", st);
         } else {
@@ -1416,7 +1416,7 @@ PAGED void usbip::vhci::complete_read(_In_ WDFREQUEST request, _In_ WDFMEMORY ev
                   ptr04x(WdfRequestGetFileObject(request)),
                   ptr04x(request), ptr04x(evt), st);
 
-        WdfRequestCompleteWithInformation(request, st, NT_SUCCESS(st) ? dst_sz : 0);
+        WdfRequestCompleteWithInformation(request, st, NT_SUCCESS(st) ? sizeof(*dst) : 0);
 }
 
 /*

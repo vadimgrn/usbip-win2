@@ -9,6 +9,7 @@
 #include "context.h"
 #include "wsk_context.h"
 #include "device.h"
+#include "endpoint_list.h"
 #include "volume_isolation.h"
 #include "request_list.h"
 #include "wsk_receive.h"
@@ -41,7 +42,7 @@ using namespace libdrv;
  *
  * The completion handler for WskReceive is executed by a high priority thread
  * and is usually called before this handler.
- * @see wsk_receive.cpp, ret_command 
+ * @see wsk_receive.cpp, ret_command
  */
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
@@ -59,7 +60,7 @@ NTSTATUS send_complete(_In_ DEVICE_OBJECT*, _In_ IRP *wsk_irp, _In_reads_opt_(_I
         auto &wsk = wsk_irp->IoStatus;
         auto wsk_status = wsk.Status;
 
-        TraceWSK("req %04x -> wsk irp %04x, %!STATUS!, Information %Iu", 
+        TraceWSK("req %04x -> wsk irp %04x, %!STATUS!, Information %Iu",
                   ptr04x(request), ptr04x(wsk_irp), wsk_status, wsk.Information);
 
         /*
@@ -321,8 +322,8 @@ auto control_transfer(
         static_assert(offsetof(_URB_CONTROL_TRANSFER, SetupPacket) == offsetof(_URB_CONTROL_TRANSFER_EX, SetupPacket));
         auto &r = urb.UrbControlTransferEx;
 
-        if (r.PipeHandle && endp.PipeHandle != r.PipeHandle) { // r.PipeHandle is null if USBD_DEFAULT_PIPE_TRANSFER
-                endp.PipeHandle = r.PipeHandle;
+        if (r.PipeHandle) { // r.PipeHandle is null if USBD_DEFAULT_PIPE_TRANSFER
+                set_endpoint_pipe_handle(dev, endp, r.PipeHandle);
         }
 
         auto timeout_ms = urb.UrbHeader.Function == URB_FUNCTION_CONTROL_TRANSFER_EX ? r.Timeout : 0UL;
@@ -368,7 +369,7 @@ auto control_transfer(
         if (!ctx) {
                 return STATUS_INSUFFICIENT_RESOURCES;
         }
-        
+
         setup_dir dir_out = is_transfer_dir_out(urb.UrbControlTransfer); // default control pipe is bidirectional
 
         auto st = set_cmd_submit_usbip_header(ctx->hdr, dev, endp.descriptor, r.TransferFlags, buf_len, dir_out);
@@ -388,7 +389,7 @@ _Function_class_(urb_function_t)
 auto bulk_or_interrupt_transfer(
         _In_ device_ctx &dev, _In_ endpoint_ctx &endp, _In_ WDFREQUEST request, _In_ URB &urb)
 {
-        NT_ASSERT(usb_endpoint_type(endp.descriptor) == UsbdPipeTypeBulk || 
+        NT_ASSERT(usb_endpoint_type(endp.descriptor) == UsbdPipeTypeBulk ||
                   usb_endpoint_type(endp.descriptor) == UsbdPipeTypeInterrupt);
 
         if (session::is_filter_unverified(dev)) {
@@ -400,10 +401,7 @@ auto bulk_or_interrupt_transfer(
         }
 
         auto &r = urb.UrbBulkOrInterruptTransfer;
-
-        if (endp.PipeHandle != r.PipeHandle) {
-                endp.PipeHandle = r.PipeHandle;
-        }
+        set_endpoint_pipe_handle(dev, endp, r.PipeHandle);
 
         {
                 auto func = urb.UrbHeader.Function == URB_FUNCTION_BULK_OR_INTERRUPT_TRANSFER_USING_CHAINED_MDL ? ", MDL" : " ";
@@ -434,6 +432,12 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 auto repack(_In_ iso_packet_descriptor *d, _In_ const _URB_ISOCH_TRANSFER &r)
 {
+        if (!r.NumberOfPackets || r.IsoPacket[0].Offset) {
+                Trace(TRACE_LEVEL_ERROR, "NumberOfPackets(%lu), IsoPacket[0].Offset(%lu)",
+                                          r.NumberOfPackets, r.NumberOfPackets ? r.IsoPacket[0].Offset : 0UL);
+                return STATUS_INVALID_PARAMETER;
+        }
+
         ULONG length = 0;
 
         for (ULONG i = 0; i < r.NumberOfPackets; ++d) {
@@ -478,10 +482,7 @@ auto isoch_transfer(
         }
 
         auto &r = urb.UrbIsochronousTransfer;
-
-        if (endp.PipeHandle != r.PipeHandle) {
-                endp.PipeHandle = r.PipeHandle;
-        }
+        set_endpoint_pipe_handle(dev, endp, r.PipeHandle);
 
         {
                 const char *func = urb.UrbHeader.Function == URB_FUNCTION_ISOCH_TRANSFER_USING_CHAINED_MDL ? ", MDL" : " ";
@@ -496,8 +497,8 @@ auto isoch_transfer(
                         func);
         }
 
-        if (r.NumberOfPackets > max_iso_packets) {
-                Trace(TRACE_LEVEL_ERROR, "NumberOfPackets(%lu) > USBIP_MAX_ISO_PACKETS(%d)", 
+        if (!r.NumberOfPackets || r.NumberOfPackets > max_iso_packets) {
+                Trace(TRACE_LEVEL_ERROR, "NumberOfPackets(%lu) out of range [1..%d]",
                                           r.NumberOfPackets, max_iso_packets);
                 return STATUS_INVALID_PARAMETER;
         }
@@ -549,7 +550,7 @@ auto usb_submit_urb(
                 handler = control_transfer;
                 break;
         default:
-                Trace(TRACE_LEVEL_ERROR, "%s(%#04x), dev %04x, endp %04x", urb_function_str(func), func, 
+                Trace(TRACE_LEVEL_ERROR, "%s(%#04x), dev %04x, endp %04x", urb_function_str(func), func,
                                           ptr04x(endp.device), ptr04x(endpoint));
 
                 return STATUS_NOT_SUPPORTED;
@@ -650,7 +651,7 @@ NTSTATUS usbip::device::set_configuration(
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS usbip::device::set_interface(
-        _In_ UDECXUSBDEVICE device, _In_opt_ WDFREQUEST request, 
+        _In_ UDECXUSBDEVICE device, _In_opt_ WDFREQUEST request,
         _In_ UCHAR InterfaceNumber, _In_ UCHAR AlternateSetting)
 {
         TraceDbg("dev %04x, %d.%d", ptr04x(device), InterfaceNumber, AlternateSetting);
@@ -676,7 +677,7 @@ NTSTATUS usbip::device::clear_endpoint_stall(_In_ UDECXUSBENDPOINT endpoint, _In
         auto addr = endp.descriptor.bEndpointAddress;
 
         TraceDbg("dev %04x, endp %04x, bEndpointAddress %#x", ptr04x(endp.device), ptr04x(endpoint), addr);
- 
+
         const USB_DEFAULT_PIPE_SETUP_PACKET r {
                 .bmRequestType{.B = USB_DIR_OUT | USB_TYPE_STANDARD | USB_RECIP_ENDPOINT},
                 .bRequest = USB_REQUEST_CLEAR_FEATURE,
@@ -715,13 +716,13 @@ NTSTATUS usbip::device::reset_port(_In_ UDECXUSBDEVICE device, _In_opt_ WDFREQUE
 }
 
 /*
- * IRP_MJ_INTERNAL_DEVICE_CONTROL 
+ * IRP_MJ_INTERNAL_DEVICE_CONTROL
  */
 _Function_class_(EVT_WDF_IO_QUEUE_IO_INTERNAL_DEVICE_CONTROL)
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 void NTAPI usbip::device::internal_control(
-        _In_ WDFQUEUE queue, 
+        _In_ WDFQUEUE queue,
         _In_ WDFREQUEST request,
         _In_ size_t /*OutputBufferLength*/,
         _In_ size_t /*InputBufferLength*/,
