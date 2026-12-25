@@ -38,7 +38,7 @@ When `IRP_MJ_PNP` / `IRP_MN_QUERY_DEVICE_RELATIONS` (`BusRelations`) completes s
 1. `query_bus_relations` inspects each child PDO returned by `ucx01000` via `get_attach_state()`.
 2. If the PDO stack is `attach_state::bare`, `create_fido(drvobj, pdo, fido_role::hub_pdo)` attaches a `hub_pdo` lower FiDO above the raw PDO.
 3. If `create_fido` fails, the PDO reference is dropped (`ObDereferenceObject(pdo)`) and omitted from `r.Objects` (`r.Count` compacted) so an unfiltered virtual root hub PDO cannot bypass `usbip2_filter` policy (fail-closed).
-4. Already-attached PDOs (`attach_state::attached` or `other_attached`) are kept as-is.
+4. `attach_state::attached` PDOs are kept as-is; `attach_state::other_attached` PDOs are logged and omitted fail-closed so an unfiltered stack cannot expose an unbranded `USB\ROOT_HUB30` PDO.
 
 ### 2. Virtual Root Hub Stack (`fido_role::hub_pdo`)
 
@@ -57,11 +57,11 @@ When `IRP_MJ_PNP` / `IRP_MN_QUERY_ID` (`BusQueryHardwareIDs`) succeeds down the 
    - Returns `false` immediately if `USB\ROOT_HUB30&USBIP_WIN2` is already present.
    - Otherwise requires `USB\ROOT_HUB30` to be present and returns `orig_cch`.
 2. Allocates a new `PagedPool` buffer containing `USB\ROOT_HUB30&USBIP_WIN2\0` followed by the original `REG_MULTI_SZ` list, frees the original buffer via `pool_ptr<wchar_t>`, and updates `irp.IoStatus.Information`.
-3. On allocation failure, frees the original buffer and completes the IRP with `STATUS_INSUFFICIENT_RESOURCES` (`IoStatus.Information = 0`) rather than exposing the unbranded `USB\ROOT_HUB30` ID.
+3. On malformed/unterminated `BusQueryHardwareIDs` (`STATUS_DATA_ERROR`) or allocation failure (`STATUS_INSUFFICIENT_RESOURCES`), frees the original buffer and fails the IRP (`IoStatus.Information = 0`) rather than exposing the unbranded `USB\ROOT_HUB30` ID.
 
 ## Key Design Decisions
 
 - **WDM instead of KMDF:** KMDF does not support bus filter drivers—there is no WDF API to attach a KMDF FiDO onto bare child PDOs reported in `BusRelations`, nor can raw WDM FiDOs share a KMDF `DRIVER_OBJECT`. Additionally, an INF-configured upper filter on the root hub PDO would already attach after `BusQueryHardwareIDs` has been queried.
 - **Separate tiny driver vs. folding into `usbip2_filter.sys`:** Keeps `usbip2_ude.inf` (the OOB base driver package for `ROOT\USBIP_WIN2\UDE`) self-contained without pulling all of `usbip2_filter` into its HLK / DVL / CodeQL surface, and keeps `usbip2_filter.inf` as a pure Extension INF for the virtual root hub.
 - **Pass-through IRPs without completion routines:** `dispatch_passthrough` acquires `IO_REMOVE_LOCK` (`remove_lock_guard`) and forwards non-PnP IRPs via `libdrv::ForwardIrp` with no completion routine. `usbip2_ude` holds long-lived `IRP_MJ_READ` and async `PLUGIN_HARDWARE` requests pending indefinitely; holding `remove_lock` across a completion routine would deadlock `IoReleaseRemoveLockAndWait` during `IRP_MN_REMOVE_DEVICE`.
-- **Clean removal & failure isolation:** On `IRP_MN_REMOVE_DEVICE`, `remove_device` calls `lck.release_and_wait()`, forwards the IRP, and calls `destroy_fido` (`IoDetachDevice` + `IoDeleteDevice`). Because the service uses `ErrorControl = 1` on `ROOT\USBIP_WIN2\UDE` only, a load failure only affects the virtual VHCI stack while keeping physical USB hubs and USB boot disks operational.
+- **Clean removal & failure isolation:** `hub_pdo` acquires its parent `vhci` FiDO's `remove_lock` and links into `parent->children`. On every successful `BusRelations` query (including null/empty results), `bus_present` is updated for all tracked children. On `IRP_MN_REMOVE_DEVICE`, `hub_pdo` performs a soft remove (clearing `removing`, keeping `remove_lock` live and the FiDO attached) while its PDO remains present on the bus and the parent is not removing; on hard remove (`vhci`, missing PDO, surprise removal, or parent removing), `remove_device` calls `lck.release_and_wait()`, forwards the IRP, and calls `destroy_fido` (`IoDetachDevice` + unlink + release parent `remove_lock` + `IoDeleteDevice`). Because the service uses `ErrorControl = 1` on `ROOT\USBIP_WIN2\UDE` only, a load failure only affects the virtual VHCI stack while keeping physical USB hubs and USB boot disks operational.
