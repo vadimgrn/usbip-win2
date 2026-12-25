@@ -32,7 +32,7 @@ struct isolated_volume
  * Moves the drive letter from \GLOBAL?? to the caller's session DosDevices,
  * and sets the volume DACL so only SYSTEM and current session's logon SID have access.
  *
- * @param dev handle of the driver device
+ * @param dev handle of the driver device opened for serialized (non-overlapped) I/O
  * @param port roothub port number (1-based)
  * @param timeout_ms time to wait for volume arrival in milliseconds
  * @param cancel_event optional manual-reset event handle to cancel the volume isolation early
@@ -72,7 +72,7 @@ USBIP_API std::optional<std::vector<isolated_volume>> isolate_port_volumes(
 /**
  * Discovers and isolates storage volumes associated with a USB port.
  *
- * @param dev handle of the driver device
+ * @param dev handle of the driver device opened for serialized (non-overlapped) I/O
  * @param port roothub port number (1-based)
  * @param timeout_ms time to wait for volume arrival in milliseconds
  * @param stoken stop token to cancel the volume isolation early

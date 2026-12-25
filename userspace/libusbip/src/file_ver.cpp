@@ -5,17 +5,29 @@
 #include "file_ver.h"
 #include <usbip/hex.h>
 
+#include <algorithm>
 #include <cassert>
+#include <climits>
 #include <cstring>
 #include <system_error>
 #include <vector>
 #include <format>
 
- /*
-  * @see _get_pgmptr, _get_wpgmptr
-  */
+/*
+ * MAX_PATH (260) is not enough for GetModuleFileNameW:
+ * - Long-path-aware processes (LongPathsEnabled + longPathAware manifest) and processes
+ *   launched via extended-length paths (\\?\... or \\?\UNC\...) can have module paths
+ *   exceeding MAX_PATH.
+ * - GetModuleFileNameW copies LDR_DATA_TABLE_ENTRY::FullDllName (a UNICODE_STRING, up to
+ *   UNICODE_STRING_MAX_CHARS = 32,767 characters) and truncates with ERROR_INSUFFICIENT_BUFFER
+ *   if the buffer is too small.
+ * Starts at MAX_PATH for the common case and grows up to UNICODE_STRING_MAX_CHARS + 1.
+ *
+ * @see _get_pgmptr, _get_wpgmptr
+ */
 std::wstring win::get_module_filename()
 {
+        constexpr DWORD max_cch = UNICODE_STRING_MAX_CHARS + 1; // plus null terminator
         std::wstring path(MAX_PATH, L'\0');
 
         for (auto ok = true; ok; ) {
@@ -23,7 +35,11 @@ std::wstring win::get_module_filename()
 
                 if (ok = cch == path.size(); ok) {
                         assert(GetLastError() == ERROR_INSUFFICIENT_BUFFER);
-                        cch *= 2;
+                        if (cch >= max_cch) {
+                                SetLastError(ERROR_INSUFFICIENT_BUFFER);
+                                return {};
+                        }
+                        cch = std::min(2*cch, max_cch);
                 }
 
                 path.resize(cch);
@@ -62,8 +78,8 @@ public:
         Impl() = default;
         Impl(std::wstring_view filename);
 
-        explicit operator bool () const { return !m_info.empty(); }
-        auto operator !() const { return m_info.empty(); }
+        explicit operator bool () const noexcept { return !m_info.empty(); }
+        auto operator !() const noexcept { return m_info.empty(); }
 
         DWORD SetFile(std::wstring_view path);
         std::wstring VerLanguageName() const;
@@ -254,8 +270,8 @@ auto win::FileVersion::operator =(FileVersion&& obj) noexcept -> FileVersion&
         return *this;
 }
 
-win::FileVersion::operator bool () const { return m_impl && static_cast<bool>(*m_impl); }
-bool win::FileVersion::operator !() const { return !bool(*this); }
+win::FileVersion::operator bool () const noexcept { return m_impl && static_cast<bool>(*m_impl); }
+bool win::FileVersion::operator !() const noexcept { return !bool(*this); }
 
 DWORD win::FileVersion::SetFile(std::wstring_view path)
 {

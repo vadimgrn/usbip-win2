@@ -743,9 +743,8 @@ PAGED auto validate_persistent_devices_buffer(
                 return STATUS_INVALID_PARAMETER;
         }
 
-        if (constexpr size_t maxlen = 64*1024; // arbitrary
-            bytes > maxlen) {
-                Trace(TRACE_LEVEL_ERROR, "bytes %Iu exceeds max %Iu", bytes, maxlen);
+        if (constexpr auto n = vhci::ioctl::persistent_max_bytes; bytes > n) {
+                Trace(TRACE_LEVEL_ERROR, "bytes %Iu exceeds max %Iu", bytes, n);
                 return STATUS_INVALID_PARAMETER;
         }
 

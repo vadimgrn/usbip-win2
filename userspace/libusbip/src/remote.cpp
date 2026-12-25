@@ -62,7 +62,7 @@ auto address_to_string(_In_ const SOCKADDR &addr, _In_ int len, _In_opt_ WSAPROT
                 auto err = WSAGetLastError();
                 libusbip::output("WSAAddressToString error {}", err);
                 cch = 0;
-        } else {
+        } else if (cch) {
                 --cch; // exclude NULL terminator
         }
 
@@ -336,14 +336,18 @@ DWORD wait_for_connect(_In_ SOCKET s, _In_ WSAEVENT evt, _In_opt_ HANDLE cancel_
                         return on_cancelled();
                 case WSA_WAIT_IO_COMPLETION: // see QueueUserAPC
                         continue;
-                default:
+                default: {
                         assert(ret == WSA_WAIT_FAILED);
 
-                        auto err = WSAGetLastError();
+                        auto err = ret == WSA_WAIT_FAILED ? WSAGetLastError() : ERROR_INVALID_HANDLE;
+                        if (!err) {
+                                err = ERROR_INVALID_HANDLE;
+                        }
                         assert(err != ERROR_CANCELLED);
 
                         libusbip::output("WSAWaitForMultipleEvents -> {}, error {}", ret, err);
                         return err;
+                }
                 }
         }
 }
@@ -383,7 +387,7 @@ DWORD try_connect(
  * Sets state.abandoned to signal resolve() to intentionally leak the state
  * and prevent use-after-free by late-completing driver/service.
  */
-void cancel_resolve(_Inout_ resolve_state &state)
+void cancel_resolve(_Inout_ resolve_state &state) noexcept
 {
         libusbip::output("GetAddrInfoEx cancelled");
         auto evt = state.ovlp.hEvent;
@@ -420,7 +424,7 @@ void cancel_resolve(_Inout_ resolve_state &state)
  * and timeout policies (~15-30s), signaling the overlapped event with an error code
  * like WSAHOST_NOT_FOUND if unreachable. Cancellation via cancel_evt is also supported.
  */
-DWORD wait_for_resolve(_Inout_ resolve_state &state, _In_opt_ HANDLE cancel_evt)
+DWORD wait_for_resolve(_Inout_ resolve_state &state, _In_opt_ HANDLE cancel_evt) noexcept
 {
         HANDLE events[] { state.ovlp.hEvent, cancel_evt };
         DWORD cnt = cancel_evt ? 2 : 1;
@@ -446,19 +450,24 @@ DWORD wait_for_resolve(_Inout_ resolve_state &state, _In_opt_ HANDLE cancel_evt)
                         return on_cancelled();
                 case WAIT_IO_COMPLETION: // see QueueUserAPC
                         continue;
-                default:
+                default: {
                         assert(ret == WAIT_FAILED);
 
-                        auto err = GetLastError();
+                        auto err = ret == WAIT_FAILED ? GetLastError() : ERROR_INVALID_HANDLE;
+                        if (!err) {
+                                err = ERROR_INVALID_HANDLE;
+                        }
+
                         libusbip::output("WaitForMultipleObjectsEx -> {}, error {}", ret, err);
 
                         cancel_resolve(state);
                         return err;
                 }
+                }
         }
 }
 
-DWORD run_resolve(_Inout_ resolve_state &state, _In_opt_ HANDLE cancel_evt)
+DWORD run_resolve(_Inout_ resolve_state &state, _In_opt_ HANDLE cancel_evt) noexcept
 {
         DWORD err = GetAddrInfoEx(state.host.c_str(), state.svc.c_str(), NS_ALL, nullptr,
                                   &state.hints, &state.result, nullptr, &state.ovlp,

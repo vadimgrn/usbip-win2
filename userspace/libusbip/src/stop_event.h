@@ -70,8 +70,14 @@ private:
                 case WAIT_OBJECT_0:
                         SetLastError(ERROR_CANCELLED);
                         return ERROR_CANCELLED;
+                case WAIT_TIMEOUT:
+                        break;
                 case WAIT_FAILED:
                         return GetLastError();
+                default:
+                        constexpr auto err = ERROR_INVALID_HANDLE;
+                        SetLastError(err);
+                        return err;
                 }
         }
 

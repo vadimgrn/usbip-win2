@@ -20,6 +20,9 @@
 #include <usbip/vhci.h>
 #include "sid.h"
 
+#include <algorithm>
+#include <array>
+#include <cstring>
 #include <span>
 #include <random>
 
@@ -93,6 +96,11 @@ auto assign(_Inout_ vhci::imported_device_location &dst, _In_ const device_locat
 
 DWORD assign(_Inout_ vhci::isolation_data &dst, _In_ const device_config &src)
 {
+        if (!vhci::is_valid(src.iso_mode)) {
+                libusbip::output("invalid isolation mode {}", static_cast<int>(src.iso_mode));
+                return ERROR_INVALID_PARAMETER;
+        }
+
         dst = { .mode = src.iso_mode };
 
         if (src.user.empty()) {
@@ -113,9 +121,34 @@ DWORD assign(_Inout_ vhci::isolation_data &dst, _In_ const device_config &src)
         }
 }
 
+constexpr bool is_valid(_In_ vhci::state st) noexcept
+{
+        switch (st) {
+        case vhci::state::unplugged:
+        case vhci::state::connecting:
+        case vhci::state::connected:
+        case vhci::state::plugged:
+        case vhci::state::disconnected:
+        case vhci::state::unplugging:
+                return true;
+        }
+
+        return false;
+}
+
 DWORD assign(_Inout_ vhci::imported_device_config &dst, _In_ const device_config &src)
 {
-        dst.wsk_events = src.recv_mode == receive_mode::low_latency;
+        switch (src.recv_mode) {
+        case receive_mode::zero_copy:
+                dst.wsk_events = false;
+                break;
+        case receive_mode::low_latency:
+                dst.wsk_events = true;
+                break;
+        default:
+                libusbip::output("invalid receive_mode {}", static_cast<int>(src.recv_mode));
+                return ERROR_INVALID_PARAMETER;
+        }
 
         if (auto err = assign(dst.iso, src)) {
                 return err;
@@ -159,9 +192,21 @@ std::optional<device_config> make_device_config(_In_ const vhci::imported_device
                 return std::nullopt;
         }
 
+        auto &iso = cfg.iso;
+
+        if (!vhci::is_valid(iso.mode)) {
+                libusbip::output("invalid imported_device_config::iso.mode {}", static_cast<int>(iso.mode));
+                return std::nullopt;
+        }
+
+        if (iso.mode != isolation::user && iso.owner.has_sid()) {
+                libusbip::output("unexpected SID in imported_device_config::iso.mode {}", static_cast<int>(iso.mode));
+                return std::nullopt;
+        }
+
         std::string user;
-        if (cfg.iso.owner.has_sid()) {
-                if (auto s = to_string(cfg.iso.owner.sid)) {
+        if (iso.owner.has_sid()) {
+                if (auto s = to_string(iso.owner.sid)) {
                         user = std::move(*s);
                 } else {
                         libusbip::output("to_string(sid) error {}", s.error());
@@ -173,7 +218,7 @@ std::optional<device_config> make_device_config(_In_ const vhci::imported_device
                 .location = std::move(*loc),
                 .serial{serial},
                 .recv_mode = cfg.wsk_events ? receive_mode::low_latency : receive_mode::zero_copy,
-                .iso_mode = cfg.iso.mode,
+                .iso_mode = iso.mode,
                 .user = std::move(user),
         };
 }
@@ -214,6 +259,11 @@ auto make_imported_devices(_In_ const std::span<const vhci::imported_device> dev
 
 std::optional<device_state> make_device_state(_In_ const vhci::device_state &r)
 {
+        if (!is_valid(r.state)) {
+                libusbip::output("invalid device_state::state {}", static_cast<int>(r.state));
+                return std::nullopt;
+        }
+
         auto dev = make_imported_device(r.device);
         if (!dev) {
                 return std::nullopt;
@@ -230,14 +280,20 @@ auto get_path()
 {
         auto guid = const_cast<GUID*>(&vhci::GUID_DEVINTERFACE_USBIP_VHCI);
         std::wstring path;
+        std::wstring multi_sz;
 
-        for (std::wstring multi_sz; true; ) {
+        for (int attempt = 0; attempt < 8; ++attempt) {
 
                 ULONG cch;
                 if (auto err = CM_Get_Device_Interface_List_Size(&cch, guid, nullptr, CM_GET_DEVICE_INTERFACE_LIST_PRESENT)) {
                         libusbip::output("CM_Get_Device_Interface_List_Size error #{}", err);
                         auto code = CM_MapCrToWin32Err(err, ERROR_INVALID_PARAMETER);
                         SetLastError(code);
+                        return path;
+                }
+
+                if (!cch) {
+                        SetLastError(USBIP_ERROR_VHCI_NOT_FOUND);
                         return path;
                 }
 
@@ -267,6 +323,9 @@ auto get_path()
                         return path;
                 }
         }
+
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return path;
 }
 
 auto read_imported_devices(_In_ HANDLE dev, _Inout_ std::vector<char> &buf)
@@ -293,11 +352,15 @@ auto read_imported_devices(_In_ HANDLE dev, _Inout_ std::vector<char> &buf)
 
         constexpr auto devices_offset = offsetof_ex(vhci::ioctl::get_imported_devices, devices);
 
-        if (bytes_returned < devices_offset) [[unlikely]] {
+        if (!(bytes_returned >= devices_offset && bytes_returned <= buf.size())) [[unlikely]] {
                 return std::unexpected(USBIP_ERROR_DRIVER_RESPONSE);
         }
 
         auto &r = *reinterpret_cast<vhci::ioctl::get_imported_devices*>(buf.data());
+        if (r.size != sizeof(r)) [[unlikely]] {
+                return std::unexpected(USBIP_ERROR_ABI);
+        }
+
         auto devices_size = bytes_returned - devices_offset;
 
         if (devices_size % sizeof(*r.devices)) [[unlikely]] { // remainder must be zero
@@ -310,44 +373,28 @@ auto read_imported_devices(_In_ HANDLE dev, _Inout_ std::vector<char> &buf)
 
 void cleanup_attached_volumes(_In_ HANDLE dev, _In_ int port)
 {
-        auto devices = vhci::get_imported_devices(dev);
+        std::vector<char> buf;
+        auto devices = read_imported_devices(dev, buf);
         if (!devices) {
                 return;
         }
 
         for (auto &d: *devices) {
-                if ((port == vhci::port_all || d.port == port) && d.config.iso_mode != isolation::none) {
+                if ((port == vhci::port_all || d.port == port) && d.caller_owned && !d.hw.is_non_storage()) {
                         cleanup_port_volumes(d.port);
                 }
         }
 }
 
-bool should_isolate_volumes(_In_ const vhci::isolation_data &iso) noexcept
+auto make_rng()
 {
-        switch (iso.mode) {
-        case isolation::none:
-                return false;
+        std::random_device rd;
 
-        case isolation::session: {
-                DWORD session_id{};
-                return ProcessIdToSessionId(GetCurrentProcessId(), &session_id) &&
-                       iso.owner.has_session() &&
-                       iso.owner.session_id == session_id;
-        }
-        case isolation::user: {
-                if (!iso.owner.has_sid()) {
-                        return false;
-                }
-                auto psid = const_cast<UCHAR*>(iso.owner.sid.data);
-                auto cur = get_user_sid();
-                return cur &&
-                       cur->length == iso.owner.sid.length &&
-                       IsValidSid(psid) &&
-                       EqualSid(psid, const_cast<UCHAR*>(cur->data));
-        }
-        default:
-                return false;
-        }
+        std::array<std::random_device::result_type, 8> seed{};
+        std::ranges::generate(seed, std::ref(rd));
+
+        std::seed_seq seq(seed.begin(), seed.end());
+        return std::mt19937(seq);
 }
 
 } // namespace
@@ -382,7 +429,7 @@ std::string usbip::generate_device_serial()
                 "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
                 "0123456789";
 
-        thread_local std::mt19937 rng(std::random_device{}());
+        thread_local auto rng = make_rng();
         thread_local std::uniform_int_distribution<std::size_t> dist(0, chars.size() - 1);
 
         auto len = get_device_serial_maxlen();
@@ -468,7 +515,7 @@ auto usbip::vhci::get_port_storage(_In_ HANDLE dev, _In_ int port)
 
         for (const auto &d: *devs) {
                 if (d.port == port) {
-                        if (!should_isolate_volumes(d.config.iso)) {
+                        if (!d.caller_owned) {
                                 return port_storage::not_isolated;
                         }
                         return d.hw.is_non_storage() ? port_storage::non_storage : port_storage::maybe_storage;
@@ -500,12 +547,11 @@ int usbip::vhci::attach(_In_ HANDLE dev, _In_ const attach_args &args)
         if (DWORD bytes_returned; // must be set if the last arg is NULL
             DeviceIoControl(dev, ctl, &r, sizeof(r), &r, outlen, &bytes_returned, nullptr)) {
 
-                if (bytes_returned != outlen) [[unlikely]] {
+                if (!(bytes_returned == outlen && r.port > 0)) [[unlikely]] {
                         SetLastError(USBIP_ERROR_DRIVER_RESPONSE);
                         return 0;
                 }
 
-                assert(r.port > 0);
                 return r.port;
         }
 
@@ -534,11 +580,10 @@ int usbip::vhci::stop_attach_attempts(_In_ HANDLE dev, _In_opt_ const device_loc
         if (DWORD bytes_returned; // must be set if the last arg is NULL
             !DeviceIoControl(dev, ioctl::STOP_ATTACH_ATTEMPTS, &r, sizeof(r), &r, outlen, &bytes_returned, nullptr)) {
                 return -1;
-        } else if (bytes_returned != outlen) [[unlikely]] {
+        } else if (!(bytes_returned == outlen && r.count >= 0)) [[unlikely]] {
                 SetLastError(USBIP_ERROR_DRIVER_RESPONSE);
                 return -1;
         } else {
-                assert(r.count >= 0);
                 return r.count;
         }
 }
@@ -587,14 +632,19 @@ std::optional<usbip::device_state> usbip::vhci::get_device_state(_In_ const void
 {
         std::optional<usbip::device_state> state;
 
-        auto r = reinterpret_cast<const vhci::device_state*>(data);
-        assert(get_device_state_size() == sizeof(*r));
+        vhci::device_state r;
+        assert(get_device_state_size() == sizeof(r));
 
-        if (auto ok = r && length == sizeof(*r); !ok) {
+        if (!(data && length == sizeof(r))) {
                 SetLastError(ERROR_INVALID_PARAMETER);
-        } else if (r->size != sizeof(*r)) {
+                return state;
+        }
+
+        std::memcpy(&r, data, sizeof(r)); // to avoid unaligned data
+
+        if (r.size != sizeof(r)) {
                 SetLastError(USBIP_ERROR_ABI);
-        } else if (state = make_device_state(*r); !state) {
+        } else if (state = make_device_state(r); !state) {
                 SetLastError(USBIP_ERROR_DRIVER_RESPONSE);
         }
 

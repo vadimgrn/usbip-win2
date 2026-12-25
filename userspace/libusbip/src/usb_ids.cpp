@@ -151,7 +151,7 @@ public:
         DWORD load(_In_opt_ HMODULE hModule, _In_ LPCTSTR name, _In_ LPCTSTR type);
 
         auto data() const noexcept { return LockResource(hResData); }
-        auto size(HMODULE hModule) const noexcept { return SizeofResource(hModule, hResInfo); }
+        auto size() const noexcept { return static_cast<DWORD>(m_str.size()); }
 
         auto str() const noexcept { return m_str; }
 
@@ -186,7 +186,7 @@ DWORD win::Resource::Impl::load(_In_opt_ HMODULE hModule, _In_ LPCTSTR name, _In
                 return err ? err : ERROR_INVALID_DATA;
         }
 
-        m_str = std::string_view(ptr, size(hModule));
+        m_str = std::string_view(ptr, SizeofResource(hModule, hResInfo));
         return ERROR_SUCCESS;
 }
 
@@ -208,7 +208,7 @@ DWORD win::Resource::load(_In_opt_ HMODULE hModule, _In_ LPCTSTR name, _In_ LPCT
 }
 
 void* win::Resource::data() const noexcept { return m_impl ? m_impl->data() : nullptr; }
-DWORD win::Resource::size(HMODULE hModule) const noexcept { return m_impl ? m_impl->size(hModule) : 0; }
+DWORD win::Resource::size() const noexcept { return m_impl ? m_impl->size() : 0; }
 std::string_view win::Resource::str() const noexcept { return m_impl ? m_impl->str() : std::string_view{}; }
 
 

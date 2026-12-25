@@ -1387,6 +1387,7 @@ PAGED NTSTATUS usbip::vhci::fill(_Out_ imported_device &dev, _In_ const device_a
 {
         PAGED_CODE();
 
+        dev = {};
         dev.port = port;
         dev.location_hash = r.location_hash;
         dev.config = r.config;

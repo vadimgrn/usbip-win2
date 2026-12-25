@@ -9,8 +9,9 @@
 #include "output.h"
 
 #include <usbip/vhci.h>
-#include <ranges>
+#include <resources/messages.h>
 #include <algorithm>
+#include <ranges>
 
 namespace
 {
@@ -100,9 +101,9 @@ std::expected<std::wstring, DWORD> to_wstring(_In_ const device_config &dev)
         if (is_malformed(dev, false)) { // empty dev.user is OK
                 auto &dl = dev.location;
                 libusbip::output("malformed device_config( hostname='{}', port='{}', "
-                                 "busid='{}', serial='{}', wsk_events={}, iso_mode={}, user='{}' )",
+                                 "busid='{}', serial='{}', recv_mode={}, iso_mode={}, user='{}' )",
                                  dl.hostname, dl.service, dl.busid, dev.serial,
-                                 dev.recv_mode == receive_mode::low_latency,
+                                 static_cast<int>(dev.recv_mode),
                                  static_cast<int>(dev.iso_mode), dev.user);
 
                 return std::unexpected(ERROR_INVALID_PARAMETER);
@@ -262,10 +263,10 @@ std::optional<device_config> parse_device_config(_In_ std::wstring_view str)
 
 std::expected<std::wstring, DWORD> get_persistent_devices(_In_ HANDLE dev)
 {
-        constexpr size_t max_cch = (64 * 1024) / sizeof(wchar_t);
         std::wstring val;
+        constexpr auto max_cch = vhci::ioctl::persistent_max_bytes/sizeof(val.front());
 
-        for (size_t cch = 512; ; cch = std::min(cch << 1, max_cch)) {
+        for (size_t cch = 512; ; cch = std::min(2*cch, max_cch)) {
 
                 val.resize(cch);
                 auto bytes = std::span(val).size_bytes();
@@ -273,7 +274,10 @@ std::expected<std::wstring, DWORD> get_persistent_devices(_In_ HANDLE dev)
                 DWORD bytes_returned; // must be set if the last arg is NULL
                 if (DeviceIoControl(dev, vhci::ioctl::GET_PERSISTENT, nullptr, 0,
                                     val.data(), static_cast<DWORD>(bytes), &bytes_returned, nullptr)) {
-                        val.resize(bytes_returned / sizeof(val.front()));
+                        if (bytes_returned > bytes || (bytes_returned % sizeof(val.front()))) [[unlikely]] {
+                                return std::unexpected(USBIP_ERROR_DRIVER_RESPONSE);
+                        }
+                        val.resize(bytes_returned/sizeof(val.front()));
                         return val;
                 }
 
@@ -295,8 +299,13 @@ bool usbip::vhci::set_persistent(_In_ HANDLE dev, _In_ const std::vector<device_
         }
 
         auto bytes = std::span(*str).size_bytes();
-        DWORD bytes_returned{}; // must be set if the last arg is NULL
 
+        if (bytes > ioctl::persistent_max_bytes) {
+                SetLastError(ERROR_INVALID_PARAMETER);
+                return false;
+        }
+
+        DWORD bytes_returned; // must be set if the last arg is NULL
         auto ok = DeviceIoControl(dev, ioctl::SET_PERSISTENT, str->data(), static_cast<DWORD>(bytes),
                                   nullptr, 0, &bytes_returned, nullptr);
 

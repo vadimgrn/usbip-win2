@@ -8,6 +8,7 @@
 
 #include <windows.h>
 #include <string>
+#include <string_view>
 
 namespace win
 {
@@ -21,7 +22,7 @@ USBIP_API std::wstring get_module_filename();
 class USBIP_API FileVersion
 {
 public:
-        FileVersion(const std::wstring &filename = get_module_filename());
+        explicit FileVersion(const std::wstring &filename = get_module_filename());
         ~FileVersion();
 
         FileVersion(const FileVersion&) = delete;
@@ -30,8 +31,8 @@ public:
         FileVersion(FileVersion&& obj) noexcept : m_impl(obj.release()) {}
         FileVersion& operator =(FileVersion&& obj) noexcept;
 
-        explicit operator bool () const;
-        bool operator !() const;
+        explicit operator bool () const noexcept;
+        bool operator !() const noexcept;
 
         DWORD SetFile(std::wstring_view path);
         std::wstring VerLanguageName() const;
@@ -58,7 +59,7 @@ private:
         class Impl;
         Impl *m_impl{}; // std::unique_ptr is not compatible with __declspec(dllexport) for the class
 
-        Impl *release() {
+        Impl *release() noexcept {
                 auto p = m_impl;
                 m_impl = nullptr;
                 return p;

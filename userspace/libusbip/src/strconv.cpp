@@ -7,7 +7,6 @@
 #include <windows.h>
 #include <strsafe.h>
 
-#include <memory>
 #include <format>
 #include <limits>
 
@@ -87,7 +86,7 @@ std::wstring usbip::utf8_to_wchar_or(_In_ std::string_view s, _In_ std::optional
                 ws = std::format(L"utf8_to_wchar error {}", ws.error());
         }
 
-        return *ws;
+        return std::move(*ws);
 }
 
 std::string usbip::wchar_to_utf8_or(_In_ std::wstring_view ws, _In_ std::optional<std::string_view> val)
@@ -102,7 +101,7 @@ std::string usbip::wchar_to_utf8_or(_In_ std::wstring_view ws, _In_ std::optiona
                 s = std::format("wchar_to_utf8 error {}", s.error());
         }
 
-        return *s;
+        return std::move(*s);
 }
 
 std::vector<std::wstring> usbip::split_multi_sz(_In_ std::wstring_view str)

@@ -153,6 +153,7 @@ struct imported_device
 
         imported_device_config config;
         imported_device_hardware hw;
+        bool caller_owned; // OUT, GET_IMPORTED_DEVICES only: true if isolated and owned by the caller
 };
 static_assert(!offsetof(imported_device, port)); // must be the first member
 static_assert(offsetof(imported_device, location_hash) == sizeof(imported_device::port));
@@ -244,6 +245,9 @@ enum {
         INTERNAL_FILTER_USB_REQUEST = make(function::internal_filter_usb_request, FILE_ANY_ACCESS),
         ISOLATE_PORT_VOLUME = make(function::isolate_port_volume),
 };
+
+inline constexpr size_t persistent_max_bytes = 64*1024; // SET_PERSISTENT / GET_PERSISTENT buffer limit
+static_assert(persistent_max_bytes <= ~ULONG{} && !(persistent_max_bytes % sizeof(wchar_t)));
 
 struct plugin_hardware : base
 {
