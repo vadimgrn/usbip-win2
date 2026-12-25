@@ -90,7 +90,7 @@ bool list_exportable_devices(const list_args &args)
                 return false;
         }
 
-        std::stop_callback stop_cb(guard.token(), [s = sock.get()] { cancel_io(s); } );
+        std::stop_callback stop_cb(guard.token(), [s = sock.get()] noexcept { cancel_io(s); });
 
         if (auto devs = get_exportable_devices(sock.get())) {
                 print_exportable_devices(*devs);

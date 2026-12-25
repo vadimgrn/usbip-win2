@@ -19,11 +19,11 @@ const UsbIds& get_ids();
 
 std::string get_last_error_msg(DWORD msg_id = GetLastError());
 
-struct global_args
+struct global_args_t
 {
         std::string tcp_port = get_tcp_port();
 };
-inline global_args global_args;
+inline global_args_t global_args;
 
 struct attach_args
 {

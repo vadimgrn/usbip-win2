@@ -20,7 +20,7 @@ bool usbip::cmd_detach(const detach_args &args)
 
         if (!ok) {
                 log::error(get_last_error_msg());
-        } else if (args.port <= 0) {
+        } else if (args.port == vhci::port_all) {
                 std::println("all ports are detached");
         } else {
                 std::println("port {} is successfully detached", args.port);

@@ -30,7 +30,7 @@ namespace
 
 using namespace usbip;
 
-const auto MAX_HUB_PORTS = 255; // @see drivers/usbip_ude/vhci.cpp, set_usb_ports_cnt
+const auto MAX_HUB_PORTS = 255; // @see drivers/ude/vhci.cpp, set_usb_ports_cnt
 
 auto get_ids_data()
 {
@@ -219,7 +219,10 @@ auto &msgtable_dll = L"resources"; // resource-only DLL that contains RT_MESSAGE
 
 auto& get_resource_module() noexcept
 {
-        static HModule mod(LoadLibraryEx(msgtable_dll, nullptr, LOAD_LIBRARY_SEARCH_APPLICATION_DIR));
+        constexpr DWORD flags = LOAD_LIBRARY_SEARCH_APPLICATION_DIR |
+                                LOAD_LIBRARY_AS_DATAFILE |
+                                LOAD_LIBRARY_AS_IMAGE_RESOURCE;
+        static HModule mod(LoadLibraryEx(msgtable_dll, nullptr, flags));
         return mod;
 }
 

@@ -23,7 +23,11 @@ const char *get_speed_str(USB_DEVICE_SPEED speed) noexcept;
 
 constexpr auto to_string(receive_mode mode) noexcept
 {
-        return mode == receive_mode::low_latency ? "low-latency" : "zero-copy";
+        switch (mode) {
+        case receive_mode::zero_copy: return "zero-copy";
+        case receive_mode::low_latency: return "low-latency";
+        }
+        return "unknown";
 }
 
 constexpr auto to_string(isolation iso) noexcept

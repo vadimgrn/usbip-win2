@@ -7,6 +7,7 @@
 #include <libusbip/vhci.h>
 
 #include <cassert>
+#include <cstdint>
 #include <utility>
 
 namespace
@@ -16,6 +17,8 @@ SRWLOCK s_lock = SRWLOCK_INIT;
 HANDLE s_dev;
 std::stop_source s_ssrc(std::nostopstate);
 const usbip::ctrl_c_guard *s_active;
+uint64_t s_generation;
+bool s_handled;
 
 
 /*
@@ -64,6 +67,8 @@ void usbip::ctrl_c_guard::install(_In_opt_ HANDLE dev, _In_ std::stop_source ssr
                 s_active = this;
                 s_dev = dev == INVALID_HANDLE_VALUE ? HANDLE{} : dev;
                 s_ssrc = std::move(ssrc);
+                s_handled = false;
+                ++s_generation;
         }
 
         m_registered = SetConsoleCtrlHandler(handler, true);
@@ -74,6 +79,7 @@ void usbip::ctrl_c_guard::install(_In_opt_ HANDLE dev, _In_ std::stop_source ssr
                 if (s_active == this) {
                         s_dev = HANDLE{};
                         s_ssrc = std::stop_source(std::nostopstate);
+                        s_handled = false;
                         s_active = nullptr;
                 }
         }
@@ -98,13 +104,14 @@ usbip::ctrl_c_guard::~ctrl_c_guard() noexcept
                 return;
         }
 
-        [[maybe_unused]] auto ok = SetConsoleCtrlHandler(handler, FALSE);
+        [[maybe_unused]] auto ok = SetConsoleCtrlHandler(handler, false);
         assert(ok);
 
         srw_exclusive_lock lck(s_lock);
 
         s_dev = HANDLE{};
         s_ssrc = std::stop_source(std::nostopstate);
+        s_handled = false;
 
         assert(s_active == this && "ctrl_c_guard destroyed out of order");
         s_active = nullptr;
@@ -117,26 +124,37 @@ BOOL WINAPI usbip::ctrl_c_guard::handler(DWORD ctrl_type) noexcept
         }
 
         bool handled{};
+        bool cancel_dev{};
+        uint64_t gen{};
         std::stop_source ssrc(std::nostopstate);
 
         {
                 srw_exclusive_lock lck(s_lock);
 
-                if (s_dev) {
-                        auto dev = std::exchange(s_dev, HANDLE{});
-                        // Keep s_lock held so ~ctrl_c_guard() cannot finish and let the caller close dev mid-CancelIoEx.
-                        vhci::cancel_io(dev);
-                        handled = true;
-                }
+                if (s_active && !s_handled) {
+                        s_handled = true;
+                        gen = s_generation;
+                        cancel_dev = s_dev != HANDLE{};
 
-                if (s_ssrc.stop_possible()) {
-                        ssrc = std::exchange(s_ssrc, std::stop_source(std::nostopstate));
-                        handled = true;
+                        if (s_ssrc.stop_possible()) {
+                                ssrc = std::exchange(s_ssrc, std::stop_source(std::nostopstate));
+                        }
+
+                        handled = cancel_dev || ssrc.stop_possible();
                 }
         }
 
         if (ssrc.stop_possible()) {
                 ssrc.request_stop();
+        }
+
+        if (cancel_dev) {
+                srw_exclusive_lock lck(s_lock);
+                if (s_generation == gen && s_dev) {
+                        auto dev = std::exchange(s_dev, HANDLE{});
+                        // Keep s_lock held so ~ctrl_c_guard() cannot finish and let the caller close dev mid-CancelIoEx.
+                        vhci::cancel_io(dev);
+                }
         }
 
         return handled;
