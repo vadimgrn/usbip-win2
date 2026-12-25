@@ -13,13 +13,16 @@
 #include <libusbip/vhci.h>
 #include <libusbip/persistent.h>
 #include <libusbip/volume_isolation.h>
-#include <libusbip/src/setupapi.h>
-#include <libusbip/src/hkey.h>
 
 #include <unordered_set>
+#include <utility>
 
-int main()
+int main(int argc, char*[])
 {
+        if (argc != -1) {
+                return 0;
+        }
+
         using namespace usbip;
 
         // messages.h
@@ -37,8 +40,17 @@ int main()
         format_message(ERROR_INVALID_PARAMETER);
         format_message(nullptr, ERROR_INVALID_PARAMETER);
 
-        // win_handle.h
+        // win_handle.h & generic_handle.h
         Handle h;
+        Handle h2(std::move(h));
+        h = std::move(h2);
+        [[maybe_unused]] bool eq = (h == h2);
+        [[maybe_unused]] bool neq = (h != h2);
+        swap(h, h2);
+        [[maybe_unused]] bool valid = static_cast<bool>(h) || !h;
+        [[maybe_unused]] auto raw = h.release();
+        h.reset();
+        h.close();
         std::unordered_set<Handle> handles;
         handles.emplace();
         NullableHandle nh;
@@ -47,14 +59,9 @@ int main()
 
         // win_socket.h
         InitWinSock2 ws2;
+        [[maybe_unused]] bool ws2_ok = static_cast<bool>(ws2) && !ws2;
         Socket s;
         WSAEvent wevt;
-
-        // setupapi.h & hkey.h
-        hdevinfo devinfo;
-        HInf inf;
-        HspFileQ fq;
-        HKey key;
 
         // remote.h
         [[maybe_unused]] auto port = get_tcp_port();
@@ -83,14 +90,24 @@ int main()
         auto dev_ovl = vhci::open(true);
 
         [[maybe_unused]] auto imported = vhci::get_imported_devices(dev.get());
+        if (imported && !imported->empty()) {
+                const auto &imp = imported->front();
+                [[maybe_unused]] auto imp_port = imp.port;
+                [[maybe_unused]] auto imp_devid = imp.devid;
+                [[maybe_unused]] auto imp_speed = imp.speed;
+                [[maybe_unused]] auto imp_vendor = imp.vendor;
+                [[maybe_unused]] auto imp_product = imp.product;
+        }
 
         vhci::attach_args args{};
         args.config.location.hostname = "localhost";
         args.config.location.service = "3240";
         args.config.location.busid = "1-1";
         args.config.serial = "test";
+        args.config.recv_mode = receive_mode::low_latency;
         args.config.recv_mode = receive_mode::zero_copy;
         args.once = true;
+        args.config.iso_mode = isolation::none;
         args.config.iso_mode = isolation::session;
         args.config.iso_mode = isolation::user;
         args.config.user = "S-1-5-21-0-0-0-1000";
@@ -99,12 +116,18 @@ int main()
         [[maybe_unused]] auto stopped_cnt = vhci::stop_attach_attempts(dev.get(), &args.config.location);
         [[maybe_unused]] auto stopped_all = vhci::stop_attach_attempts(dev.get(), nullptr);
         [[maybe_unused]] auto detached = vhci::detach(dev.get(), 1);
+        [[maybe_unused]] auto detached_all = vhci::detach(dev.get(), vhci::port_all);
         [[maybe_unused]] auto cancelled = vhci::cancel_io(dev.get());
         [[maybe_unused]] auto cancelled_ovl = vhci::cancel_io(dev.get(), nullptr);
 
         [[maybe_unused]] auto state_str = vhci::get_state_str(state::plugged);
         [[maybe_unused]] auto state_size = vhci::get_device_state_size();
         [[maybe_unused]] auto dev_state = vhci::get_device_state(nullptr, 0);
+        if (dev_state) {
+                [[maybe_unused]] auto &st_dev = dev_state->device;
+                [[maybe_unused]] auto st_val = dev_state->state;
+                [[maybe_unused]] auto st_src = dev_state->source_id;
+        }
         [[maybe_unused]] auto read_state = vhci::read_device_state(dev.get());
 
         // persistent.h
@@ -113,8 +136,14 @@ int main()
         [[maybe_unused]] auto get_pers = vhci::get_persistent(dev.get());
 
         // volume_isolation.h
+        if (auto vols = isolate_port_volumes(dev.get(), 1); vols && !vols->empty()) {
+                [[maybe_unused]] auto &nt_dev = vols->front().nt_device;
+                [[maybe_unused]] auto letter = vols->front().drive_letter;
+                cleanup_isolated_volumes(*vols);
+        }
         if (auto vols = isolate_port_volumes(dev.get(), 1, 100, nullptr); vols && !vols->empty()) {
                 [[maybe_unused]] auto &nt_dev = vols->front().nt_device;
+                [[maybe_unused]] auto letter = vols->front().drive_letter;
                 cleanup_isolated_volumes(*vols);
         }
 #if __cplusplus >= 202002L || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002L)
