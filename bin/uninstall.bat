@@ -1,13 +1,16 @@
 @echo off
+setlocal
 
-SET HWID=ROOT\USBIP_WIN2\UDE
-set APPDIR=C:\Program Files\USBip
+set "HWID=ROOT\USBIP_WIN2\UDE"
+set "APPDIR=%ProgramFiles%\USBip"
 
-"%APPDIR%\devnode.exe" remove %HWID% root
-rem alternative command since Windows 11, version 21H2
+if exist "%APPDIR%\devnode.exe" "%APPDIR%\devnode.exe" remove %HWID% root
+rem Alternative command since Windows 11, version 21H2:
 rem pnputil.exe /remove-device /deviceid %HWID% /subtree
 
 rem WARNING: use %%P and %%~nxP if you run this command in a .bat file
-FOR /f %%P IN ('findstr /M /L /Q:u "usbip2_filter usbip2_ude" C:\WINDOWS\INF\oem*.inf') DO pnputil.exe /delete-driver %%~nxP /uninstall
+for /f "delims=" %%P in ('findstr /M /L /Q:u "usbip2_filter usbip2_ude" "%SystemRoot%\INF\oem*.inf"') do (
+        pnputil.exe /delete-driver "%%~nxP" /uninstall /force
+)
 
-rd /S /Q "%APPDIR%"
+if exist "%APPDIR%" rd /S /Q "%APPDIR%"

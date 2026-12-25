@@ -1,1 +1,1 @@
-py attach_loop.py %*
+@py "%~dp0attach_loop.py" %*
