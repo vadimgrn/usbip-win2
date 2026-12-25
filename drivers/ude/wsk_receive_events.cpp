@@ -250,7 +250,8 @@ PAGED NTSTATUS usbip::events::start_receive_data(_In_ UDECXUSBDEVICE device)
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED wdm::object_reference usbip::events::stop_receive_data(_In_ UDECXUSBDEVICE device, _Inout_ bool &socket_closed)
+PAGED wdm::object_reference usbip::events::stop_receive_data(
+        _In_ UDECXUSBDEVICE device, _Inout_ bool &socket_closed, _In_ bool abortive)
 {
         PAGED_CODE();
         auto &dev = *get_device_ctx(device);
@@ -264,7 +265,7 @@ PAGED wdm::object_reference usbip::events::stop_receive_data(_In_ UDECXUSBDEVICE
                 }
         }
 
-        socket_closed = close_socket(dev.sock());
+        socket_closed = close_socket(dev.sock(), abortive);
 
         if (auto &buf = dev.recv_buf) {
                 TraceDbg("ring buffer capacity %Iu", buf->capacity);

@@ -829,7 +829,7 @@ void usbip::async_detach_and_delete_all(
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED wdm::object_reference usbip::device::detach(
-        _In_ UDECXUSBDEVICE device, _In_ bool plugout_and_delete, _In_ bool reattach)
+        _In_ UDECXUSBDEVICE device, _In_ bool plugout_and_delete, _In_ bool reattach, _In_ bool abortive)
 {
         PAGED_CODE();
         wdm::object_reference thread;
@@ -844,7 +844,7 @@ PAGED wdm::object_reference usbip::device::detach(
 
         bool socket_closed{};
         if (auto f = dev.wsk_events() ? events::stop_receive_data : stop_receive_data_irp) {
-                thread = f(device, socket_closed);
+                thread = f(device, socket_closed, abortive);
         }
 
         cancel_all_sent_requests(dev);

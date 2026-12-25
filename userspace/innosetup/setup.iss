@@ -63,9 +63,6 @@
 
 #define CLIENT_HWID "ROOT\USBIP_WIN2\UDE"
 
-; Well-known Windows SIDs (locale-independent)
-#define SID_SYSTEM "S-1-5-18"
-
 ; Project's test certificate is no longer installed for github releases since 0.9.7.5.
 ; But it is required during the development.
 #define CertFileName "package.cer"
@@ -240,56 +237,6 @@ begin
   WizardForm.LicenseAcceptedRadio.Checked := True;
 end;
 
-const
-  TASK_TRIGGER_EVENT = 0;
-  TASK_RUNLEVEL_HIGHEST = 1;
-  TASK_INSTANCES_IGNORE_NEW = 2;
-  TASK_ACTION_EXEC = 0;
-  TASK_CREATE_OR_UPDATE = 6;
-  TASK_LOGON_SERVICE_ACCOUNT = 5;
-
-procedure RegisterDetachTask();
-var
-  Scheduler, RootFolder, TaskDef, Trigger, Principal, Settings, Action: Variant;
-begin
-  Log('Registering detach task: {#DetachTaskName}');
-  try
-    Scheduler := CreateOleObject('Schedule.Service');
-    Scheduler.Connect();
-    RootFolder := Scheduler.GetFolder('\');
-
-    TaskDef := Scheduler.NewTask(0);
-    TaskDef.RegistrationInfo.Author := 'USBip Installer';
-    TaskDef.RegistrationInfo.Description := 'USBip: detach all imported devices on system reboot or shutdown';
-
-    Trigger := TaskDef.Triggers.Create(TASK_TRIGGER_EVENT);
-    Trigger.Subscription := '<QueryList><Query Id="0" Path="System"><Select Path="System">*[System[Provider[@Name=''Microsoft-Windows-Kernel-Power''] and (EventID=109)]] or *[System[Provider[@Name=''User32''] and (EventID=1074)]]</Select></Query></QueryList>';
-
-    Principal := TaskDef.Principal;
-    Principal.UserId := '{#SID_SYSTEM}'; // NT AUTHORITY\SYSTEM
-    Principal.RunLevel := TASK_RUNLEVEL_HIGHEST;
-
-    Settings := TaskDef.Settings;
-    Settings.MultipleInstances := TASK_INSTANCES_IGNORE_NEW;
-    Settings.DisallowStartIfOnBatteries := False;
-    Settings.StopIfGoingOnBatteries := False;
-    Settings.AllowHardTerminate := True;
-    Settings.StartWhenAvailable := False;
-    Settings.RunOnlyIfNetworkAvailable := False;
-    Settings.ExecutionTimeLimit := 'PT30S';
-    Settings.Priority := 7;
-
-    Action := TaskDef.Actions.Create(TASK_ACTION_EXEC);
-    Action.Path := AddQuotes(ExpandConstant('{app}\{#AppExeName}'));
-    Action.Arguments := 'detach --all=closeonly';
-
-    RootFolder.RegisterTaskDefinition('{#DetachTaskName}', TaskDef, TASK_CREATE_OR_UPDATE, '', '', TASK_LOGON_SERVICE_ACCOUNT);
-    Log('Detach task registered successfully');
-  except
-    Log('Failed to register detach task: ' + GetExceptionMessage());
-  end;
-end;
-
 procedure UnregisterDetachTask();
 var
   Scheduler, RootFolder: Variant;
@@ -316,18 +263,9 @@ begin
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
-var
-  AppDir, DefaultDir: String;
 begin
-  if (CurStep = ssPostInstall) and WizardIsComponentSelected('client') then
-  begin
-    AppDir := RemoveBackslash(ExpandConstant('{app}'));
-    DefaultDir := RemoveBackslash(ExpandConstant('{autopf}\{#ProductName}'));
-    if SameText(AppDir, DefaultDir) then
-      RegisterDetachTask()
-    else
-      Log(Format('Skipping SYSTEM detach task registration for non-default installation directory: %s', [AppDir]));
-  end;
+  if CurStep = ssPostInstall then
+    UnregisterDetachTask();
 end;
 
 procedure StopRunningApps();

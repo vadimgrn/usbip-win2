@@ -174,10 +174,8 @@ void add_cmd_detach(CLI::App &app)
         auto opt_port = cmd->add_option("-p,--port", r->port, "Hub port number the device is plugged in")
                 ->check(CLI::Range(1, MAX_HUB_PORTS));
 
-        cmd->add_option("-a,--all", "Detach all devices")
-                ->each([&port = r->port] (const auto&) noexcept { port = vhci::port_all_closeonly; }) // will not be called if argument is not passed
-                ->check(CLI::IsMember({"closeonly"}))
-                ->expected(0, 1)
+        cmd->add_flag("-a,--all", "Detach all devices")
+                ->disable_flag_override()
                 ->excludes(opt_port);
 }
 

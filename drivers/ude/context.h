@@ -57,6 +57,7 @@ struct vhci_ctx
         WDFWAITLOCK events_lock;
 
         WDFIOTARGET target_self;
+        WDFDEVICE shutdown_device; // handles WdfDeviceShutdown
 
         WDFCOLLECTION reattach_req; // WDFREQUEST
         WDFSPINLOCK reattach_req_lock;

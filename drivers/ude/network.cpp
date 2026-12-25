@@ -154,15 +154,22 @@ NTSTATUS usbip::make_transfer_buffer_mdl(
 }
 
 /*
- * wsk::close() does not free SOCKET and wsk:free() is not called here.
+ * wsk::close() does not free SOCKET and wsk::free() is not called here.
  * Retaining SOCKET alive solves the issue with possible send/receive calls after closing.
  * Now such calls return an error and are thread-safe (send/receive/.../close can be executed concurrently).
- * 
+ *
+ * Pass abortive = true (WSK_FLAG_ABORTIVE) on system shutdown so WskDisconnect sends TCP RST
+ * and completes immediately without waiting for a peer ACK or draining outbound data.
+ * A graceful FIN disconnect (flags = 0) waits synchronously without a timeout and could stall
+ * IRP_MJ_SHUTDOWN if the server or network is unreachable. Because the USB/IP protocol has no
+ * wire-level detach PDU, TCP RST triggers the same server-side connection teardown and device
+ * release as FIN.
+ *
  * Can be called several times.
  */
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED bool usbip::close_socket(_In_ SOCKET *sock)
+PAGED bool usbip::close_socket(_In_ SOCKET *sock, _In_ bool abortive)
 {
         PAGED_CODE();
 
@@ -170,7 +177,7 @@ PAGED bool usbip::close_socket(_In_ SOCKET *sock)
                 return false;
         }
 
-        auto st = disconnect(sock);
+        auto st = disconnect(sock, nullptr, abortive ? WSK_FLAG_ABORTIVE : 0);
         if (!NT_SUCCESS(st)) { // close must be called anyway
                 Trace(TRACE_LEVEL_ERROR, "disconnect %!STATUS!", st);
         }

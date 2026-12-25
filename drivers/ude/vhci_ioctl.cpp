@@ -942,7 +942,7 @@ PAGED NTSTATUS plugin_hardware(_In_ WDFREQUEST request, _In_ bool once)
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED auto detach_all(
-        _In_ WDFDEVICE vhci, _In_ int port, _In_opt_ const vhci::device_owner *owner,
+        _In_ WDFDEVICE vhci, _In_opt_ const vhci::device_owner *owner,
         _In_ bool session_logoff, _In_ bool isolated_only)
 {
         PAGED_CODE();
@@ -952,9 +952,7 @@ PAGED auto detach_all(
                 stop_attach_attempts(*ctx, 0, owner, cancel_scope::session_logoff);
         }
 
-        auto plugout_and_delete = port != vhci::ioctl::PORT_ALL_CLOSEONLY;
-        vhci::detach_all_devices(vhci, plugout_and_delete, owner, session_logoff, isolated_only);
-
+        vhci::detach_all_devices(vhci, owner, session_logoff, isolated_only);
         return STATUS_SUCCESS;
 }
 
@@ -1066,12 +1064,8 @@ PAGED NTSTATUS plugout_hardware(_In_ WDFREQUEST request, _In_ bool reattach)
                 return st;
         }
 
-        if (!(port > 0 || port == vhci::ioctl::PORT_ALL || port == vhci::ioctl::PORT_ALL_CLOSEONLY)) {
+        if (!(port > 0 || port == vhci::ioctl::PORT_ALL)) {
                 return STATUS_INVALID_PARAMETER;
-        }
-
-        if (port == vhci::ioctl::PORT_ALL_CLOSEONLY && !is_admin) {
-                return STATUS_ACCESS_DENIED;
         }
 
         TraceDbg("port %d, source_id %lx, reattach %!bool!, session %lu, admin %!bool!",
@@ -1081,7 +1075,7 @@ PAGED NTSTATUS plugout_hardware(_In_ WDFREQUEST request, _In_ bool reattach)
 
         return port > 0 ?
                detach_device(vhci, port, source_id, is_admin, owner, reattach) :
-               detach_all(vhci, port, is_admin ? nullptr : &owner, session_logoff, isolated_only);
+               detach_all(vhci, is_admin ? nullptr : &owner, session_logoff, isolated_only);
 }
 
 _IRQL_requires_same_

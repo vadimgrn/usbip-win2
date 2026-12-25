@@ -29,7 +29,6 @@ namespace
 using namespace usbip;
 
 static_assert(static_cast<int>(vhci::port_all) == vhci::ioctl::PORT_ALL);
-static_assert(static_cast<int>(vhci::port_all_closeonly) == vhci::ioctl::PORT_ALL_CLOSEONLY);
 
 constexpr auto map_attach_error(_In_ DWORD err)
 {
@@ -553,14 +552,12 @@ int usbip::vhci::stop_attach_attempts(_In_ HANDLE dev, _In_opt_ const device_loc
  */
 bool usbip::vhci::detach(_In_ HANDLE dev, _In_ int port)
 {
-        if (!(port > 0 || port == port_all || port == port_all_closeonly)) {
+        if (!(port > 0 || port == port_all)) {
                 SetLastError(ERROR_INVALID_PARAMETER);
                 return false;
         }
 
-        if (port > 0 || port == port_all) {
-                cleanup_attached_volumes(dev, port);
-        }
+        cleanup_attached_volumes(dev, port);
 
         ioctl::plugout_hardware r { .port = port };
         r.size = sizeof(r);
