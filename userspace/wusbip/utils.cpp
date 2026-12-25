@@ -28,7 +28,10 @@ auto &msgtable_dll = L"resources"; // resource-only DLL that contains RT_MESSAGE
 
 auto& get_resource_module() noexcept
 {
-        static usbip::HModule mod(LoadLibraryEx(msgtable_dll, nullptr, LOAD_LIBRARY_SEARCH_APPLICATION_DIR));
+        constexpr auto flags = LOAD_LIBRARY_SEARCH_APPLICATION_DIR |
+                               LOAD_LIBRARY_AS_DATAFILE |
+                               LOAD_LIBRARY_AS_IMAGE_RESOURCE;
+        static usbip::HModule mod(LoadLibraryEx(msgtable_dll, nullptr, flags));
         return mod;
 }
 

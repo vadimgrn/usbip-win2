@@ -129,7 +129,8 @@ void wxPersistentMainFrame::do_restore()
                 set_font_size(frame.m_treeListCtrl, pt);
         }
 
-        if (bool ok{}; RestoreValue(m_log_library, &ok) && ok) {
+        if (bool ok{}; RestoreValue(m_log_library, &ok) && ok &&
+            frame.m_log->GetLogLevel() == VERBOSE_LOGLEVEL) {
                 enable_library_log(true);
         }
 }

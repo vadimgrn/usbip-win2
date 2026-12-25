@@ -127,6 +127,7 @@
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <AdditionalDependencies>Rpcrt4.lib;Comctl32.lib;shlwapi.lib;advapi32.lib;ws2_32.lib;wxmsw33ud_aui.lib;wxmsw33ud_adv.lib;wxmsw33ud_xrc.lib;wxmsw33ud_core.lib;wxbase33ud_xml.lib;wxbase33ud.lib;nanosvg.lib;nanosvgrast.lib;libpng16d.lib;libzsd.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalOptions>/PDBALTPATH:%_PDB% %(AdditionalOptions)</AdditionalOptions>
     </Link>
     <PreBuildEvent>
       <Command>
@@ -157,6 +158,7 @@
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <AdditionalDependencies>Rpcrt4.lib;Comctl32.lib;shlwapi.lib;advapi32.lib;ws2_32.lib;wxmsw33ud_aui.lib;wxmsw33ud_adv.lib;wxmsw33ud_xrc.lib;wxmsw33ud_core.lib;wxbase33ud_xml.lib;wxbase33ud.lib;nanosvg.lib;nanosvgrast.lib;libpng16d.lib;libzsd.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalOptions>/PDBALTPATH:%_PDB% %(AdditionalOptions)</AdditionalOptions>
     </Link>
     <PreBuildEvent>
       <Command>
@@ -191,6 +193,7 @@
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <AdditionalDependencies>Rpcrt4.lib;Comctl32.lib;shlwapi.lib;advapi32.lib;ws2_32.lib;wxmsw33u_aui.lib;wxmsw33u_adv.lib;wxmsw33u_xrc.lib;wxmsw33u_core.lib;wxbase33u_xml.lib;wxbase33u.lib;nanosvg.lib;nanosvgrast.lib;libpng16.lib;libzs.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalOptions>/PDBALTPATH:%_PDB% %(AdditionalOptions)</AdditionalOptions>
     </Link>
     <PreBuildEvent>
       <Command>
@@ -224,6 +227,7 @@
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <AdditionalDependencies>Rpcrt4.lib;Comctl32.lib;shlwapi.lib;advapi32.lib;ws2_32.lib;wxmsw33u_aui.lib;wxmsw33u_adv.lib;wxmsw33u_xrc.lib;wxmsw33u_core.lib;wxbase33u_xml.lib;wxbase33u.lib;nanosvg.lib;nanosvgrast.lib;libpng16.lib;libzs.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalOptions>/PDBALTPATH:%_PDB% %(AdditionalOptions)</AdditionalOptions>
     </Link>
     <PreBuildEvent>
       <Command>

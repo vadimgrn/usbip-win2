@@ -76,7 +76,7 @@ bool usbip::cancel_vhci_io()
  * @see src/msw/msgdlg.cpp, wxGenericMessageDialog
  * @see src/msw/dialog.cpp, wxMessageDialog
  */
-void usbip::run_cancellable(
+bool usbip::run_cancellable(
         _In_ wxWindow *parent,
         _In_ const wxString &msg,
         _In_ const wxString &caption,
@@ -92,7 +92,7 @@ void usbip::run_cancellable(
         if (!evt) {
                 auto err = GetLastError();
                 wxLogError(_("Cannot create event\nError %lu\n%s"), err, wxSysErrorMsg(err));
-                return;
+                return false;
         }
 
         auto f = [&dlg, evt = evt.get(), func = std::move(func)] (std::stop_token st)
@@ -121,12 +121,12 @@ void usbip::run_cancellable(
         {
                 wxWindowDisabler wd; // ShowModal uses it too that creates issues
                 if (wait(evt.get(), 1'000)) { // use MsgWaitForMultipleObjects if GUI thread is blocked for a long time
-                        return;
+                        return true;
                 }
         }
 
         if (wait(evt.get(), 0)) {
-                return;
+                return true;
         }
 
         if (auto done = !dlg.ShowModal() || wait(evt.get(), 0); !done) { // cancelled by user
@@ -137,4 +137,6 @@ void usbip::run_cancellable(
                         wxLogVerbose(_("Could not cancel '%s', error %lu\n%s"), caption, err, wxSysErrorMsg(err));
                 }
         }
+
+        return true;
 }

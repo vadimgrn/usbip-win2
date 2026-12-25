@@ -27,7 +27,7 @@ inline auto what(_In_ const std::exception &e)
 using cancel_function = bool();
 bool cancel_vhci_io();
 
-void run_cancellable(
+[[nodiscard]] bool run_cancellable(
         _In_ wxWindow *parent,
         _In_ const wxString &msg,
         _In_ const wxString &caption,
