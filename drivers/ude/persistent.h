@@ -29,6 +29,16 @@ namespace vhci
 enum class cancel_scope { all, user_access, session_logoff, exact_mode };
 enum class persistent_filter { all, non_isolated_only, isolated_only };
 
+struct stop_attach_options
+{
+        ULONG location_hash{}; // zero matches any location
+        cancel_scope scope = cancel_scope::all;
+        union {
+                const vhci::device_owner *owner{}; // for user_access, session_logoff
+                const vhci::isolation_data *iso;   // for exact_mode
+        };
+};
+
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED NTSTATUS open(_Inout_ registry &key, _In_ DRIVER_REGKEY_TYPE type, _In_ ACCESS_MASK access = KEY_QUERY_VALUE);
@@ -61,17 +71,7 @@ PAGED void start_attach_attempts(
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-int stop_attach_attempts(
-        _Inout_ vhci_ctx &vhci, _In_ ULONG location_hash,
-        _In_opt_ const vhci::isolation_data *filter = nullptr,
-        _In_ cancel_scope scope = cancel_scope::all);
-
-_IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
-int stop_attach_attempts(
-        _Inout_ vhci_ctx &vhci, _In_ ULONG location_hash,
-        _In_opt_ const vhci::device_owner *owner,
-        _In_ cancel_scope scope = cancel_scope::user_access);
+int stop_attach_attempts(_Inout_ vhci_ctx &vhci, _In_ const stop_attach_options &opt = {});
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)

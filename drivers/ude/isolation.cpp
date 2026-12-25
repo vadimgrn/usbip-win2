@@ -152,12 +152,12 @@ PAGED NTSTATUS NTAPI session_notification_cb(
                 return STATUS_SUCCESS;
         }
 
-        auto stopped = stop_attach_attempts(vhci, 0, &owner, cancel_scope::session_logoff);
+        auto stopped = stop_attach_attempts(vhci, { .scope = cancel_scope::session_logoff, .owner = &owner });
 
         Trace(TRACE_LEVEL_INFORMATION, "session %lu, event %lu, stopped %d attach attempt(s)",
                                         owner.session_id, event, stopped);
 
-        async_detach_and_delete_all(vhci_dev, &owner, true);
+        async_detach_and_delete_all(vhci_dev, { .owner = &owner, .session_logoff = true });
         return STATUS_SUCCESS;
 }
 
@@ -211,9 +211,10 @@ PAGED NTSTATUS usbip::session::get_caller_owner(
         _In_ WDFREQUEST request, _Out_ bool &is_admin, _Out_ vhci::device_owner &owner)
 {
         PAGED_CODE();
-        owner = {};
 
         is_admin = is_admin_request(request);
+        owner = {};
+
         if (is_admin && WdfRequestGetRequestorMode(request) == KernelMode) {
                 owner.session_id = get_requestor_session_id(request);
                 return STATUS_SUCCESS;
@@ -241,7 +242,7 @@ PAGED bool usbip::session::is_owner(_In_ const device_ctx &dev, _In_ const vhci:
                 if (dev.owner().session_id != owner.session_id) {
                         return false;
                 }
-                auto &user_sid = dev.attributes().caller_user_sid;
+                auto &user_sid = dev.attributes().caller.user_sid;
                 return owner.has_sid() && is_valid(user_sid) ? owner.sid == user_sid : true;
         }
 
@@ -275,7 +276,7 @@ PAGED bool usbip::session::is_access_denied(_In_ const device_ctx &dev, _In_ con
                 if (dev.owner().session_id != owner.session_id) {
                         return true;
                 }
-                auto &user_sid = dev.attributes().caller_user_sid;
+                auto &user_sid = dev.attributes().caller.user_sid;
                 return is_valid(user_sid) && user_sid != owner.sid;
         }
 
@@ -318,7 +319,8 @@ PAGED bool usbip::session::is_access_denied(
                 if (owner.session_id != fobj.owner.session_id) {
                         return true;
                 }
-                return is_valid(attr.caller_user_sid) && attr.caller_user_sid != fobj.owner.sid;
+                auto &user_sid = attr.caller.user_sid;
+                return is_valid(user_sid) && user_sid != fobj.owner.sid;
         }
 
         return false;
@@ -353,9 +355,9 @@ PAGED bool usbip::session::is_access_denied(_In_ const fileobject_ctx &fobj, _In
 }
 
 /*
- * attr.config.iso is mandatory for USB device isolation; caller_user_sid is also
+ * attr.config.iso is mandatory for USB device isolation; caller.user_sid is also
  * captured for user-mode isolation::none attaches (per-user port quota accounting)
- * and caller_logon_sid is stored for volume DACL hardening (logon SIDs may be absent
+ * and caller.logon_sid is stored for volume DACL hardening (logon SIDs may be absent
  * and empty SIDs are handled by volume isolation).
  */
 _IRQL_requires_same_
@@ -371,34 +373,35 @@ PAGED NTSTATUS usbip::session::init_requestor_isolation(
         }
 
         auto &iso = attr.config.iso;
+        auto &caller = attr.caller;
 
         if (WdfRequestGetRequestorMode(request) == KernelMode) {
-                if (iso.mode == vhci::isolation::user && !is_valid(attr.caller_user_sid)) {
-                        attr.caller_user_sid = iso.owner.sid;
+                if (iso.mode == vhci::isolation::user && !is_valid(caller.user_sid)) {
+                        caller.user_sid = iso.owner.sid;
                 }
                 return STATUS_SUCCESS;
         }
 
-        attr.caller_user_sid = {};
-        attr.caller_logon_sid = {};
+        caller.user_sid = {};
+        caller.logon_sid = {};
 
         auto irp = WdfRequestWdmGetIrp(request);
 
         if (iso.mode == vhci::isolation::user) {
-                attr.caller_user_sid = iso.owner.sid;
-                if (is_caller_sid(irp, attr.caller_user_sid)) {
-                        get_requestor_logon_sid(irp, attr.caller_logon_sid);
+                caller.user_sid = iso.owner.sid;
+                if (is_caller_sid(irp, caller.user_sid)) {
+                        get_requestor_logon_sid(irp, caller.logon_sid);
                 }
         } else if (iso.mode == vhci::isolation::session) {
-                st = get_requestor_sid(irp, attr.caller_user_sid);
+                st = get_requestor_sid(irp, caller.user_sid);
                 if (!NT_SUCCESS(st)) {
                         Trace(TRACE_LEVEL_ERROR, "get_requestor_sid %!STATUS!", st);
                         return STATUS_ACCESS_DENIED;
                 }
-                get_requestor_logon_sid(irp, attr.caller_logon_sid);
+                get_requestor_logon_sid(irp, caller.logon_sid);
         } else {
-                st = get_requestor_sid(irp, attr.caller_user_sid);
-                if (!NT_SUCCESS(st) && !attr.is_admin_caller) {
+                st = get_requestor_sid(irp, caller.user_sid);
+                if (!NT_SUCCESS(st) && !caller.is_admin) {
                         Trace(TRACE_LEVEL_ERROR, "get_requestor_sid %!STATUS!", st);
                         return STATUS_ACCESS_DENIED;
                 }
@@ -459,8 +462,9 @@ PAGED void usbip::session::unregister_session_notification(_In_ WDFDEVICE vhci)
                 return;
         }
 
-        if (auto h = InterlockedExchangePointer(&ctx->session_notification, nullptr)) {
-                IoUnregisterContainerNotification(h);
+        if (auto &p = ctx->session_notification) {
+                IoUnregisterContainerNotification(p);
+                p = nullptr;
         }
 }
 
@@ -503,6 +507,6 @@ PAGED void usbip::session::on_filter_state_changed(_In_ WDFDEVICE vhci, _In_ boo
                 }
         } else if (!get_flag(vctx.removing) && vhci::has_isolated_device(vhci)) {
                 Trace(TRACE_LEVEL_ERROR, "hub filter unregistered while isolated devices active; detaching");
-                async_detach_and_delete_all(vhci, nullptr, false, true);
+                async_detach_and_delete_all(vhci, { .isolated_only = true });
         }
 }

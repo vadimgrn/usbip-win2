@@ -29,7 +29,7 @@ const usbip::ctrl_c_guard *s_active;
 class srw_exclusive_lock
 {
 public:
-        explicit srw_exclusive_lock(_Inout_ SRWLOCK &lock) noexcept : m_lock(lock)
+        [[nodiscard]] explicit srw_exclusive_lock(_Inout_ SRWLOCK &lock) noexcept : m_lock(lock)
         {
                 AcquireSRWLockExclusive(&m_lock);
         }

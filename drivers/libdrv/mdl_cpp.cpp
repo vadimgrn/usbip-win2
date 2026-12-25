@@ -38,16 +38,16 @@ libdrv::Mdl::Mdl(_In_ MDL *SourceMdl, _In_ ULONG Offset, _In_ ULONG Length)
                 return;
         }
 
-        for (auto src = SourceMdl; src && Length; src = src->Next) {
+        for (auto cur = SourceMdl; cur && Length; cur = cur->Next) {
 
-                auto byte_cnt = MmGetMdlByteCount(src);
+                auto byte_cnt = MmGetMdlByteCount(cur);
                 if (Offset >= byte_cnt) { // skips preceding and zero-length elements
                         Offset -= byte_cnt;
                         continue;
                 }
 
                 auto len = min(byte_cnt - Offset, Length);
-                auto addr = reinterpret_cast<char*>(MmGetMdlVirtualAddress(src)) + Offset;
+                auto addr = reinterpret_cast<char*>(MmGetMdlVirtualAddress(cur)) + Offset;
 
                 auto part = IoAllocateMdl(addr, len, false, false, nullptr);
                 if (!part) {
@@ -55,9 +55,7 @@ libdrv::Mdl::Mdl(_In_ MDL *SourceMdl, _In_ ULONG Offset, _In_ ULONG Length)
                         return;
                 }
 
-                NT_ASSERT(!(part->MdlFlags & MDL_PARTIAL));
-                IoBuildPartialMdl(src, part, addr, len);
-                NT_ASSERT(part->MdlFlags & MDL_PARTIAL);
+                IoBuildPartialMdl(cur, part, addr, len);
 
                 if (m_tail) {
                         m_tail->Next = part;
@@ -153,6 +151,13 @@ ULONG libdrv::Mdl::size() const
         return total;
 }
 
+/*
+ * MmProbeAndLockPages requires a freshly allocated MDL whose PFN array has not been built yet:
+ * - partial(): built by IoBuildPartialMdl from an already-prepared SourceMdl (and may be a chain);
+ *   re-locking would violate SourceMdl ownership and leak locks because unprepare() never unlocks partial MDLs.
+ * - nonpaged(): already built by MmBuildMdlForNonPagedPool; its pages are permanently resident and
+ *   calling MmProbeAndLockPages/MmUnlockPages on it is invalid (triggers Driver Verifier bugchecks).
+ */
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS libdrv::Mdl::lock(_In_ LOCK_OPERATION Operation)
@@ -190,6 +195,13 @@ void libdrv::Mdl::next(_In_opt_ MDL *m)
         }
 }
 
+/*
+ * MmBuildMdlForNonPagedPool requires a freshly allocated MDL for nonpaged pool whose PFN array has not been built yet:
+ * - partial(): built by IoBuildPartialMdl from an already-prepared SourceMdl (which may be a chain or backed by
+ *   paged/locked memory); rebuilding it would corrupt the partial MDL's flags/PFN array and violate SourceMdl ownership.
+ * - locked(): already locked via MmProbeAndLockPages and must be unlocked via MmUnlockPages in unprepare();
+ *   calling MmBuildMdlForNonPagedPool on a locked MDL is invalid (triggers Driver Verifier bugchecks).
+ */
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS libdrv::Mdl::prepare_nonpaged()

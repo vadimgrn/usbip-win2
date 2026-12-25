@@ -139,7 +139,7 @@ inline UINT64 get_device_id(_In_ const filter_ext &fltr)
 {
         NT_ASSERT(fltr.is_device());
         return static_cast<UINT64>(InterlockedCompareExchange64(
-                const_cast<volatile LONG64*>(reinterpret_cast<const volatile LONG64*>(&fltr.device.device_id)), 0, 0));
+                const_cast<LONG64*>(reinterpret_cast<const LONG64*>(&fltr.device.device_id)), 0, 0));
 }
 
 _IRQL_requires_same_
@@ -147,7 +147,7 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 inline void set_device_id(_Inout_ filter_ext &fltr, _In_ UINT64 id)
 {
         NT_ASSERT(fltr.is_device());
-        InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&fltr.device.device_id), static_cast<LONG64>(id));
+        InterlockedExchange64(reinterpret_cast<LONG64*>(&fltr.device.device_id), static_cast<LONG64>(id));
 }
 
 _IRQL_requires_same_
@@ -156,7 +156,7 @@ inline ULONG get_device_port(_In_ const filter_ext &fltr)
 {
         NT_ASSERT(!fltr.is_hub());
         return static_cast<ULONG>(InterlockedCompareExchange(
-                const_cast<volatile LONG*>(reinterpret_cast<const volatile LONG*>(&fltr.device.port)), 0, 0));
+                const_cast<LONG*>(reinterpret_cast<const LONG*>(&fltr.device.port)), 0, 0));
 }
 
 _IRQL_requires_same_

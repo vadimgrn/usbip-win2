@@ -93,7 +93,7 @@ public:
                 
         _IRQL_requires_same_
         _IRQL_requires_max_(PASSIVE_LEVEL)
-        PAGED explicit waitlock(_In_ WDFWAITLOCK lock) : m_lock(lock) 
+        [[nodiscard]] PAGED explicit waitlock(_In_ WDFWAITLOCK lock) : m_lock(lock)
         { 
                 PAGED_CODE();
                 WdfWaitLockAcquire(m_lock, nullptr); 
@@ -137,7 +137,7 @@ public:
         _IRQL_requires_max_(DISPATCH_LEVEL)
         _IRQL_raises_(DISPATCH_LEVEL)
         _IRQL_saves_global_(m_lock, this)
-        explicit spinlock(
+        [[nodiscard]] explicit spinlock(
                 _In_
                 _Requires_lock_not_held_(_Curr_)
                 _Acquires_lock_(_Curr_)

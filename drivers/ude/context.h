@@ -4,8 +4,6 @@
 
 #pragma once
 
-struct _SECURITY_CLIENT_CONTEXT;
-
 #include <libdrv/codeseg.h>
 #include <libdrv/dbgcommon.h>
 #include <libdrv/ch9.h>
@@ -19,6 +17,7 @@ struct _SECURITY_CLIENT_CONTEXT;
 
 #include <initguid.h>
 #include <usbip/vhci.h>
+#include "ioctl.h"
 
 /*
  * Macro WDF_TYPE_NAME_TO_TYPE_INFO (see WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE)
@@ -90,16 +89,6 @@ struct ring_buffer_data;
  *   attach/reconnect attempts for the same device/port, and passed in self-sent async
  *   detach requests (plugout_hardware_ex::source_id) to ignore stale detaches after
  *   a port is reused by a newer device.
- *
- * SIDs for volume DACL hardening (libdrv::set_volume_dacl) and per-user port quotas:
- * - caller_user_sid: User Account SID (TokenUser, S-1-5-21-...).
- *   In isolation::user mode this equals config.iso.owner.sid.
- *   In isolation::session mode config.iso.owner.sid must remain empty
- *   (owner.has_sid() == false), so the attaching caller's User SID is stored here.
- *   Also recorded for user-mode isolation::none attaches for per-user port quota accounting.
- * - caller_logon_sid: Logon Session SID (TokenGroups SE_GROUP_LOGON_ID, S-1-5-5-X-Y)
- *   of the attaching user-mode caller (in isolation::user, set only when the
- *   caller matches caller_user_sid).
  */
 struct device_attributes
 {
@@ -113,9 +102,7 @@ struct device_attributes
         vhci::imported_device_hardware hw;
         vhci::imported_device_config config; // for ioctl::get_imported_devices
 
-        sid_blob caller_user_sid;
-        sid_blob caller_logon_sid;
-        bool is_admin_caller;
+        caller_security caller;
 };
 
 /*
@@ -164,10 +151,10 @@ struct device_ctx
 
         bool is_session_isolated() const;
         bool is_user_isolated() const;
-        bool is_isolated() const { return iso != nullptr; }
+        bool is_isolated() const { return iso; }
 
         WDFDEVICE vhci; // parent, virtual (emulated) host controller interface
-        device_isolation_ctx *iso; // non-null iff isolated (WDF context on UDECXUSBDEVICE)
+        device_isolation_ctx *iso; // non-null if isolated, WDF context on UDECXUSBDEVICE
 
         UINT64 id; // monotonic non-zero per-device id for ude_filter -> vhci requests
 
@@ -251,7 +238,7 @@ struct request_ctx
         LIST_ENTRY entry; // head is device_ctx::requests
         LIST_ENTRY completion_entry; // head is device_ctx::request_completions
 
-        UDECXUSBENDPOINT endpoint;
+        UDECXUSBDEVICE device;
         seqnum_t seqnum;
         ULONG timeout_ms; // URB_FUNCTION_CONTROL_TRANSFER_EX::Timeout in milliseconds, 0 = none
         ULONGLONG timeout_due; // KeQueryUnbiasedInterruptTime() deadline in 100ns units, 0 = none
@@ -274,13 +261,9 @@ inline auto get_handle(_In_ request_ctx *ctx)
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-UDECXUSBDEVICE get_device(_In_ WDFREQUEST Request);
-
-_IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
-inline auto get_vhci(_In_ WDFREQUEST Request)
+inline auto get_vhci(_In_ WDFREQUEST request)
 {
-        auto queue = WdfRequestGetIoQueue(Request);
+        auto queue = WdfRequestGetIoQueue(request);
         return WdfIoQueueGetDevice(queue);
 }
 

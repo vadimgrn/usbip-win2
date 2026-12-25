@@ -429,6 +429,7 @@ PAGED auto create_socket(_Inout_ SOCKET* &sock, _In_ const ADDRINFOEXW &ai, _In_
         }
 
         st = set_options(sock);
+
         if (NT_SUCCESS(st)) {
                 SOCKADDR_INET any { // see INADDR_ANY, IN6ADDR_ANY_INIT
                         .si_family = static_cast<ADDRESS_FAMILY>(ai.ai_family)
@@ -560,11 +561,11 @@ PAGED void update_attach_attempts(
 
         auto filter = attr.config.iso;
 
-        if (filter.mode == vhci::isolation::session && libdrv::is_valid(attr.caller_user_sid)) {
-                filter.owner.sid = attr.caller_user_sid; // scope session-isolated cancellation to the attaching user
+        if (filter.mode == vhci::isolation::session && libdrv::is_valid(attr.caller.user_sid)) {
+                filter.owner.sid = attr.caller.user_sid; // scope session-isolated cancellation to the attaching user
         }
 
-        stop_attach_attempts(vhci, hash, &filter, cancel_scope::exact_mode);
+        stop_attach_attempts(vhci, { .location_hash = hash, .scope = cancel_scope::exact_mode, .iso = &filter });
 
         if (reattach) {
                 start_attach_attempts(vhci_dev, vhci, attr, true);
@@ -675,7 +676,7 @@ PAGED auto getaddrinfo(
                 .ai_flags = AI_NUMERICSERV,
                 .ai_family = AF_UNSPEC,
                 .ai_socktype = SOCK_STREAM,
-                .ai_protocol = IPPROTO_TCP // zero isn't work
+                .ai_protocol = IPPROTO_TCP
         };
 
         set_args(ctx.args, __func__);
@@ -683,8 +684,9 @@ PAGED auto getaddrinfo(
         auto irp = WdfRequestWdmGetIrp(request);
         IoSetCompletionRoutine(irp, irp_complete, wi, true, true, true);
 
-        NT_ASSERT(!ctx.addrinfo);
         bool submitted{};
+        NT_ASSERT(!ctx.addrinfo);
+
         auto st = wsk::getaddrinfo(ctx.addrinfo, &ext.attr.node_name, &ext.attr.service_name, &hints, irp, &submitted);
         TraceDbg("%!STATUS!", st);
 
@@ -705,18 +707,20 @@ _IRQL_requires_(PASSIVE_LEVEL)
 PAGED auto check_user_port_quota(_In_ WDFDEVICE vhci, _In_ const device_attributes &attr)
 {
         PAGED_CODE();
+        auto &caller = attr.caller;
 
-        if (attr.is_admin_caller) {
+        if (caller.is_admin) {
                 return STATUS_SUCCESS;
         }
 
-        if (!libdrv::is_valid(attr.caller_user_sid)) {
+        if (!libdrv::is_valid(caller.user_sid)) {
                 Trace(TRACE_LEVEL_ERROR, "non-admin attach missing caller SID");
                 return STATUS_ACCESS_DENIED;
         }
 
         auto max_ports = get_vhci_ctx(vhci)->max_user_ports;
-        if (vhci::count_user_devices(vhci, attr.caller_user_sid) >= max_ports) {
+
+        if (vhci::count_user_devices(vhci, caller.user_sid) >= max_ports) {
                 Trace(TRACE_LEVEL_WARNING, "user port quota (%d) exceeded", max_ports);
                 return STATUS_QUOTA_EXCEEDED;
         }
@@ -725,21 +729,9 @@ PAGED auto check_user_port_quota(_In_ WDFDEVICE vhci, _In_ const device_attribut
 }
 
 /*
- * Security Note:
- * Because the VHCI device object grants World (Everyone) Read/Write access (see initialize() in vhci.cpp),
- * an unprivileged caller can issue PLUGIN_HARDWARE / PLUGIN_HARDWARE_ONCE with arbitrary host and service
- * (port) parameters, causing the driver to initiate outbound TCP connections from kernel mode in SYSTEM
- * context (potential SSRF / network reconnaissance).
- *
- * Implemented and optional restrictions:
- * 1. Per-user port quotas (implemented): vhci_ctx::max_user_ports limits how many ports a non-admin
- *    caller can claim simultaneously, preventing a single user from exhausting all roothub ports.
- * 2. Caller privilege check: Call is_admin_request() or SeSinglePrivilegeCheck(SE_LOAD_DRIVER_PRIVILEGE)
- *    before scheduling the connection work item.
- * 3. Destination filtering: Validate the target host and port (e.g., restrict to standard USB/IP
- *    port 3240, or disallow loopback [127.0.0.1, ::1], link-local, or private RFC 1918 addresses).
- * 4. Device ACL: Restrict the device object SDDL to SDDL_DEVOBJ_SYS_ALL_ADM_RWX_WORLD_R so only
- *    administrators can open the device for write/IOCTL dispatch.
+ * Unprivileged callers can specify arbitrary host/service targets (World RW in vhci.cpp),
+ * initiating outbound TCP connections in SYSTEM context. Non-admin callers are bounded by
+ * per-user port quotas (check_user_port_quota) and device/volume isolation.
  */
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -748,12 +740,9 @@ PAGED auto plugin_hardware(
         _In_ bool is_ex, _In_ bool once)
 {
         PAGED_CODE();
-        auto &cfg = r.config;
 
-        if (!is_valid(cfg.iso.mode)) {
-                Trace(TRACE_LEVEL_ERROR, "invalid isolation mode %d", int(cfg.iso.mode));
-                return STATUS_INVALID_PARAMETER;
-        }
+        auto &cfg = r.config;
+        NT_ASSERT(is_valid(cfg.iso.mode));
 
         auto vhci = get_vhci(request);
 
@@ -782,11 +771,9 @@ PAGED auto plugin_hardware(
 
         if (is_ex) {
                 auto &ex = static_cast<const vhci::ioctl::plugin_hardware_ex&>(r);
-                ext.attr.caller_user_sid = ex.caller_user_sid;
-                ext.attr.caller_logon_sid = ex.caller_logon_sid;
-                ext.attr.is_admin_caller = ex.is_admin_caller;
+                ext.attr.caller = ex.caller;
         } else {
-                ext.attr.is_admin_caller = is_admin_request(request);
+                ext.attr.caller.is_admin = is_admin_request(request);
         }
 
         st = init_requestor_isolation(request, ext.attr);
@@ -815,6 +802,57 @@ PAGED auto plugin_hardware(
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
+PAGED NTSTATUS plugin_hardware(_In_ WDFREQUEST request, _In_ bool once)
+{
+        PAGED_CODE();
+        WdfRequestSetInformation(request, 0);
+
+        size_t in_sz;
+        const vhci::ioctl::plugin_hardware *in;
+
+        auto st = retrieve_input_buffer(request, in, &in_sz);
+        if (!NT_SUCCESS(st)) {
+                return st;
+        }
+
+        bool is_ex = WdfRequestGetRequestorMode(request) == KernelMode &&
+                     in_sz == sizeof(vhci::ioctl::plugin_hardware_ex);
+
+        if (!(in_sz == sizeof(*in) || is_ex)) {
+                return STATUS_INVALID_BUFFER_SIZE;
+        } else if (in->size != in_sz) {
+                Trace(TRACE_LEVEL_ERROR, "struct.size %lu != sizeof(struct) %Iu", in->size, in_sz);
+                return USBIP_ERROR_ABI;
+        }
+
+        st = validate_serial_number(in->config.serial);
+        if (!NT_SUCCESS(st)) {
+                Trace(TRACE_LEVEL_ERROR, "validate_serial_number %!STATUS!", st);
+                return st;
+        }
+
+        if (!is_valid(in->config.iso.mode)) {
+                Trace(TRACE_LEVEL_ERROR, "invalid isolation mode %d", int(in->config.iso.mode));
+                return STATUS_INVALID_PARAMETER;
+        }
+
+        {
+                vhci::ioctl::plugin_hardware *out;
+
+                st = retrieve_output_buffer(request, out, out->output_size());
+                if (!NT_SUCCESS(st)) {
+                        return st;
+                }
+
+                out->size = sizeof(*out);
+                out->port = 0;
+        }
+
+        return plugin_hardware(request, *in, is_ex, once);
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
 PAGED auto get_location_hash(_In_ const vhci::imported_device_location &loc, _Out_ ULONG &hash)
 {
         PAGED_CODE();
@@ -830,8 +868,10 @@ PAGED auto get_location_hash(_In_ const vhci::imported_device_location &loc, _Ou
         if (NT_SUCCESS(st)) {
                 TraceDbg("host '%!USTR!', service '%!USTR!', busid '%!USTR!'",
                           &attr.node_name, &attr.service_name, &attr.busid);
+
                 hash = attr.location_hash;
                 NT_ASSERT(hash);
+
                 free(attr);
         }
 
@@ -885,9 +925,14 @@ PAGED NTSTATUS stop_attach_attempts(
         auto vhci = get_vhci(request);
         auto ctx = get_vhci_ctx(vhci);
 
+        stop_attach_options opt{ .location_hash = location_hash };
+        if (!is_admin) {
+                opt.scope = cancel_scope::user_access;
+                opt.owner = &owner;
+        }
+
         out->size = sizeof(*out);
-        out->count = stop_attach_attempts(*ctx, location_hash, is_admin ? nullptr : &owner,
-                                          is_admin ? cancel_scope::all : cancel_scope::user_access);
+        out->count = stop_attach_attempts(*ctx, opt);
 
         WdfRequestSetInformation(request, out_sz);
         return st;
@@ -895,64 +940,16 @@ PAGED NTSTATUS stop_attach_attempts(
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED NTSTATUS plugin_hardware(_In_ WDFREQUEST request, _In_ bool once)
-{
-        PAGED_CODE();
-        WdfRequestSetInformation(request, 0);
-
-        size_t in_sz;
-        const vhci::ioctl::plugin_hardware *in;
-
-        auto st = retrieve_input_buffer(request, in, &in_sz);
-        if (!NT_SUCCESS(st)) {
-                return st;
-        }
-
-        bool is_ex = WdfRequestGetRequestorMode(request) == KernelMode &&
-                     in_sz == sizeof(vhci::ioctl::plugin_hardware_ex);
-
-        if (!(in_sz == sizeof(*in) || is_ex)) {
-                return STATUS_INVALID_BUFFER_SIZE;
-        } else if (in->size != in_sz) {
-                Trace(TRACE_LEVEL_ERROR, "struct.size %lu != sizeof(struct) %Iu", in->size, in_sz);
-                return USBIP_ERROR_ABI;
-        }
-
-        st = validate_serial_number(in->config.serial);
-        if (!NT_SUCCESS(st)) {
-                Trace(TRACE_LEVEL_ERROR, "validate_serial_number %!STATUS!", st);
-                return st;
-        }
-
-        {
-                vhci::ioctl::plugin_hardware *out;
-
-                st = retrieve_output_buffer(request, out, out->output_size());
-                if (!NT_SUCCESS(st)) {
-                        return st;
-                }
-
-                out->size = sizeof(*out);
-                out->port = 0;
-        }
-
-        return plugin_hardware(request, *in, is_ex, once);
-}
-
-_IRQL_requires_same_
-_IRQL_requires_(PASSIVE_LEVEL)
-PAGED auto detach_all(
-        _In_ WDFDEVICE vhci, _In_opt_ const vhci::device_owner *owner,
-        _In_ bool session_logoff, _In_ bool isolated_only)
+PAGED auto detach_all(_In_ WDFDEVICE vhci, _In_ const detach_all_options &opt)
 {
         PAGED_CODE();
 
-        if (owner && session_logoff) {
+        if (opt.owner && opt.session_logoff) {
                 auto ctx = get_vhci_ctx(vhci);
-                stop_attach_attempts(*ctx, 0, owner, cancel_scope::session_logoff);
+                stop_attach_attempts(*ctx, { .scope = cancel_scope::session_logoff, .owner = opt.owner });
         }
 
-        vhci::detach_all_devices(vhci, owner, session_logoff, isolated_only);
+        vhci::detach_all_devices(vhci, opt);
         return STATUS_SUCCESS;
 }
 
@@ -964,23 +961,23 @@ PAGED auto detach_device(
 {
         PAGED_CODE();
 
-        wdf::ObjectRef dev;
-        auto st = vhci::get_device(vhci, port, dev);
+        wdf::ObjectRef device;
+        auto st = vhci::get_device(vhci, port, device);
         if (!NT_SUCCESS(st)) {
                 return st;
         }
+        auto &dev = *get_device_ctx(device.get());
 
-        auto d = get_device_ctx(dev.get());
-        if (source_id && d->attributes().source_id != source_id) {
-                TraceDbg("port %d, stale source_id %lx != %lx", port, source_id, d->attributes().source_id);
+        if (auto id = dev.attributes().source_id; source_id && id != source_id) {
+                TraceDbg("port %d, stale source_id %lx != %lx", port, source_id, id);
                 return STATUS_DEVICE_NOT_CONNECTED;
         }
 
-        if (!is_admin && is_access_denied(*d, owner)) {
+        if (!is_admin && is_access_denied(dev, owner)) {
                 return STATUS_ACCESS_DENIED;
         }
 
-        device::detach_and_delete(dev.get<UDECXUSBDEVICE>(), reattach);
+        device::detach_and_delete(device.get<UDECXUSBDEVICE>(), reattach);
         return STATUS_SUCCESS;
 }
 
@@ -1008,32 +1005,18 @@ PAGED NTSTATUS retrieve_plugout_input(_In_ WDFREQUEST request, _Out_ const T* &r
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED NTSTATUS get_plugout_args(
-        _In_ WDFREQUEST request, _Out_ int &port, _Out_ ULONG &source_id,
-        _Out_ bool &is_admin, _Out_ vhci::device_owner &owner,
-        _Out_ bool &session_logoff, _Out_ bool &isolated_only)
+PAGED NTSTATUS get_plugout_args(_In_ WDFREQUEST request, _Out_ vhci::ioctl::plugout_hardware_ex &args)
 {
         PAGED_CODE();
-        source_id = 0;
-        session_logoff = false;
-        isolated_only = false;
+        args = {};
 
         if (WdfRequestGetRequestorMode(request) == KernelMode) {
-
                 const vhci::ioctl::plugout_hardware_ex *r;
                 auto st = retrieve_plugout_input(request, r);
-                if (!NT_SUCCESS(st)) {
-                        return st;
+                if (NT_SUCCESS(st)) {
+                        args = *r;
                 }
-
-                port = r->port;
-                source_id = r->source_id;
-                is_admin = !r->has_owner;
-                owner = r->owner;
-                session_logoff = r->session_logoff;
-                isolated_only = r->isolated_only;
-
-                return STATUS_SUCCESS;
+                return st;
         }
 
         const vhci::ioctl::plugout_hardware *r;
@@ -1042,8 +1025,14 @@ PAGED NTSTATUS get_plugout_args(
                 return st;
         }
 
-        port = r->port;
-        return get_caller_owner(request, is_admin, owner);
+        args.port = r->port;
+
+        bool is_admin;
+        st = get_caller_owner(request, is_admin, args.owner);
+        if (NT_SUCCESS(st)) {
+                args.has_owner = !is_admin;
+        }
+        return st;
 }
 
 _IRQL_requires_same_
@@ -1052,30 +1041,39 @@ PAGED NTSTATUS plugout_hardware(_In_ WDFREQUEST request, _In_ bool reattach)
 {
         PAGED_CODE();
 
-        int port;
-        ULONG source_id;
-        bool is_admin;
-        vhci::device_owner owner;
-        bool session_logoff;
-        bool isolated_only;
+        if (reattach && WdfRequestGetRequestorMode(request) != KernelMode) {
+                return STATUS_ACCESS_DENIED;
+        }
 
-        auto st = get_plugout_args(request, port, source_id, is_admin, owner, session_logoff, isolated_only);
+        vhci::ioctl::plugout_hardware_ex args;
+        auto st = get_plugout_args(request, args);
         if (!NT_SUCCESS(st)) {
                 return st;
         }
+
+        auto port = args.port;
+        auto is_admin = !args.has_owner;
 
         if (!(port > 0 || port == vhci::ioctl::PORT_ALL)) {
                 return STATUS_INVALID_PARAMETER;
         }
 
         TraceDbg("port %d, source_id %lx, reattach %!bool!, session %lu, admin %!bool!",
-                  port, source_id, reattach, owner.session_id, is_admin);
+                  port, args.source_id, reattach, args.owner.session_id, is_admin);
 
         auto vhci = get_vhci(request);
 
-        return port > 0 ?
-               detach_device(vhci, port, source_id, is_admin, owner, reattach) :
-               detach_all(vhci, is_admin ? nullptr : &owner, session_logoff, isolated_only);
+        if (port > 0) {
+                return detach_device(vhci, port, args.source_id, is_admin, args.owner, reattach);
+        }
+
+        detach_all_options opt {
+                .owner = is_admin ? nullptr : &args.owner,
+                .session_logoff = args.session_logoff,
+                .isolated_only = args.isolated_only
+        };
+
+        return detach_all(vhci, opt);
 }
 
 _IRQL_requires_same_
@@ -1153,21 +1151,11 @@ PAGED NTSTATUS get_imported_devices(
 }
 
 /*
- * Security Note:
  * Because the VHCI device object grants World (Everyone) Read/Write access (see initialize() in vhci.cpp),
  * set_persistent() explicitly enforces is_admin_request() and returns STATUS_ACCESS_DENIED for
  * non-administrative callers before modifying the persistent device list in HKLM
  * (DriverRegKeyPersistentState), which is parsed and connected by plugin_persistent_devices()
  * on driver initialization.
- *
- * To prevent malformed input and registry corruption, validate_persistent_devices() validates:
- * 1. Buffer length and alignment (wide character aligned, capped at 64 KB).
- * 2. Proper null and double-null termination of the REG_MULTI_SZ structure.
- * 3. Bounded device count (cannot exceed ctx.devices_cnt).
- * 4. Full semantic parsing of each entry via parse_device_str() and fill_location() (syntax, valid
- *    alphanumeric serial, attach flags, isolation/SID, location hash).
- * Any malformed entry is rejected before modifying the registry.
- *
  * @see get_persistent_devices
  */
 _IRQL_requires_same_
@@ -1217,6 +1205,75 @@ PAGED auto set_persistent(
         return st;
 }
 
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED NTSTATUS query_persistent_value(
+        _In_ WDFKEY key, _In_ const UNICODE_STRING &val_name,
+        _Out_writes_bytes_opt_(length) void *buf, _In_ ULONG length, _Out_ ULONG &actual)
+{
+        PAGED_CODE();
+        NT_ASSERT(buf || !length);
+        actual = 0;
+
+        auto type = REG_NONE;
+        auto st = WdfRegistryQueryValue(key, &val_name, length, buf, &actual, &type);
+
+        if (!(st == STATUS_SUCCESS || st == STATUS_BUFFER_OVERFLOW)) {
+                static_assert(!NT_SUCCESS(STATUS_BUFFER_OVERFLOW));
+                Trace(TRACE_LEVEL_ERROR, "WdfRegistryQueryValue(%!USTR!) %!STATUS!, length %lu",
+                                          &val_name, st, length);
+                return st;
+        } else if (type != REG_MULTI_SZ) {
+                Trace(TRACE_LEVEL_ERROR, "WdfRegistryQueryValue(%!USTR!): type(%lu) != REG_MULTI_SZ(%lu)",
+                                          &val_name, type, REG_MULTI_SZ);
+
+                return STATUS_INVALID_CONFIG_VALUE;
+        }
+
+        return buf ? st : STATUS_SUCCESS;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED NTSTATUS get_persistent_filtered(
+        _In_ WDFREQUEST request, _In_ WDFKEY key, _In_ const UNICODE_STRING &val_name,
+        _Out_writes_bytes_(length) void *buf, _In_ size_t length, _Out_ size_t &written)
+{
+        PAGED_CODE();
+
+        written = 0;
+        auto irp = WdfRequestWdmGetIrp(request);
+
+        sid_blob caller_sid;
+        auto st = get_requestor_sid(irp, caller_sid);
+        if (!NT_SUCCESS(st)) {
+                return STATUS_ACCESS_DENIED;
+        }
+
+        ULONG size;
+        st = query_persistent_value(key, val_name, nullptr, 0, size);
+        if (!NT_SUCCESS(st)) {
+                return st;
+        } else if (!size) {
+                return STATUS_SUCCESS;
+        }
+
+        unique_ptr tmp(uninitialized, PagedPool, size);
+        if (!tmp) {
+                return STATUS_INSUFFICIENT_RESOURCES;
+        }
+
+        ULONG actual;
+        st = query_persistent_value(key, val_name, tmp.get(), size, actual);
+        if (!NT_SUCCESS(st)) {
+                return st;
+        }
+        NT_ASSERT(actual <= size);
+
+        return filter_persistent_devices(tmp.get<wchar_t>(), actual, caller_sid,
+                                         static_cast<wchar_t*>(buf), length, &written);
+}
+
 /*
  * @see get_persistent_devices
  */
@@ -1244,63 +1301,23 @@ PAGED auto get_persistent(
         UNICODE_STRING val_name;
         RtlUnicodeStringInit(&val_name, persistent_devices_value_name);
 
-        if (!is_admin_request(request)) {
-                sid_blob caller_sid;
-                st = get_requestor_sid(WdfRequestWdmGetIrp(request), caller_sid);
-                if (!NT_SUCCESS(st)) {
-                        return STATUS_ACCESS_DENIED;
-                }
+        size_t written{};
 
-                ULONG actual{};
-                auto type = REG_NONE;
-                st = WdfRegistryQueryValue(key.get(), &val_name, 0, nullptr, &actual, &type);
-
-                if (st != STATUS_SUCCESS && st != STATUS_BUFFER_OVERFLOW) {
-                        Trace(TRACE_LEVEL_ERROR, "WdfRegistryQueryValue(%!USTR!) %!STATUS!", &val_name, st);
-                        return st;
-                } else if (type != REG_MULTI_SZ) {
-                        Trace(TRACE_LEVEL_ERROR, "WdfRegistryQueryValue(%!USTR!): type(%lu) != REG_MULTI_SZ(%lu)", &val_name, type, REG_MULTI_SZ);
-                        return STATUS_INVALID_CONFIG_VALUE;
-                } else if (!actual) {
-                        WdfRequestSetInformation(request, 0);
-                        return STATUS_SUCCESS;
-                }
-
-                unique_ptr tmp(uninitialized, PagedPool, actual);
-                if (!tmp) {
-                        return STATUS_INSUFFICIENT_RESOURCES;
-                }
-
-                st = WdfRegistryQueryValue(key.get(), &val_name, actual, tmp.get(), &actual, &type);
-                if (!NT_SUCCESS(st)) {
-                        return st;
-                }
-
-                size_t written{};
-                st = filter_persistent_devices(tmp.get<wchar_t>(), actual, caller_sid,
-                                               static_cast<wchar_t*>(buf), length, &written);
+        if (is_admin_request(request)) {
+                ULONG actual;
+                auto len = static_cast<ULONG>(min(length, MAXULONG));
+                st = query_persistent_value(key.get(), val_name, buf, len, actual);
                 if (NT_SUCCESS(st)) {
-                        WdfRequestSetInformation(request, written);
+                        NT_ASSERT(actual <= len);
+                        written = actual;
                 }
-                return st;
+        } else {
+                st = get_persistent_filtered(request, key.get(), val_name, buf, length, written);
         }
 
-        ULONG actual{};
-        auto type = REG_NONE;
-        auto len = static_cast<ULONG>(min(length, static_cast<size_t>(MAXULONG)));
-        st = WdfRegistryQueryValue(key.get(), &val_name, len, buf, &actual, &type);
-
-        if (st != STATUS_SUCCESS && st != STATUS_BUFFER_OVERFLOW) {
-                static_assert(!NT_SUCCESS(STATUS_BUFFER_OVERFLOW));
-                Trace(TRACE_LEVEL_ERROR, "WdfRegistryQueryValue(%!USTR!) %!STATUS!, length %Iu", &val_name, st, length);
-        } else if (type != REG_MULTI_SZ) {
-                Trace(TRACE_LEVEL_ERROR, "WdfRegistryQueryValue(%!USTR!): type(%lu) != REG_MULTI_SZ(%lu)", &val_name, type, REG_MULTI_SZ);
-                st = STATUS_INVALID_CONFIG_VALUE;
-        } else if (NT_SUCCESS(st)) {
-                NT_ASSERT(actual <= len);
-                WdfRequestSetInformation(request, actual);
+        if (NT_SUCCESS(st)) {
+                WdfRequestSetInformation(request, written);
         }
-
         return st;
 }
 
@@ -1335,7 +1352,7 @@ PAGED NTSTATUS check_isolate_port_volume(
 
         nt_device = {
                 .Length = static_cast<USHORT>(cb),
-                .MaximumLength = static_cast<USHORT>(cb + sizeof(wchar_t)),
+                .MaximumLength = static_cast<USHORT>(cb + sizeof(*nt_device.Buffer)),
                 .Buffer = const_cast<wchar_t*>(in->nt_device)
         };
 
@@ -1428,7 +1445,8 @@ PAGED auto get_port_isolation(_In_ WDFQUEUE queue, _In_ WDFREQUEST request)
                 out->size = sizeof(*out);
                 WdfRequestSetInformation(request, sizeof(*out));
 
-                on_filter_state_changed(vhci, pdo != nullptr);
+                bool attached = pdo;
+                on_filter_state_changed(vhci, attached);
                 return STATUS_SUCCESS;
         }
 
@@ -1438,8 +1456,8 @@ PAGED auto get_port_isolation(_In_ WDFQUEUE queue, _In_ WDFREQUEST request)
                 return st;
         }
         auto &dev = *get_device_ctx(device.get());
-
         auto &attr = dev.attributes();
+
         if (pdo && dev.is_isolated()) {
                 save_pdo_properties(dev, pdo);
                 set_filter_verified(dev);
@@ -1452,7 +1470,7 @@ PAGED auto get_port_isolation(_In_ WDFQUEUE queue, _In_ WDFREQUEST request)
         out->data = attr.config.iso;
 
         if (out->data.mode == vhci::isolation::session) {
-                out->data.owner.sid = attr.caller_user_sid;
+                out->data.owner.sid = attr.caller.user_sid;
         }
 
         TraceDbg("dev %04x, port %d, session %lu, %!vhci_isolation!",
@@ -1462,6 +1480,11 @@ PAGED auto get_port_isolation(_In_ WDFQUEUE queue, _In_ WDFREQUEST request)
         return STATUS_SUCCESS;
 }
 
+/*
+ * Allowlist of read-only host-controller metadata IOCTLs safe for non-admin
+ * callers while isolated devices are attached. Other controller/USBUSER IOCTLs
+ * forwarded to udecx.sys can reset ports or expose cross-session bus state.
+ */
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED bool is_safe_controller_ioctl(_In_ ULONG ioctl, _In_ WDFREQUEST request)
@@ -1493,85 +1516,84 @@ PAGED bool is_safe_controller_ioctl(_In_ ULONG ioctl, _In_ WDFREQUEST request)
         return false;
 }
 
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED NTSTATUS handle_controller_ioctl(_In_ WDFDEVICE vhci, _In_ WDFREQUEST request, _In_ ULONG ioctl)
+{
+        PAGED_CODE();
+
+        if (ioctl == IOCTL_USB_USER_REQUEST) {
+                NT_ASSERT(!has_urb(request));
+                const USBUSER_REQUEST_HEADER *hdr;
+                auto st = retrieve_input_buffer(request, hdr);
+                if (NT_SUCCESS(st)) {
+                        TraceDbg("USB_USER_REQUEST -> %s(%#08lX)",
+                                  usbuser_request_name(hdr->UsbUserRequest), hdr->UsbUserRequest);
+                }
+        }
+
+        if (WdfRequestGetRequestorMode(request) != KernelMode &&
+            !is_admin_request(request) &&
+            vhci::has_isolated_device(vhci) &&
+            !is_safe_controller_ioctl(ioctl, request)) {
+                return STATUS_ACCESS_DENIED;
+        }
+
+        return UdecxWdfDeviceTryHandleUserIoctl(vhci, request) ? // PASSIVE_LEVEL
+                STATUS_PENDING : STATUS_INVALID_DEVICE_REQUEST;
+}
+
 /*
  * IRP_MJ_DEVICE_CONTROL
- * 
+ *
  * This is a public driver API. How to maintain its compatibility for libusbip users.
- * 1.IOCTLs are like syscalls on Linux. Once IOCTL code is released, its input/output data remain 
+ * 1.IOCTLs are like syscalls on Linux. Once IOCTL code is released, its input/output data remain
  *   the same for lifetime.
  * 2.If this is not possible, new IOCTL code must be added.
  * 3.IOCTL could be removed (unlike syscalls) for various reasons. This will break backward compatibility.
- *   It can be declared as deprecated in some release and removed afterwards. 
+ *   It can be declared as deprecated in some release and removed afterwards.
  *   The removed IOCTL code must never be reused.
  */
 _Function_class_(EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL)
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 PAGED void device_control(
-        _In_ WDFQUEUE Queue, _In_ WDFREQUEST Request, 
-        _In_ size_t OutputBufferLength, _In_ size_t InputBufferLength,
-        _In_ ULONG IoControlCode)
+        _In_ WDFQUEUE queue, _In_ WDFREQUEST request,
+        _In_ size_t output_len, _In_ size_t input_len,
+        _In_ ULONG ioctl)
 {
         PAGED_CODE();
 
-        TraceDbg("req %04x, %s(%#08lX), OutputBufferLength %Iu, InputBufferLength %Iu", 
-                  ptr04x(Request), device_control_name(IoControlCode), IoControlCode, 
-                  OutputBufferLength, InputBufferLength);
-
-        bool once{};
-        bool reattach{};
+        TraceDbg("req %04x, %s(%#08lX), OutputBufferLength %Iu, InputBufferLength %Iu",
+                  ptr04x(request), device_control_name(ioctl), ioctl,
+                  output_len, input_len);
 
         NTSTATUS st;
 
-        switch (IoControlCode) {
-        case vhci::ioctl::PLUGIN_HARDWARE_ONCE:
-                once = true;
-                [[fallthrough]];
+        switch (ioctl) {
         case vhci::ioctl::PLUGIN_HARDWARE:
-                st = plugin_hardware(Request, once);
+                st = plugin_hardware(request, false);
+                break;
+        case vhci::ioctl::PLUGIN_HARDWARE_ONCE:
+                st = plugin_hardware(request, true);
+                break;
+        case vhci::ioctl::PLUGOUT_HARDWARE:
+                st = plugout_hardware(request, false);
                 break;
         case vhci::ioctl::PLUGOUT_HARDWARE_AND_REATTACH:
-                if (WdfRequestGetRequestorMode(Request) != KernelMode) {
-                        st = STATUS_ACCESS_DENIED;
-                        break;
-                }
-                reattach = true;
-                [[fallthrough]];
-        case vhci::ioctl::PLUGOUT_HARDWARE:
-                st = plugout_hardware(Request, reattach);
+                st = plugout_hardware(request, true);
                 break;
         case vhci::ioctl::ISOLATE_PORT_VOLUME:
-                st = isolate_port_volume(Request);
+                st = isolate_port_volume(request);
                 break;
-        case IOCTL_USB_USER_REQUEST:
-                NT_ASSERT(!has_urb(Request));
-                {
-                        const USBUSER_REQUEST_HEADER *hdr;
-                        auto ret = retrieve_input_buffer(Request, hdr);
-                        if (NT_SUCCESS(ret)) {
-                                TraceDbg("USB_USER_REQUEST -> %s(%#08lX)", usbuser_request_name(hdr->UsbUserRequest), 
-                                          hdr->UsbUserRequest);
-                        }
-                }
-                [[fallthrough]];
         default:
-                auto vhci = WdfIoQueueGetDevice(Queue);
-
-                if (WdfRequestGetRequestorMode(Request) != KernelMode &&
-                    !is_admin_request(Request) &&
-                    vhci::has_isolated_device(vhci) &&
-                    !is_safe_controller_ioctl(IoControlCode, Request)) {
-                        st = STATUS_ACCESS_DENIED;
-                        break;
-                }
-
-                st = UdecxWdfDeviceTryHandleUserIoctl(vhci, Request) ? // PASSIVE_LEVEL
-                        STATUS_PENDING : STATUS_INVALID_DEVICE_REQUEST;
+                st = handle_controller_ioctl(WdfIoQueueGetDevice(queue), request, ioctl);
+                break;
         }
 
         if (st != STATUS_PENDING) {
-                TraceDbg("%!STATUS!, Information %Ix", st, WdfRequestGetInformation(Request));
-                WdfRequestComplete(Request, st);
+                TraceDbg("%!STATUS!, Information %Ix", st, WdfRequestGetInformation(request));
+                WdfRequestComplete(request, st);
         }
 }
 
@@ -1711,6 +1733,13 @@ PAGED void device_read(_In_ WDFQUEUE queue, _In_ WDFREQUEST request, _In_ size_t
         }
 }
 
+/*
+ * Runs on a parallel DISPATCH_LEVEL queue because INTERNAL_FILTER_USB_REQUEST
+ * stays pending across async WSK I/O (SET_CONFIGURATION / SET_INTERFACE /
+ * CLEAR_ENDPOINT_STALL) and may arrive at DISPATCH_LEVEL. Handling it on the
+ * sequential default queue would deadlock with PLUGOUT_HARDWARE/PnP and block
+ * concurrent devices; PASSIVE_LEVEL internal IOCTLs are forwarded there instead.
+ */
 _Function_class_(EVT_WDF_IO_QUEUE_IO_INTERNAL_DEVICE_CONTROL)
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
@@ -1729,6 +1758,7 @@ void internal_device_control_parallel(
                 st = filter::handle_usb_request(vhci, request);
         } else {
                 auto def_queue = WdfDeviceGetDefaultQueue(vhci);
+
                 st = WdfRequestForwardToIoQueue(request, def_queue); // -> internal_device_control
                 if (!NT_SUCCESS(st)) [[unlikely]] {
                         Trace(TRACE_LEVEL_ERROR, "WdfRequestForwardToIoQueue %!STATUS!", st);

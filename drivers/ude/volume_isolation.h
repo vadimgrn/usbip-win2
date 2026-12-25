@@ -38,7 +38,7 @@ void set_filter_verified(_Inout_ device_ctx &dev);
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-bool is_filter_verified(_In_ const device_ctx &dev);
+bool is_filter_unverified(_In_ const device_ctx &dev);
 
 /*
  * Removes \GLOBAL??\<drive_letter>: and hardens the volume and disk DACLs in kernel mode

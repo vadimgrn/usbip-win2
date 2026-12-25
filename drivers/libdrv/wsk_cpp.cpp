@@ -530,13 +530,13 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 void wsk::free(_Inout_ SOCKET* &sock)
 {
-        if (auto sk = (SOCKET*)InterlockedExchangePointer(reinterpret_cast<PVOID*>(&sock), nullptr)) {
+        if (auto &s = sock) {
+                s->recv_irp.dtor();
+                s->send_irp.dtor();
+                s->close_irp.dtor();
 
-                sk->recv_irp.dtor();
-                sk->send_irp.dtor();
-                sk->close_irp.dtor();
-
-                ExFreePoolWithTag(sk, WSK_POOL_TAG);
+                ExFreePoolWithTag(s, WSK_POOL_TAG);
+                s = nullptr;
         }
 }
 

@@ -47,10 +47,11 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS send_complete(_In_ DEVICE_OBJECT*, _In_ IRP *wsk_irp, _In_reads_opt_(_Inexpressible_("varies")) void *context)
 {
-        auto &dev = *static_cast<wsk_context*>(context)->dev;
-        libdrv::rundown_guard ctx_guard(dev.sends_rundown, libdrv::adopt_rundown);
+        auto pctx = static_cast<wsk_context*>(context);
+        auto &dev = *pctx->dev;
 
-        wsk_context_ptr ctx(static_cast<wsk_context*>(context), true);
+        rundown_guard ctx_guard(dev.sends_rundown, adopt_rundown); // must outlive ctx so free() runs before rundown release
+        wsk_context_ptr ctx(pctx, true);
 
         auto request = ctx->request; // can be WDF_NO_HANDLE
         auto seqnum = request ? ctx.seqnum(true) : seqnum_t{};
@@ -176,9 +177,15 @@ struct send_options
         bool log_setup{};
 };
 
+/*
+ * Acquires two sends_rundown references with separate lifetimes:
+ * - ctx_guard: transferred to the queued wsk_context and adopted/released by send_complete.
+ * - send_guard: held until send_pending(dev) returns, keeping device_ctx alive even if another
+ *   thread (or an async WskSend completion) already drained and completed ctx before send_pending finishes.
+ */
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-auto send(_In_opt_ UDECXUSBENDPOINT endpoint, _Inout_ wsk_context_ptr &ctx, _In_ const send_options &opt = {})
+auto send(_Inout_ wsk_context_ptr &ctx, _In_ const send_options &opt = {})
 {
         auto &dev = *ctx->dev;
         auto request = ctx->request; // can be WDF_NO_HANDLE, do not access after send
@@ -194,14 +201,15 @@ auto send(_In_opt_ UDECXUSBENDPOINT endpoint, _Inout_ wsk_context_ptr &ctx, _In_
                         ptr04x(request), buf.Length, dbg_usbip_hdr(str, sizeof(str), &ctx->hdr, opt.log_setup));
         }
 
-        libdrv::rundown_guard send_guard(dev.sends_rundown);
-        libdrv::rundown_guard ctx_guard(dev.sends_rundown);
+        rundown_guard send_guard(dev.sends_rundown);
+        rundown_guard ctx_guard(dev.sends_rundown);
         if (!(send_guard && ctx_guard)) [[unlikely]] {
                 return STATUS_CANCELLED;
         }
 
-        if (request && endpoint) {
-                st = device::init_request_ctx(request, endpoint);
+        if (request) {
+                auto device = get_handle(&dev);
+                st = device::init_request_ctx(request, device);
                 if (!NT_SUCCESS(st)) [[unlikely]] {
                         return st;
                 }
@@ -212,6 +220,7 @@ auto send(_In_opt_ UDECXUSBENDPOINT endpoint, _Inout_ wsk_context_ptr &ctx, _In_
         IoSetCompletionRoutine(ctx->wsk_irp.get(), send_complete, ctx.get(), true, true, true);
 
         InterlockedPushEntrySList(&dev.pending_sends, &ctx.release()->entry);
+
         ctx_guard.release();
         send_pending(dev);
 
@@ -289,7 +298,7 @@ bool requires_filter_verification(_In_ const USB_DEFAULT_PIPE_SETUP_PACKET &pkt)
 
         if (type == USB_TYPE_STANDARD) {
                 return (pkt.bRequest == USB_REQUEST_SET_CONFIGURATION && pkt.wValue.W) ||
-                       pkt.bRequest == USB_REQUEST_SET_INTERFACE;
+                        pkt.bRequest == USB_REQUEST_SET_INTERFACE;
         }
 
         if (type == USB_TYPE_CLASS) {
@@ -299,14 +308,13 @@ bool requires_filter_verification(_In_ const USB_DEFAULT_PIPE_SETUP_PACKET &pkt)
         return type == USB_TYPE_VENDOR && !(pkt.bmRequestType.B & USB_DIR_IN);
 }
 
-using urb_function_t = NTSTATUS (device_ctx&, UDECXUSBENDPOINT, endpoint_ctx&, WDFREQUEST, URB&);
+using urb_function_t = NTSTATUS (device_ctx&, endpoint_ctx&, WDFREQUEST, URB&);
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 _Function_class_(urb_function_t)
 auto control_transfer(
-        _In_ device_ctx &dev, _In_ UDECXUSBENDPOINT endpoint, _In_ endpoint_ctx &endp,
-        _In_ WDFREQUEST request, _In_ URB &urb)
+        _In_ device_ctx &dev, _In_ endpoint_ctx &endp, _In_ WDFREQUEST request, _In_ URB &urb)
 {
         NT_ASSERT(usb_endpoint_type(endp.descriptor) == UsbdPipeTypeControl);
 
@@ -334,10 +342,11 @@ auto control_transfer(
         auto buf_len = r.TransferBufferLength;
         auto &pkt = get_setup_packet(r); // @see UdecxUrbRetrieveControlSetupPacket
 
-        if (dev.is_isolated() && !session::is_filter_verified(dev) && requires_filter_verification(pkt)) {
+        if (session::is_filter_unverified(dev) && requires_filter_verification(pkt)) {
                 Trace(TRACE_LEVEL_ERROR,
                       "dev %04x, port %d, isolated EP0 request missing ude_filter verification; detaching",
                       ptr04x(get_handle(&dev)), dev.port);
+
                 device::async_detach_and_delete(get_handle(&dev), false);
                 return STATUS_ACCESS_DENIED;
         }
@@ -370,22 +379,22 @@ auto control_transfer(
         static_assert(sizeof(ctx->hdr.cmd_submit.setup) == sizeof(pkt));
         RtlCopyMemory(ctx->hdr.cmd_submit.setup, &pkt, sizeof(pkt));
 
-        return send(endpoint, ctx, { .transfer_buffer = &urb, .timeout_ms = timeout_ms, .log_setup = true });
+        return send(ctx, { .transfer_buffer = &urb, .timeout_ms = timeout_ms, .log_setup = true });
 }
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 _Function_class_(urb_function_t)
 auto bulk_or_interrupt_transfer(
-        _In_ device_ctx &dev, _In_ UDECXUSBENDPOINT endpoint, _In_ endpoint_ctx &endp,
-        _In_ WDFREQUEST request, _In_ URB &urb)
+        _In_ device_ctx &dev, _In_ endpoint_ctx &endp, _In_ WDFREQUEST request, _In_ URB &urb)
 {
         NT_ASSERT(usb_endpoint_type(endp.descriptor) == UsbdPipeTypeBulk || 
                   usb_endpoint_type(endp.descriptor) == UsbdPipeTypeInterrupt);
 
-        if (dev.is_isolated() && !session::is_filter_verified(dev)) {
+        if (session::is_filter_unverified(dev)) {
                 Trace(TRACE_LEVEL_ERROR, "dev %04x, port %d, isolated device missing ude_filter verification; detaching",
                                           ptr04x(get_handle(&dev)), dev.port);
+
                 device::async_detach_and_delete(get_handle(&dev), false);
                 return STATUS_ACCESS_DENIED;
         }
@@ -415,7 +424,7 @@ auto bulk_or_interrupt_transfer(
                 return st;
         }
 
-        return send(endpoint, ctx, { .transfer_buffer = &urb });
+        return send(ctx, { .transfer_buffer = &urb });
 }
 
 /*
@@ -456,14 +465,14 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 _Function_class_(urb_function_t)
 auto isoch_transfer(
-        _In_ device_ctx &dev, _In_ UDECXUSBENDPOINT endpoint, _In_ endpoint_ctx &endp,
-        _In_ WDFREQUEST request, _In_ URB &urb)
+        _In_ device_ctx &dev, _In_ endpoint_ctx &endp, _In_ WDFREQUEST request, _In_ URB &urb)
 {
         NT_ASSERT(usb_endpoint_type(endp.descriptor) == UsbdPipeTypeIsochronous);
 
-        if (dev.is_isolated() && !session::is_filter_verified(dev)) {
+        if (session::is_filter_unverified(dev)) {
                 Trace(TRACE_LEVEL_ERROR, "dev %04x, port %d, isolated device missing ude_filter verification; detaching",
                                           ptr04x(get_handle(&dev)), dev.port);
+
                 device::async_detach_and_delete(get_handle(&dev), false);
                 return STATUS_ACCESS_DENIED;
         }
@@ -515,7 +524,7 @@ auto isoch_transfer(
                 cmd->number_of_packets = r.NumberOfPackets;
         }
 
-        return send(endpoint, ctx, { .transfer_buffer = &urb });
+        return send(ctx, { .transfer_buffer = &urb });
 }
 
 _IRQL_requires_same_
@@ -546,7 +555,7 @@ auto usb_submit_urb(
                 return STATUS_NOT_SUPPORTED;
         }
 
-        return handler(dev, endpoint, endp, request, urb);
+        return handler(dev, endp, request, urb);
 }
 
 /*
@@ -564,10 +573,9 @@ auto send_ep0_out(
                 return STATUS_INSUFFICIENT_RESOURCES;
         }
 
-        auto &ep0 = *get_endpoint_ctx(dev.ep0);
         const ULONG TransferFlags = USBD_DEFAULT_PIPE_TRANSFER | USBD_TRANSFER_DIRECTION_OUT;
 
-        auto st = set_cmd_submit_usbip_header(ctx->hdr, dev, ep0.descriptor, TransferFlags, 0, setup_dir::out());
+        auto st = set_cmd_submit_usbip_header(ctx->hdr, dev, EP0, TransferFlags, 0, setup_dir::out());
         if (!NT_SUCCESS(st)) {
                 return st;
         }
@@ -579,56 +587,7 @@ auto send_ep0_out(
                 NT_ASSERT(is_transfer_dir_out(r));
         }
 
-        return ::send(dev.ep0, ctx, { .log_setup = true });
-}
-
-_IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
-auto make_set_configuration(_In_ UCHAR ConfigurationValue)
-{
-        return USB_DEFAULT_PIPE_SETUP_PACKET {
-                .bmRequestType{.B = USB_DIR_OUT | USB_TYPE_STANDARD | USB_RECIP_DEVICE},
-                .bRequest = USB_REQUEST_SET_CONFIGURATION,
-                .wValue{.W = ConfigurationValue},
-        };
-}
-
-_IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
-auto make_set_interface(_In_ UCHAR InterfaceNumber, _In_ UCHAR AlternateSetting)
-{
-        return USB_DEFAULT_PIPE_SETUP_PACKET {
-                .bmRequestType{.B = USB_DIR_OUT | USB_TYPE_STANDARD | USB_RECIP_INTERFACE},
-                .bRequest = USB_REQUEST_SET_INTERFACE,
-                .wValue{.W = AlternateSetting},
-                .wIndex{.W = InterfaceNumber},
-        };
-}
-
-_IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
-auto make_clear_endpoint_stall(_In_ UCHAR EndpointAddress)
-{
-        return USB_DEFAULT_PIPE_SETUP_PACKET {
-                .bmRequestType{.B = USB_DIR_OUT | USB_TYPE_STANDARD | USB_RECIP_ENDPOINT},
-                .bRequest = USB_REQUEST_CLEAR_FEATURE,
-                .wValue{.W = USB_FEATURE_ENDPOINT_STALL},
-                .wIndex{.W = EndpointAddress},
-        };
-}
-
-_IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
-auto make_reset_port(_In_ USHORT port)
-{
-        static_assert(USB_RT_PORT == (USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_OTHER));
-
-        return USB_DEFAULT_PIPE_SETUP_PACKET {
-                .bmRequestType{.B = USB_RT_PORT},
-                .bRequest = USB_REQUEST_SET_FEATURE,
-                .wValue{.W = USB_PORT_FEAT_RESET},
-                .wIndex{.W = port},
-        };
+        return ::send(ctx, { .log_setup = true });
 }
 
 } // namespace
@@ -664,7 +623,7 @@ void usbip::device::send_cmd_unlink_and_complete(_In_ UDECXUSBDEVICE device, _In
                 TraceDbg("Unplugged, do not send unlink");
         } else if (auto ctx = wsk_context_ptr(&dev, WDFREQUEST(WDF_NO_HANDLE))) {
                 set_cmd_unlink_usbip_header(ctx->hdr, dev, req.seqnum);
-                ::send(WDF_NO_HANDLE, ctx); // ignore error
+                ::send(ctx); // ignore error
         } else {
                 Trace(TRACE_LEVEL_ERROR, "dev %04x, seqnum %u, wsk_context_ptr error", ptr04x(device), req.seqnum);
         }
@@ -679,7 +638,12 @@ NTSTATUS usbip::device::set_configuration(
 {
         TraceDbg("dev %04x, ConfigurationValue %d", ptr04x(device), ConfigurationValue);
 
-        auto r = make_set_configuration(ConfigurationValue);
+        const USB_DEFAULT_PIPE_SETUP_PACKET r {
+                .bmRequestType{.B = USB_DIR_OUT | USB_TYPE_STANDARD | USB_RECIP_DEVICE},
+                .bRequest = USB_REQUEST_SET_CONFIGURATION,
+                .wValue{.W = ConfigurationValue},
+        };
+
         return send_ep0_out(device, request, r);
 }
 
@@ -691,7 +655,13 @@ NTSTATUS usbip::device::set_interface(
 {
         TraceDbg("dev %04x, %d.%d", ptr04x(device), InterfaceNumber, AlternateSetting);
 
-        auto r = make_set_interface(InterfaceNumber, AlternateSetting);
+        const USB_DEFAULT_PIPE_SETUP_PACKET r {
+                .bmRequestType{.B = USB_DIR_OUT | USB_TYPE_STANDARD | USB_RECIP_INTERFACE},
+                .bRequest = USB_REQUEST_SET_INTERFACE,
+                .wValue{.W = AlternateSetting},
+                .wIndex{.W = InterfaceNumber},
+        };
+
         return send_ep0_out(device, request, r);
 }
 
@@ -707,7 +677,13 @@ NTSTATUS usbip::device::clear_endpoint_stall(_In_ UDECXUSBENDPOINT endpoint, _In
 
         TraceDbg("dev %04x, endp %04x, bEndpointAddress %#x", ptr04x(endp.device), ptr04x(endpoint), addr);
  
-        auto r = make_clear_endpoint_stall(addr);
+        const USB_DEFAULT_PIPE_SETUP_PACKET r {
+                .bmRequestType{.B = USB_DIR_OUT | USB_TYPE_STANDARD | USB_RECIP_ENDPOINT},
+                .bRequest = USB_REQUEST_CLEAR_FEATURE,
+                .wValue{.W = USB_FEATURE_ENDPOINT_STALL},
+                .wIndex{.W = addr},
+        };
+
         return send_ep0_out(endp.device, request, r);
 }
 
@@ -726,8 +702,15 @@ NTSTATUS usbip::device::reset_port(_In_ UDECXUSBDEVICE device, _In_opt_ WDFREQUE
         auto port = static_cast<USHORT>(dev.port); // meaningless for a server which ignores it
 
         TraceDbg("dev %04x, port %d", ptr04x(device), port);
+        static_assert(USB_RT_PORT == (USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_OTHER));
 
-        auto r = make_reset_port(port);
+        const USB_DEFAULT_PIPE_SETUP_PACKET r {
+                .bmRequestType{.B = USB_RT_PORT},
+                .bRequest = USB_REQUEST_SET_FEATURE,
+                .wValue{.W = USB_PORT_FEAT_RESET},
+                .wIndex{.W = port},
+        };
+
         return send_ep0_out(device, request, r);
 }
 
@@ -752,14 +735,14 @@ void NTAPI usbip::device::internal_control(
         }
 
         auto endpoint = get_endpoint(queue);
+        auto &endp = *get_endpoint_ctx(endpoint);
 
-        auto st = init_request_ctx(request, endpoint);
+        auto st = init_request_ctx(request, endp.device);
         if (!NT_SUCCESS(st)) {
                 UdecxUrbCompleteWithNtStatus(request, st); // low-resource fallback, cannot use the DPC without request_ctx
                 return;
         }
 
-        auto &endp = *get_endpoint_ctx(endpoint);
         auto &dev = *get_device_ctx(endp.device);
 
         if (get_flag(dev.unplugged)) [[unlikely]] {

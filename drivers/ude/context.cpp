@@ -89,7 +89,7 @@ PAGED auto alloc_device_ctx_ext(_Out_ WDFMEMORY &result, _In_ WDFOBJECT parent)
 
         if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "WdfMemoryCreate %!STATUS!", st);
-                result = {};
+                result = WDF_NO_HANDLE;
         } else {
                 *ext = {};
         }
@@ -127,7 +127,7 @@ PAGED NTSTATUS usbip::create_device_ctx_ext(
         _Inout_ WDFMEMORY &ctx_ext, _In_ WDFDEVICE vhci, _In_ const vhci::ioctl::plugin_hardware &r)
 {
         PAGED_CODE();
-        ctx_ext = {};
+        ctx_ext = WDF_NO_HANDLE;
 
         WDFMEMORY mem;
         auto st = alloc_device_ctx_ext(mem, vhci);
@@ -160,15 +160,6 @@ PAGED NTSTATUS usbip::create_device_ctx_ext(
 
         ctx_ext = mem_ptr.release<WDFMEMORY>();
         return STATUS_SUCCESS;
-}
-
-_IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
-UDECXUSBDEVICE usbip::get_device(_In_ WDFREQUEST Request)
-{
-        auto req = get_request_ctx(Request);
-        auto endp = get_endpoint_ctx(req->endpoint);
-        return endp->device;
 }
 
 _IRQL_requires_same_

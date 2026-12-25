@@ -223,7 +223,7 @@ NTSTATUS send_clear_endpoint_stall(
                 return ContinueCompletion;
         }
 
-        req->pipe_handle = r.PipeHandle;
+        req->clear_endpoint_stall.pipe_handle = r.PipeHandle;
         return send_request(fltr, vhci, lck, buf, buf_size, orig_irp);
 }
 
@@ -273,8 +273,8 @@ NTSTATUS send_select_interface(
                 return ContinueCompletion;
         }
 
-        req->interface_number = intf.InterfaceNumber;
-        req->alternate_setting = intf.AlternateSetting;
+        req->select_interface.interface_number = intf.InterfaceNumber;
+        req->select_interface.alternate_setting = intf.AlternateSetting;
         copy_pipes(req->pipes, intf);
 
         return send_request(fltr, vhci, lck, buf, buf_size, orig_irp);
@@ -330,7 +330,7 @@ NTSTATUS send_select_configuration(
         }
 
         if (cd) {
-                req->config_value = cd->bConfigurationValue;
+                req->select_configuration.config_value = cd->bConfigurationValue;
 
                 ULONG idx{};
                 auto intf = &r.Interface;

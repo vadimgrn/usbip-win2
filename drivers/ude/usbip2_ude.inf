@@ -57,7 +57,7 @@ DisplayName    = %VhciFilterDisplayName%
 ServiceType    = 1               ; SERVICE_KERNEL_DRIVER
 StartType      = 3               ; SERVICE_DEMAND_START
 ErrorControl   = 1               ; SERVICE_ERROR_NORMAL
-ServiceBinary  = %13%\usbip2_vhci_flt.sys ; Driver package isolation
+ServiceBinary  = %13%\usbip2_vhci_flt.sys
 AddReg         = usbip2_vhci_flt_Service_AddReg
 
 [usbip2_vhci_flt_Service_AddReg]
@@ -68,7 +68,7 @@ DisplayName    = %DisplayName%
 ServiceType    = 1               ; SERVICE_KERNEL_DRIVER
 StartType      = 3               ; SERVICE_DEMAND_START
 ErrorControl   = 1               ; SERVICE_ERROR_NORMAL
-ServiceBinary  = %13%\usbip2_ude.sys ; Driver package isolation
+ServiceBinary  = %13%\usbip2_ude.sys
 Dependencies   = ucx01000, udecx, tcpip
 AddReg         = ude_Device_Service_AddReg
 

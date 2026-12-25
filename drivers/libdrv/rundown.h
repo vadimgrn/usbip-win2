@@ -17,7 +17,7 @@ class rundown_guard
 public:
         _IRQL_requires_same_
         _IRQL_requires_max_(DISPATCH_LEVEL)
-        explicit rundown_guard(_Inout_ EX_RUNDOWN_REF &ref) :
+        [[nodiscard]] explicit rundown_guard(_Inout_ EX_RUNDOWN_REF &ref) :
                 m_ref(ExAcquireRundownProtection(&ref) ? &ref : nullptr) {}
 
         constexpr rundown_guard(_Inout_ EX_RUNDOWN_REF &ref, _In_ adopt_rundown_t) :

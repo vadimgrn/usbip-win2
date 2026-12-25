@@ -74,8 +74,9 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 void libdrv::sync_irp::dtor()
 {
-        if (auto ptr = static_cast<IRP*>(InterlockedExchangePointer(reinterpret_cast<PVOID*>(&m_irp), nullptr))) {
-                IoFreeIrp(ptr);
+        if (auto &irp = m_irp) {
+                IoFreeIrp(irp);
+                irp = nullptr;
         }
 }
 

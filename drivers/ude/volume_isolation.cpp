@@ -81,8 +81,9 @@ void destroy_device_isolation(_In_ WDFOBJECT object)
                 return;
         }
 
-        if (auto pdo = InterlockedExchangePointer(reinterpret_cast<PVOID*>(&iso->usb_pdo), nullptr)) {
+        if (auto &pdo = iso->usb_pdo) {
                 ObDereferenceObjectDeferDelete(pdo);
+                pdo = nullptr;
         }
 }
 
@@ -366,12 +367,13 @@ PAGED void copy_pdo_props(
         expected_id = {};
         usb_pdo.reset();
 
-        ExAcquireFastMutex(&iso.pdo_props_lock);
-        RtlCopyMemory(expected_buf, iso.pdo_instance_id, sizeof(expected_buf));
-        if (iso.usb_pdo) {
-                usb_pdo.reset(iso.usb_pdo);
+        {
+                wdm::fast_mutex lck(iso.pdo_props_lock);
+                RtlCopyMemory(expected_buf, iso.pdo_instance_id, sizeof(expected_buf));
+                if (iso.usb_pdo) {
+                        usb_pdo.reset(iso.usb_pdo);
+                }
         }
-        ExReleaseFastMutex(&iso.pdo_props_lock);
 
         expected_buf[max_device_id_len - 1] = L'\0';
         if (*expected_buf) {
@@ -744,13 +746,13 @@ PAGED wdf::ObjectRef find_volume_device(
                         continue;
                 }
 
-                auto &attr = dev.attributes();
-                if (!libdrv::is_valid(attr.caller_user_sid)) {
+                auto &caller = dev.attributes().caller;
+                if (!libdrv::is_valid(caller.user_sid)) {
                         continue;
                 }
 
                 bool port_transient = false;
-                auto res = verify_volume_on_device(vol_handle, *dev.iso, attr.caller_user_sid, attr.caller_logon_sid,
+                auto res = verify_volume_on_device(vol_handle, *dev.iso, caller.user_sid, caller.logon_sid,
                                                    harden_st, port_transient);
                 transient_error |= port_transient;
 
@@ -898,7 +900,7 @@ PAGED void handle_volume_arrival(
                 }
 
                 auto &dev = *get_device_ctx(device.get());
-                auto &attr = dev.attributes();
+                auto &caller = dev.attributes().caller;
 
                 if (match_kind != volume_match::all || !NT_SUCCESS(harden_st)) {
                         Trace(TRACE_LEVEL_ERROR,
@@ -908,7 +910,7 @@ PAGED void handle_volume_arrival(
                         return;
                 }
 
-                st = harden_handle_device_dacl(h.get(), attr.caller_user_sid, attr.caller_logon_sid);
+                st = harden_handle_device_dacl(h.get(), caller.user_sid, caller.logon_sid);
                 if (!NT_SUCCESS(st)) {
                         if (is_missing_device_status(st)) {
                                 return;
@@ -973,8 +975,8 @@ PAGED NTSTATUS find_device_by_pdo_link(
                         continue;
                 }
 
-                auto &attr = dev.attributes();
-                if (!libdrv::is_valid(attr.caller_user_sid)) {
+                auto &caller = dev.attributes().caller;
+                if (!libdrv::is_valid(caller.user_sid)) {
                         continue;
                 }
 
@@ -1032,9 +1034,9 @@ PAGED void handle_disk_or_cdrom_arrival(
                 }
 
                 auto &dev = *get_device_ctx(device.get());
-                auto &attr = dev.attributes();
+                auto &caller = dev.attributes().caller;
 
-                st = harden_disk_dacl(link, attr.caller_user_sid, attr.caller_logon_sid);
+                st = harden_disk_dacl(link, caller.user_sid, caller.logon_sid);
                 if (!NT_SUCCESS(st)) {
                         if (is_missing_device_status(st)) {
                                 return;
@@ -1081,7 +1083,7 @@ PAGED void handle_disk_or_cdrom_arrival(
                                 return;
                         }
 
-                        auto cd_st = harden_disk_dacl(nt_device, attr.caller_user_sid, attr.caller_logon_sid);
+                        auto cd_st = harden_disk_dacl(nt_device, caller.user_sid, caller.logon_sid);
                         if (!NT_SUCCESS(cd_st)) {
                                 if (is_missing_device_status(cd_st)) {
                                         return;
@@ -1244,10 +1246,10 @@ PAGED auto resolve_volume_sids(
         PAGED_CODE();
 
         auto irp = WdfRequestWdmGetIrp(request);
-        const auto &attr = dev.attributes();
+        const auto &caller = dev.attributes().caller;
 
-        user_sid = attr.caller_user_sid;
-        logon_sid = attr.caller_logon_sid; // optional
+        user_sid = caller.user_sid;
+        logon_sid = caller.logon_sid; // optional
 
         if (!libdrv::is_valid(user_sid)) {
                 if (dev.is_user_isolated()) {
@@ -1361,11 +1363,13 @@ PAGED void usbip::session::save_pdo_properties(
                 ObReferenceObject(pdo);
         }
 
-        ExAcquireFastMutex(&iso->pdo_props_lock);
-        RtlCopyMemory(iso->pdo_instance_id, inst_buf, sizeof(iso->pdo_instance_id));
-        auto old_pdo = iso->usb_pdo;
-        iso->usb_pdo = pdo;
-        ExReleaseFastMutex(&iso->pdo_props_lock);
+        DEVICE_OBJECT *old_pdo;
+        {
+                wdm::fast_mutex lck(iso->pdo_props_lock);
+                RtlCopyMemory(iso->pdo_instance_id, inst_buf, sizeof(iso->pdo_instance_id));
+                old_pdo = iso->usb_pdo;
+                iso->usb_pdo = pdo;
+        }
 
         if (old_pdo) {
                 ObDereferenceObjectDeferDelete(old_pdo);
@@ -1383,11 +1387,13 @@ PAGED void usbip::session::clear_pdo_properties(_Inout_ device_ctx &dev)
                 return;
         }
 
-        ExAcquireFastMutex(&iso->pdo_props_lock);
-        *iso->pdo_instance_id = L'\0';
-        auto old_pdo = iso->usb_pdo;
-        iso->usb_pdo = nullptr;
-        ExReleaseFastMutex(&iso->pdo_props_lock);
+        DEVICE_OBJECT *old_pdo;
+        {
+                wdm::fast_mutex lck(iso->pdo_props_lock);
+                *iso->pdo_instance_id = L'\0';
+                old_pdo = iso->usb_pdo;
+                iso->usb_pdo = nullptr;
+        }
 
         if (old_pdo) {
                 ObDereferenceObjectDeferDelete(old_pdo);
@@ -1405,9 +1411,9 @@ void usbip::session::set_filter_verified(_Inout_ device_ctx &dev)
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-bool usbip::session::is_filter_verified(_In_ const device_ctx &dev)
+bool usbip::session::is_filter_unverified(_In_ const device_ctx &dev)
 {
-        return dev.iso && get_flag(dev.iso->filter_verified);
+        return dev.is_isolated() && !(dev.iso && get_flag(dev.iso->filter_verified));
 }
 
 /*
@@ -1419,7 +1425,7 @@ bool usbip::session::is_filter_verified(_In_ const device_ctx &dev)
  * 2. Hardens the raw volume (\Device\HarddiskVolumeN) and its underlying disk
  *    device stack (GUID_DEVINTERFACE_DISK / \Device\HarddiskN\DR0) DACLs without
  *    modifying persistent on-disk filesystem ACLs.
- * 3. Falls back to the IOCTL caller's token when caller_user_sid/caller_logon_sid
+ * 3. Falls back to the IOCTL caller's token when caller.user_sid/caller.logon_sid
  *    were not captured at attach time (e.g. persistent devices).
  */
 _IRQL_requires_same_
@@ -1608,8 +1614,9 @@ PAGED void usbip::session::unregister_volume_notification(_In_ WDFDEVICE vhci)
 
         bool any{};
         for (auto slot: slots) {
-                if (auto h = InterlockedExchangePointer(slot, nullptr)) {
-                        NT_VERIFY(NT_SUCCESS(IoUnregisterPlugPlayNotificationEx(h)));
+                if (auto &s = *slot) {
+                        NT_VERIFY(NT_SUCCESS(IoUnregisterPlugPlayNotificationEx(s)));
+                        s = nullptr;
                         any = true;
                 }
         }
