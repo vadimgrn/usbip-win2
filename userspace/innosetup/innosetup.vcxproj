@@ -143,6 +143,19 @@
     <MakeDir Directories="$(IntDir)" Condition="!Exists('$(IntDir)')" />
     <Touch Files="$(InstallerStamp)" AlwaysCreate="true" />
   </Target>
+  <!--
+    LIB is set from LibraryPath and read by the C# compiler of RoslynCodeTaskFactory.
+    Drop nonexistent directories (e.g. NETFXSDK\4.8\lib\um\arm64) to avoid warning CS1668.
+  -->
+  <Target Name="RemoveMissingLibraryPaths" BeforeTargets="SetBuildDefaultEnvironmentVariables">
+    <ItemGroup>
+      <_LibraryPathDir Include="$(LibraryPath)" />
+      <_ExistingLibraryPathDir Include="@(_LibraryPathDir)" Condition="Exists('%(Identity)')" />
+    </ItemGroup>
+    <PropertyGroup>
+      <LibraryPath>@(_ExistingLibraryPathDir)</LibraryPath>
+    </PropertyGroup>
+  </Target>
   <UsingTask TaskName="PackSymbolsTask"
              TaskFactory="RoslynCodeTaskFactory"
              AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
