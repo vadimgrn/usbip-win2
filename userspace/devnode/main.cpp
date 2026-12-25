@@ -15,11 +15,19 @@
 #include <libusbip/src/file_ver.h>
 
 #include <CLI11/CLI11.hpp>
+#include <algorithm>
+#include <cassert>
+#include <cstdlib>
 #include <filesystem>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <print>
+#include <sstream>
+#include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 #include <initguid.h>
 #include <devpkey.h>
@@ -39,7 +47,7 @@ class scope_exit
 {
 public:
         explicit scope_exit(F f) : m_f(std::move(f)) {}
-        ~scope_exit() { if (m_active) m_f(); }
+        ~scope_exit() noexcept { if (m_active) m_f(); }
         void release() noexcept { m_active = false; }
 
         scope_exit(const scope_exit&) = delete;
@@ -70,7 +78,7 @@ struct remove_stats
 };
 
 template <typename F>
-auto pack(F &&cmd) 
+auto pack(F &&cmd)
 {
         return [cmd = std::forward<F>(cmd)] {
                 if (!cmd()) {
@@ -102,8 +110,13 @@ auto get_version()
         return wchar_to_utf8_or(ver);
 }
 
+std::string non_empty_validator(const std::string &s)
+{
+        return s.empty() ? "Value must not be empty" : std::string{};
+}
+
 /*
- * @return REG_MULTI_SZ 
+ * @return REG_MULTI_SZ
  */
 auto make_hwid(_In_ std::wstring_view hwid)
 {
@@ -135,7 +148,7 @@ std::optional<device_class> get_class_info(_In_ PCWSTR infname)
         return std::nullopt;
 }
 
-void remind_reboot() noexcept
+void remind_reboot()
 {
         std::println("Reboot is required to finish setup.");
 }
@@ -143,8 +156,7 @@ void remind_reboot() noexcept
 template <typename Visitor>
 DWORD enum_device_info(_In_ HDEVINFO di, Visitor &&func)
 {
-        SP_DEVINFO_DATA dd{};
-        dd.cbSize = sizeof(dd);
+        SP_DEVINFO_DATA dd{ .cbSize = sizeof(dd) };
 
         for (DWORD i = 0; ; ++i) {
                 if (SetupDiEnumDeviceInfo(di, i, &dd)) {
@@ -160,12 +172,13 @@ DWORD enum_device_info(_In_ HDEVINFO di, Visitor &&func)
 }
 
 DWORD get_device_property(
-        _In_ HDEVINFO di, _In_ SP_DEVINFO_DATA &dd, 
+        _In_ HDEVINFO di, _In_ SP_DEVINFO_DATA &dd,
         _In_ const DEVPROPKEY &key,
         _Out_ DEVPROPTYPE &type,
         _Inout_ std::vector<BYTE> &prop)
 {
         constexpr int max_attempts = 3;
+        type = DEVPROP_TYPE_EMPTY;
 
         for (int attempt = 0; attempt < max_attempts; ++attempt) {
                 if (DWORD actual{}; // bytes
@@ -216,7 +229,9 @@ std::optional<std::wstring> get_device_instance_id(_In_ HDEVINFO di, _In_ SP_DEV
                 return std::nullopt;
         }
 
-        assert(type == DEVPROP_TYPE_STRING);
+        if (type != DEVPROP_TYPE_STRING || buf.size() < sizeof(wchar_t)) {
+                return std::nullopt;
+        }
         auto str = reinterpret_cast<const wchar_t*>(buf.data());
 
         if (size_t cb; SUCCEEDED(StringCbLength(str, buf.size(), &cb))) {
@@ -244,8 +259,7 @@ auto install_devnode_and_driver(_In_ const devnode_install_args &r)
                 return false;
         }
 
-        SP_DEVINFO_DATA dev_data{};
-        dev_data.cbSize = sizeof(dev_data);
+        SP_DEVINFO_DATA dev_data{ .cbSize = sizeof(dev_data) };
 
         if (!SetupDiCreateDeviceInfo(dev_list.get(), cls->name.c_str(), &cls->guid, nullptr, 0, DICD_GENERATE_ID, &dev_data)) {
                 errmsg("SetupDiCreateDeviceInfo");
@@ -255,7 +269,7 @@ auto install_devnode_and_driver(_In_ const devnode_install_args &r)
         auto id = make_hwid(r.hwid);
         auto id_sz = static_cast<DWORD>(id.size() * sizeof(wchar_t));
 
-        if (!SetupDiSetDeviceRegistryProperty(dev_list.get(), &dev_data, SPDRP_HARDWAREID, 
+        if (!SetupDiSetDeviceRegistryProperty(dev_list.get(), &dev_data, SPDRP_HARDWAREID,
                                               reinterpret_cast<const BYTE*>(id.data()), id_sz)) {
                 errmsg("SetupDiSetDeviceRegistryProperty");
                 return false;
@@ -266,12 +280,17 @@ auto install_devnode_and_driver(_In_ const devnode_install_args &r)
                 return false;
         }
 
-        scope_exit rollback([dev_list = dev_list.get(), &dev_data] {
-                SetupDiCallClassInstaller(DIF_REMOVE, dev_list, &dev_data);
-        });
+        auto undo_register = [dev_list = dev_list.get(), &dev_data] noexcept {
+                if (!SetupDiCallClassInstaller(DIF_REMOVE, dev_list, &dev_data)) {
+                        auto err = GetLastError();
+                        try {
+                                errmsg("SetupDiCallClassInstaller", L"DIF_REMOVE", err);
+                        } catch (...) {}
+                }
+        };
+        scope_exit rollback(undo_register);
 
-        SP_DEVINSTALL_PARAMS params{};
-        params.cbSize = sizeof(params);
+        SP_DEVINSTALL_PARAMS params{ .cbSize = sizeof(params) };
 
         bool reboot{};
         if (SetupDiGetDeviceInstallParams(dev_list.get(), &dev_data, &params)) {
@@ -281,8 +300,7 @@ auto install_devnode_and_driver(_In_ const devnode_install_args &r)
         // the same as "pnputil /add-driver usbip2_ude.inf /install"
 
         BOOL RebootRequired{};
-        bool ok = UpdateDriverForPlugAndPlayDevices(nullptr, r.hwid.c_str(), r.infpath.c_str(), INSTALLFLAG_FORCE, &RebootRequired);
-        if (!ok) {
+        if (!UpdateDriverForPlugAndPlayDevices(nullptr, r.hwid.c_str(), r.infpath.c_str(), INSTALLFLAG_FORCE, &RebootRequired)) {
                 errmsg("UpdateDriverForPlugAndPlayDevices");
                 return false;
         }
@@ -335,7 +353,7 @@ auto uninstall_device(
  * pnputil /remove-device /deviceid <HWID>
  * a) /remove-device is available since Windows 10 version 2004
  * b) /deviceid flag is available since Windows 11 version 21H2
- * 
+ *
  * DIGCF_ALLCLASSES is used to find devices without a driver (Class = Unknown or Class = NoDriver).
  *
  * @see devcon, cmd/cmd_remove
@@ -353,12 +371,13 @@ auto remove_devnode(_In_ const devnode_remove_args &r)
 
         remove_stats stats;
         bool reboot{};
-        auto f = [&r, &stats, &reboot] (auto di, auto &dd) { return uninstall_device(di, dd, r, stats, reboot); };
+        auto f = [&r, &stats, &reboot] (auto hdi, auto &dd) { return uninstall_device(hdi, dd, r, stats, reboot); };
 
-        if (auto err = enum_device_info(di.get(), f)) {
+        auto err = enum_device_info(di.get(), f);
+        if (err) {
                 errmsg("SetupDiEnumDeviceInfo", L"", err);
         }
-                
+
         if (reboot) {
                 remind_reboot();
         }
@@ -369,7 +388,7 @@ auto remove_devnode(_In_ const devnode_remove_args &r)
                 std::println("{} device(s) were removed.", stats.removed);
         }
 
-        return r.dry_run ? (stats.matched > 0) : (stats.matched > 0 && stats.removed == stats.matched);
+        return !err && (r.dry_run ? (stats.matched > 0) : (stats.matched > 0 && stats.removed == stats.matched));
 }
 
 void add_devnode_install_cmd(_In_ CLI::App &app)
@@ -381,7 +400,9 @@ void add_devnode_install_cmd(_In_ CLI::App &app)
                 ->check(CLI::ExistingFile)
                 ->required();
 
-        cmd->add_option("hwid", r->hwid, "Hardware Id of the device")->required();
+        cmd->add_option("hwid", r->hwid, "Hardware Id of the device")
+                ->check(non_empty_validator)
+                ->required();
 
         auto f = [r]
         {
@@ -396,7 +417,9 @@ void add_devnode_remove_cmd(_In_ CLI::App &app)
         auto r = std::make_shared<devnode_remove_args>();
         auto cmd = app.add_subcommand("remove", "Uninstall a device and remove its device nodes");
 
-        cmd->add_option("hwid", r->hwid, "Hardware Id of the device")->required();
+        cmd->add_option("hwid", r->hwid, "Hardware Id of the device")
+                ->check(non_empty_validator)
+                ->required();
         cmd->add_option("enumerator", r->enumerator, "An identifier of a Plug and Play enumerator");
 
         cmd->add_flag("-n,--dry-run", r->dry_run,
@@ -406,23 +429,47 @@ void add_devnode_remove_cmd(_In_ CLI::App &app)
         cmd->callback(pack(std::move(f)));
 }
 
+int run(_In_ int argc, _Inout_ wchar_t* argv[])
+{
+        CLI::App app("usbip2 drivers installation utility");
+
+        app.set_version_flag("-V,--version", get_version);
+
+        add_devnode_install_cmd(app);
+        add_devnode_remove_cmd(app);
+
+        app.require_subcommand(1);
+
+        try {
+                app.parse(argc, argv);
+        } catch (const CLI::ParseError &e) {
+                std::ostringstream out;
+                std::ostringstream err;
+                auto rc = app.exit(e, out, err);
+
+                if (auto s = out.view(); !s.empty()) {
+                        std::print(stdout, "{}", s);
+                }
+                if (auto s = err.view(); !s.empty()) {
+                        std::print(stderr, "{}", s);
+                }
+                return rc;
+        }
+
+        return EXIT_SUCCESS;
+}
+
 } // namespace
 
 
 int wmain(_In_ int argc, _Inout_ wchar_t* argv[])
 {
         try {
-                CLI::App app("usbip2 drivers installation utility");
-                
-                app.set_version_flag("-V,--version", get_version());
-
-                add_devnode_install_cmd(app);
-                add_devnode_remove_cmd(app);
-
-                app.require_subcommand(1);
-                CLI11_PARSE(app, argc, argv);
-        } catch (std::exception &e) {
-                std::println(stderr, "exception: {}", e.what());
+                return run(argc, argv);
+        } catch (const std::exception &e) {
+                try {
+                        std::println(stderr, "exception: {}", e.what());
+                } catch (...) {}
                 return EXIT_FAILURE;
         }
 }
