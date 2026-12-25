@@ -36,22 +36,29 @@ _IRQL_requires_same_
 PAGED auto init(_Inout_ filter_ext &f, _In_opt_ filter_ext *parent)
 {
         PAGED_CODE();
-        IoInitializeRemoveLock(&f.remove_lock, unique_ptr::pooltag, 0, 0);
 
-        if (parent) {
-                auto st = IoAcquireRemoveLock(&parent->remove_lock, f.self);
-                if (!NT_SUCCESS(st)) {
-                        Trace(TRACE_LEVEL_ERROR, "IoAcquireRemoveLock %!STATUS!", st);
-                        return st;
-                }
-                f.parent = parent;
-                ExInitializeFastMutex(&f.device.iso_lock);
-                InitializeListHead(&f.device.hub_entry);
-                f.device.iso.mode = isolation_invalid;
-        } else {
-                ExInitializeFastMutex(&f.hub.children_lock);
-                InitializeListHead(&f.hub.children);
+        IoInitializeRemoveLock(&f.remove_lock, unique_ptr::pooltag, 0, 0);
+        ExInitializeFastMutex(&f.children_lock);
+        InitializeListHead(&f.children);
+
+        if (!parent) {
+                return STATUS_SUCCESS;
         }
+
+        auto st = IoAcquireRemoveLock(&parent->remove_lock, f.self);
+        if (!NT_SUCCESS(st)) {
+                Trace(TRACE_LEVEL_ERROR, "IoAcquireRemoveLock %!STATUS!", st);
+                return st;
+        }
+
+        f.parent = parent;
+        auto &d = f.device;
+
+        ExInitializeFastMutex(&d.iso_lock);
+        InitializeListHead(&d.sibling_entry);
+
+        d.iso.mode = isolation_invalid;
+        d.bus_present = 1;
 
         return STATUS_SUCCESS;
 }
@@ -64,14 +71,17 @@ _IRQL_requires_same_
 PAGED void do_destroy(_Inout_ filter_ext &f)
 {
         PAGED_CODE();
+
         destroy_relations(f.previous);
+        NT_ASSERT(IsListEmpty(&f.children));
 
         if (!f.is_hub()) {
-                if (f.is_device() && !IsListEmpty(&f.device.hub_entry)) {
-                        auto &hub = f.parent->hub;
-                        wdm::fast_mutex lck(hub.children_lock);
-                        RemoveEntryList(&f.device.hub_entry);
-                        InitializeListHead(&f.device.hub_entry);
+                {
+                        wdm::fast_mutex lck(f.parent->children_lock);
+                        if (auto e = &f.device.sibling_entry; !IsListEmpty(e)) {
+                                RemoveEntryList(e);
+                                InitializeListHead(e);
+                        }
                 }
                 IoReleaseRemoveLock(&f.parent->remove_lock, f.self);
         } else if (auto &obj = f.hub.vhci) {
@@ -137,8 +147,8 @@ PAGED auto get_device_property_string(
         str = {};
         *buf = L'\0';
 
-        ULONG req_sz;
-        DEVPROPTYPE type;
+        ULONG req_sz{};
+        DEVPROPTYPE type{};
         auto st = IoGetDevicePropertyData(pdo, &key, LOCALE_NEUTRAL, 0,
                         (cch - 1)*sizeof(*buf), buf, &req_sz, &type);
 
@@ -146,8 +156,12 @@ PAGED auto get_device_property_string(
                 return st;
         }
 
-        NT_ASSERT(type == DEVPROP_TYPE_STRING);
-        buf[cch - 1] = L'\0';
+        if (type != DEVPROP_TYPE_STRING || (req_sz % sizeof(*buf))) {
+                return STATUS_OBJECT_TYPE_MISMATCH;
+        }
+
+        auto written_cch = req_sz/sizeof(*buf);
+        buf[min(written_cch, cch - 1)] = L'\0';
 
         return RtlUnicodeStringInit(&str, buf);
 }
@@ -155,31 +169,60 @@ PAGED auto get_device_property_string(
 /*
  * IoGetDeviceObjectPointer adds a reference to the FILE_OBJECT.
  * We take an extra reference on DEVICE_OBJECT and immediately dereference
- * the FILE_OBJECT. ObDereferenceObject on vhci must be called on destroy.
+ * the FILE_OBJECT. ObDereferenceObject on the returned device must be called
+ * when no longer needed.
  * @see do_destroy
  */
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED DEVICE_OBJECT* open_matching_vhci(
+        _In_ UNICODE_STRING &link, _In_ const UNICODE_STRING &expected_parent)
+{
+        PAGED_CODE();
+
+        FILE_OBJECT *file;
+        DEVICE_OBJECT *dev;
+        auto st = IoGetDeviceObjectPointer(&link, FILE_READ_DATA, &file, &dev);
+        if (!NT_SUCCESS(st)) {
+                Trace(TRACE_LEVEL_WARNING, "IoGetDeviceObjectPointer('%!USTR!') %!STATUS!", &link, st);
+                return nullptr;
+        }
+        wdm::object_reference file_ref(file, false);
+
+        wdm::object_reference vhci_pdo(IoGetDeviceAttachmentBaseRef(dev), false);
+
+        wchar_t inst_buf[max_device_id_len];
+        UNICODE_STRING inst_id;
+        st = get_device_property_string(vhci_pdo.get<DEVICE_OBJECT>(), DEVPKEY_Device_InstanceId,
+                                        inst_buf, ARRAYSIZE(inst_buf), inst_id);
+
+        if (NT_SUCCESS(st) && RtlEqualUnicodeString(&inst_id, &expected_parent, true)) {
+                ObReferenceObject(dev); // keep dev alive after file_ref drops its FILE_OBJECT reference
+                return dev;
+        }
+
+        return nullptr;
+}
+
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED auto get_vhci_device(_Inout_ filter_ext &fltr, _Out_ DEVICE_OBJECT* &vhci)
 {
         PAGED_CODE();
-
         NT_ASSERT(fltr.is_hub());
-        auto &hub = fltr.hub;
 
-        auto target = reinterpret_cast<PVOID*>(&hub.vhci);
-
-        if (auto d = static_cast<DEVICE_OBJECT*>(InterlockedCompareExchangePointer(target, nullptr, nullptr))) {
+        if (auto d = get_hub_vhci(fltr)) {
                 vhci = d;
                 return STATUS_SUCCESS;
         }
 
         vhci = nullptr;
 
-        wchar_t parent_buf[max_device_id_len]{};
+        wchar_t parent_buf[max_device_id_len];
         UNICODE_STRING expected_parent;
         auto st = get_device_property_string(fltr.pdo, DEVPKEY_Device_Parent,
                                              parent_buf, ARRAYSIZE(parent_buf), expected_parent);
+
         if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "IoGetDevicePropertyData(Device_Parent) %!STATUS!", st);
                 return st;
@@ -200,34 +243,19 @@ PAGED auto get_vhci_device(_Inout_ filter_ext &fltr, _Out_ DEVICE_OBJECT* &vhci)
                 }
                 p += length_cch(link) + 1;
 
-                FILE_OBJECT *file;
-                DEVICE_OBJECT *dev;
-                st = IoGetDeviceObjectPointer(&link, FILE_READ_DATA, &file, &dev);
-                if (!NT_SUCCESS(st)) {
-                        Trace(TRACE_LEVEL_WARNING, "IoGetDeviceObjectPointer('%!USTR!') %!STATUS!", &link, st);
-                        continue;
-                }
-                wdm::object_reference file_ref(file, false);
-
-                wdm::object_reference vhci_pdo(IoGetDeviceAttachmentBaseRef(dev), false);
-
-                wchar_t inst_buf[max_device_id_len]{};
-                UNICODE_STRING inst_id;
-                st = get_device_property_string(vhci_pdo.get<DEVICE_OBJECT>(), DEVPKEY_Device_InstanceId,
-                                                inst_buf, ARRAYSIZE(inst_buf), inst_id);
-
-                if (!(NT_SUCCESS(st) && RtlEqualUnicodeString(&inst_id, &expected_parent, true))) {
+                auto dev = open_matching_vhci(link, expected_parent);
+                if (!dev) {
                         continue;
                 }
 
-                if (ObReferenceObject(dev);
-                    auto prev = static_cast<DEVICE_OBJECT*>(InterlockedCompareExchangePointer(target, dev, nullptr))) {
+                auto target = reinterpret_cast<PVOID*>(&fltr.hub.vhci);
+                if (auto prev = static_cast<DEVICE_OBJECT*>(InterlockedCompareExchangePointer(target, dev, nullptr))) {
                         ObDereferenceObject(dev);
                         dev = prev;
                 }
 
                 vhci = dev;
-                return STATUS_SUCCESS; // file_ref drops file ref after hub.vhci owns a reference to dev
+                return STATUS_SUCCESS;
         }
 
         return STATUS_NOT_FOUND;
@@ -242,24 +270,30 @@ PAGED DEVICE_RELATIONS* usbip::clone_relations(_In_ const DEVICE_RELATIONS &src)
 {
         PAGED_CODE();
 
-        constexpr auto max_extra = (MAXULONG - sizeof(DEVICE_RELATIONS)) / sizeof(PDEVICE_OBJECT);
-        if (src.Count > 1 && (src.Count - 1) > max_extra) {
+        if (constexpr auto max_extra = (MAXULONG - sizeof(src))/sizeof(*src.Objects);
+            src.Count > 1 && (src.Count - 1) > max_extra) {
                 Trace(TRACE_LEVEL_ERROR, "Relations count overflow: %lu", src.Count);
                 return nullptr;
         }
 
         auto sz = sizeof_anysize_struct(DEVICE_RELATIONS, Objects, src.Count);
+
         unique_ptr ptr(uninitialized, PagedPool, sz);
+        if (!ptr) {
+                Trace(TRACE_LEVEL_ERROR, "Can't allocate %Iu bytes", sz);
+                return nullptr;
+        }
+        auto dst = ptr.get<DEVICE_RELATIONS>();
 
-        if (ptr) {
-                RtlCopyMemory(ptr.get(), &src, sz);
-
+        if (src.Count) {
+                static_assert(sizeof(src) == offset_plus_size(DEVICE_RELATIONS, Objects));
+                RtlCopyMemory(dst, &src, sz);
                 for (ULONG i = 0; i < src.Count; ++i) {
                         NT_ASSERT(src.Objects[i]);
                         ObReferenceObject(src.Objects[i]);
                 }
         } else {
-                Trace(TRACE_LEVEL_ERROR, "Can't allocate %Iu bytes", sz);
+                *dst = {};
         }
 
         return ptr.release<DEVICE_RELATIONS>();
@@ -277,8 +311,8 @@ PAGED DEVICE_RELATIONS* usbip::clone_relations_retry(
         }
 
         for (ULONG i = 1; ; ++i) {
-                if (auto ptr = clone_relations(src)) {
-                        return ptr;
+                if (auto r = clone_relations(src)) {
+                        return r;
                 }
 
                 if (i >= max_attempts) {
@@ -405,6 +439,11 @@ PAGED NTSTATUS usbip::query_port_isolation(
                 *device_id = 0;
         }
 
+        if (!(port > 0 && port <= MAX_HUB_PORTS)) {
+                Trace(TRACE_LEVEL_ERROR, "invalid port %d", port);
+                return STATUS_INVALID_PARAMETER;
+        }
+
         DEVICE_OBJECT *vhci;
         auto st = get_vhci_device(hub, vhci);
         if (!NT_SUCCESS(st)) {
@@ -451,7 +490,7 @@ PAGED NTSTATUS usbip::register_hub_filter(_Inout_ filter_ext &hub, _In_ bool att
                 return st;
         }
 
-        vhci::ioctl::get_port_isolation req { .port = 0, .pdo = attach ? hub.pdo : nullptr };
+        vhci::ioctl::get_port_isolation req{ .pdo = attach ? hub.pdo : nullptr };
         req.size = sizeof(req);
 
         st = device_io_control(vhci, vhci::ioctl::INTERNAL_GET_PORT_ISOLATION,
@@ -481,11 +520,12 @@ PAGED bool usbip::get_hub_port_isolation(
                 return false;
         }
 
-        wdm::fast_mutex lck(hub.hub.children_lock);
+        wdm::fast_mutex lck(hub.children_lock);
 
-        for (auto e = hub.hub.children.Flink; e != &hub.hub.children; e = e->Flink) {
-                auto child = CONTAINING_RECORD(e, filter_ext, device.hub_entry);
-                ULONG child_port{};
+        for (auto e = hub.children.Flink; e != &hub.children; e = e->Flink) {
+                auto child = CONTAINING_RECORD(e, filter_ext, device.sibling_entry);
+
+                ULONG child_port;
                 vhci::isolation_data child_iso;
                 get_device_isolation(*child, child_port, child_iso);
 
@@ -604,10 +644,9 @@ PAGED NTSTATUS usbip::do_add_device(
         Trace(TRACE_LEVEL_INFORMATION, "FiDO %04x, pdo %04x (DeviceType %#lx), target %04x (DeviceType %#lx)",
                 ptr04x(fido), ptr04x(pdo), pdo->DeviceType, ptr04x(target), target->DeviceType);
 
-        if (fltr->is_device()) {
-                auto &hub = fltr->parent->hub;
-                wdm::fast_mutex lck(hub.children_lock);
-                InsertTailList(&hub.children, &fltr->device.hub_entry);
+        if (!fltr->is_hub()) {
+                wdm::fast_mutex lck(fltr->parent->children_lock);
+                InsertTailList(&fltr->parent->children, &fltr->device.sibling_entry);
         }
 
         if (out_fltr) {

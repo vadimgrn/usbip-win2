@@ -18,6 +18,7 @@
 #include <libdrv/ioctl.h>
 #include <libdrv/security.h>
 #include <libdrv/strconv.h>
+#include <libdrv/wdm_cpp.h>
 
 #include <usbbusif.h>
 #include <wdmguid.h>
@@ -40,7 +41,7 @@ namespace
 using QueryInterface = decltype(_IO_STACK_LOCATION::Parameters.QueryInterface);
 
 _IRQL_requires_same_
-_IRQL_requires_(PASSIVE_LEVEL)
+_IRQL_requires_max_(APC_LEVEL)
 PAGED auto contains(_In_ const DEVICE_RELATIONS &r, _In_ const DEVICE_OBJECT *obj)
 {
         PAGED_CODE();
@@ -202,6 +203,19 @@ PAGED void query_bus_relations(_Inout_ filter_ext &fltr, _Inout_ DEVICE_RELATION
         }
 }
 
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED void update_children_bus_presence(_Inout_ filter_ext &fltr, _In_opt_ const DEVICE_RELATIONS *r)
+{
+        PAGED_CODE();
+        wdm::fast_mutex lck(fltr.children_lock);
+
+        for (auto e = fltr.children.Flink; e != &fltr.children; e = e->Flink) {
+                auto child = CONTAINING_RECORD(e, filter_ext, device.sibling_entry);
+                set_bus_present(*child, r && contains(*r, child->pdo));
+        }
+}
+
 /*
  * After forwarding IRP_MN_QUERY_DEVICE_RELATIONS(BusRelations), inspect the reported
  * child PDOs and attach FiDOs to all new filterable children across the root hub (is_hub()),
@@ -217,10 +231,14 @@ PAGED auto query_bus_relations(_Inout_ filter_ext &fltr, _In_ IRP *irp)
 
         if (!NT_SUCCESS(st)) {
                 //
-        } else if (auto r = reinterpret_cast<DEVICE_RELATIONS*>(irp->IoStatus.Information)) {
-                query_bus_relations(fltr, *r);
         } else {
-                destroy_relations(fltr.previous);
+                auto r = reinterpret_cast<DEVICE_RELATIONS*>(irp->IoStatus.Information);
+                update_children_bus_presence(fltr, r);
+                if (r) {
+                        query_bus_relations(fltr, *r);
+                } else {
+                        destroy_relations(fltr.previous);
+                }
         }
 
         CompleteRequest(irp);
@@ -250,22 +268,64 @@ PAGED auto clear_session_id(_In_ DEVICE_OBJECT *pdo, _In_ ULONG port)
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED auto remove_device(_Inout_ filter_ext &fltr, _In_ IRP *irp, _In_ remove_lock_guard &lock)
+PAGED bool is_hard_remove(_In_ const filter_ext &fltr)
 {
         PAGED_CODE();
-        Trace(TRACE_LEVEL_INFORMATION, "%04x", ptr04x(fltr.self));
 
-        lock.release_and_wait(); // all in-flight filter IRPs have completed after this
+        if (fltr.is_hub() || !is_bus_present(fltr) || is_surprise_removed(fltr)) {
+                return true;
+        }
 
-        if (fltr.is_hub()) {
-                register_hub_filter(fltr, false);
-        } else {
+        for (auto p = fltr.parent; p; p = p->parent) {
+                if (is_removing(*p) || !(p->is_hub() || is_bus_present(*p))) {
+                        return true;
+                }
+        }
+
+        return false;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED auto remove_device(_Inout_ filter_ext &fltr, _In_ IRP *irp, _Inout_ remove_lock_guard &lock)
+{
+        PAGED_CODE();
+        auto hard = is_hard_remove(fltr);
+        Trace(TRACE_LEVEL_INFORMATION, "%04x, hard %!bool!", ptr04x(fltr.self), hard);
+
+        if (!hard) {
+                NT_ASSERT(!fltr.is_hub());
+                set_removing(fltr, false);
+
                 ULONG port{};
                 vhci::isolation_data iso;
                 get_device_isolation(fltr, port, iso);
                 if (iso.mode == vhci::isolation::session) {
                         clear_session_id(fltr.pdo, port);
                 }
+
+                fltr.self->Characteristics |= FILE_DEVICE_SECURE_OPEN;
+                if (fltr.is_device()) {
+                        set_device_id(fltr, 0);
+                }
+                set_device_isolation(fltr, 0, { .mode = isolation_invalid });
+                destroy_relations(fltr.previous);
+
+                irp->IoStatus.Status = STATUS_SUCCESS;
+                return ForwardIrp(fltr, irp);
+        }
+
+        lock.release_and_wait(); // all in-flight filter IRPs have completed after this
+
+        if (!fltr.is_hub()) {
+                ULONG port{};
+                vhci::isolation_data iso;
+                get_device_isolation(fltr, port, iso);
+                if (iso.mode == vhci::isolation::session) {
+                        clear_session_id(fltr.pdo, port);
+                }
+        } else if (get_hub_vhci(fltr)) {
+                register_hub_filter(fltr, false);
         }
 
         irp->IoStatus.Status = STATUS_SUCCESS;
@@ -360,7 +420,7 @@ PAGED auto query_interface(_Inout_ filter_ext &fltr, _In_ IRP *irp, _In_ const Q
                                  ptr04x(fltr.self), qi.Size, qi.Version, qi.Interface->Size, qi.Interface->Version);
                 }
 
-                usbip::query_interface(*qi.Interface, qi.Size);
+                usbip::query_interface(fltr, *qi.Interface, qi.Size);
         } else {
                 log_query_interface(fltr, qi, st);
         }
@@ -375,8 +435,8 @@ PAGED auto get_port_number(_In_ DEVICE_OBJECT *pdo, _Out_ ULONG &port)
         PAGED_CODE();
         port = 0;
 
-        ULONG req_sz;
-        DEVPROPTYPE type;
+        ULONG req_sz{};
+        DEVPROPTYPE type{};
         auto st = IoGetDevicePropertyData(pdo, &DEVPKEY_Device_Address,
                         LOCALE_NEUTRAL, 0, sizeof(port), &port, &req_sz, &type);
 
@@ -385,11 +445,13 @@ PAGED auto get_port_number(_In_ DEVICE_OBJECT *pdo, _Out_ ULONG &port)
                 return st;
         }
 
-        NT_ASSERT(req_sz == sizeof(port));
-        NT_ASSERT(type == DEVPROP_TYPE_UINT32);
+        if (!(type == DEVPROP_TYPE_UINT32 && req_sz == sizeof(port))) {
+                Trace(TRACE_LEVEL_ERROR, "IoGetDevicePropertyData(Device_Address) unexpected type %#lx, size %lu", type, req_sz);
+                return STATUS_OBJECT_TYPE_MISMATCH;
+        }
 
-        if (!port) {
-                Trace(TRACE_LEVEL_ERROR, "IoGetDevicePropertyData(Device_Address) port 0");
+        if (!(port && port <= MAX_HUB_PORTS)) {
+                Trace(TRACE_LEVEL_ERROR, "IoGetDevicePropertyData(Device_Address) invalid port %lu", port);
                 return STATUS_DEVICE_CONFIGURATION_ERROR;
         }
 
@@ -523,6 +585,21 @@ PAGED bool is_hid_system_input_id(_In_ const UNICODE_STRING &id)
 }
 
 _IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+constexpr bool is_valid_string_list_size(_In_ ULONG bytes, _In_ ULONG max_bytes)
+{
+        return bytes >= sizeof(wchar_t) && bytes <= max_bytes && !(bytes % sizeof(wchar_t));
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+constexpr bool is_valid_string_list_probe(_In_ NTSTATUS st, _In_ ULONG req_sz)
+{
+        enum { max_bytes = 64*1024 }; // defensive cap on PagedPool allocation for REG_MULTI_SZ property
+        return st == STATUS_BUFFER_TOO_SMALL && is_valid_string_list_size(req_sz, max_bytes);
+}
+
+_IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED bool check_hid_id_list(_In_ DEVICE_OBJECT *pdo, _In_ const DEVPROPKEY &key, _Out_ bool &query_failed)
 {
@@ -536,19 +613,21 @@ PAGED bool check_hid_id_list(_In_ DEVICE_OBJECT *pdo, _In_ const DEVPROPKEY &key
                 return false;
         }
 
-        if (st != STATUS_BUFFER_TOO_SMALL || req_sz < sizeof(wchar_t) || req_sz > 64*1024) {
+        if (!is_valid_string_list_probe(st, req_sz)) {
                 query_failed = true;
                 return false;
         }
 
-        unique_ptr buf(PagedPool, req_sz + sizeof(wchar_t));
+        auto buf_sz = req_sz;
+        unique_ptr buf(PagedPool, buf_sz + sizeof(wchar_t));
         if (!buf) {
                 query_failed = true;
                 return false;
         }
 
-        st = IoGetDevicePropertyData(pdo, &key, LOCALE_NEUTRAL, 0, req_sz, buf.get(), &req_sz, &prop_type);
-        if (!(NT_SUCCESS(st) && prop_type == DEVPROP_TYPE_STRING_LIST)) {
+        st = IoGetDevicePropertyData(pdo, &key, LOCALE_NEUTRAL, 0, buf_sz, buf.get(), &req_sz, &prop_type);
+
+        if (!(NT_SUCCESS(st) && prop_type == DEVPROP_TYPE_STRING_LIST && is_valid_string_list_size(req_sz, buf_sz))) {
                 query_failed = true;
                 return false;
         }
@@ -560,14 +639,15 @@ PAGED bool check_hid_id_list(_In_ DEVICE_OBJECT *pdo, _In_ const DEVPROPKEY &key
                 UNICODE_STRING cur;
                 st = RtlUnicodeStringInit(&cur, p);
                 if (!NT_SUCCESS(st)) {
-                        break;
+                        query_failed = true;
+                        return false;
                 }
 
                 if (is_hid_system_input_id(cur)) {
                         return true;
                 }
 
-                p += cur.Length/sizeof(wchar_t) + 1;
+                p += length_cch(cur) + 1;
         }
 
         return false;
@@ -592,6 +672,40 @@ PAGED bool is_hid_system_input_pdo(_In_ DEVICE_OBJECT *pdo, _Out_ bool &query_fa
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
+PAGED auto apply_user_isolation(
+        _Inout_ filter_ext &fltr, _In_ ULONG port, _In_ const vhci::isolation_data &iso)
+{
+        PAGED_CODE();
+        NT_ASSERT(iso.mode == vhci::isolation::user);
+
+        fltr.self->Characteristics |= FILE_DEVICE_SECURE_OPEN;
+
+        if (!is_user_sid(iso.owner.sid)) {
+                Trace(TRACE_LEVEL_ERROR, "PDO %04x, port %lu, user-isolated device without a valid owner SID",
+                                          ptr04x(fltr.pdo), port);
+
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+
+        if (fltr.is_function() && is_hid_usb_driver(fltr.pdo->DriverObject)) {
+                bool query_failed{};
+                if (is_hid_system_input_pdo(fltr.pdo, query_failed) || query_failed) {
+                        Trace(TRACE_LEVEL_WARNING,
+                              "PDO %04x, port %lu, HID system input device is not supported in isolation::user mode; use isolation::session",
+                              ptr04x(fltr.pdo), port);
+                        return STATUS_ACCESS_DENIED;
+                }
+        }
+
+        auto st = clear_session_id(fltr.pdo, port);
+        if (NT_SUCCESS(st)) {
+                st = harden_device_dacl(fltr.pdo, port, iso);
+        }
+        return st;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
 PAGED auto do_apply_isolation(_Inout_ filter_ext &fltr)
 {
         PAGED_CODE();
@@ -608,38 +722,23 @@ PAGED auto do_apply_isolation(_Inout_ filter_ext &fltr)
         switch (iso.mode) {
         using vhci::isolation;
         case isolation::none:
-                clear_session_id(fltr.pdo, port);
-                destroy_relations(fltr.previous);
-                if (!fltr.orig_secure_open) {
-                        fltr.self->Characteristics &= ~FILE_DEVICE_SECURE_OPEN;
+                st = clear_session_id(fltr.pdo, port);
+                if (NT_SUCCESS(st)) {
+                        destroy_relations(fltr.previous);
+                        if (!fltr.orig_secure_open) {
+                                fltr.self->Characteristics &= ~FILE_DEVICE_SECURE_OPEN;
+                        }
                 }
                 break;
         case isolation::session:
+                fltr.self->Characteristics |= FILE_DEVICE_SECURE_OPEN;
                 st = stamp_session_id(fltr.pdo, port, iso);
                 if (NT_SUCCESS(st)) {
                         st = harden_device_dacl(fltr.pdo, port, iso);
                 }
                 break;
         case isolation::user:
-                if (!is_user_sid(iso.owner.sid)) {
-                        Trace(TRACE_LEVEL_ERROR, "PDO %04x, port %lu, user-isolated device without a valid owner SID",
-                                                  ptr04x(fltr.pdo), port);
-
-                        return STATUS_DEVICE_CONFIGURATION_ERROR;
-                }
-                if (fltr.is_function() && is_hid_usb_driver(fltr.pdo->DriverObject)) {
-                        bool query_failed{};
-                        if (is_hid_system_input_pdo(fltr.pdo, query_failed) || query_failed) {
-                                Trace(TRACE_LEVEL_WARNING,
-                                      "PDO %04x, port %lu, HID system input device is not supported in isolation::user mode; use isolation::session",
-                                      ptr04x(fltr.pdo), port);
-                                return STATUS_ACCESS_DENIED;
-                        }
-                }
-                st = clear_session_id(fltr.pdo, port);
-                if (NT_SUCCESS(st)) {
-                        st = harden_device_dacl(fltr.pdo, port, iso);
-                }
+                st = apply_user_isolation(fltr, port, iso);
                 break;
         default:
                 Trace(TRACE_LEVEL_ERROR, "PDO %04x, port %lu, invalid isolation mode %d",
@@ -712,6 +811,7 @@ PAGED NTSTATUS usbip::pnp(_In_ DEVICE_OBJECT *devobj, _In_ IRP *irp)
 
         switch (auto &stack = *IoGetCurrentIrpStackLocation(irp); stack.MinorFunction) {
         case IRP_MN_START_DEVICE: { // must be started after lower device objects
+                set_removing(fltr, false);
                 auto st = ForwardIrpSynchronously(fltr, irp);
                 if (NT_SUCCESS(st)) {
                         if (fltr.is_hub()) {
@@ -722,6 +822,23 @@ PAGED NTSTATUS usbip::pnp(_In_ DEVICE_OBJECT *devobj, _In_ IRP *irp)
                 }
                 return CompleteRequest(irp, st);
         }
+        case IRP_MN_QUERY_REMOVE_DEVICE: {
+                irp->IoStatus.Status = STATUS_SUCCESS;
+                auto st = ForwardIrpSynchronously(fltr, irp);
+                if (NT_SUCCESS(st)) {
+                        set_removing(fltr, true);
+                }
+                return CompleteRequest(irp, st);
+        }
+        case IRP_MN_CANCEL_REMOVE_DEVICE:
+                set_removing(fltr, false);
+                irp->IoStatus.Status = STATUS_SUCCESS;
+                break;
+        case IRP_MN_SURPRISE_REMOVAL:
+                set_removing(fltr, true);
+                set_surprise_removed(fltr, true);
+                irp->IoStatus.Status = STATUS_SUCCESS;
+                break;
         case IRP_MN_REMOVE_DEVICE:
                 return remove_device(fltr, irp, lck);
         case IRP_MN_QUERY_DEVICE_RELATIONS:

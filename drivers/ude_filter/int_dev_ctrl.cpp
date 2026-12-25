@@ -167,10 +167,11 @@ NTSTATUS send_request(
         auto next = IoGetNextIrpStackLocation(irp.get());
 
         next->MajorFunction = IRP_MJ_INTERNAL_DEVICE_CONTROL;
-        next->Parameters.DeviceIoControl.IoControlCode = vhci::ioctl::INTERNAL_FILTER_USB_REQUEST;
-        next->Parameters.DeviceIoControl.InputBufferLength = buf_size;
-        next->Parameters.DeviceIoControl.OutputBufferLength =
-                static_cast<ULONG>(vhci::ioctl::filter_usb_request::output_size());
+        auto &ioctl = next->Parameters.DeviceIoControl;
+
+        ioctl.IoControlCode = vhci::ioctl::INTERNAL_FILTER_USB_REQUEST;
+        ioctl.InputBufferLength = buf_size;
+        ioctl.OutputBufferLength = static_cast<ULONG>(vhci::ioctl::filter_usb_request::output_size());
 
         irp->AssociatedIrp.SystemBuffer = buf.release();
 
@@ -206,7 +207,7 @@ NTSTATUS send_clear_endpoint_stall(
 {
         const auto &r = urb.UrbPipeRequest;
         if (r.Hdr.Length < sizeof(r)) {
-                Trace(TRACE_LEVEL_ERROR, "Invalid URB length %lu", r.Hdr.Length);
+                Trace(TRACE_LEVEL_ERROR, "Invalid URB length %hu", r.Hdr.Length);
                 fail_urb_irp(orig_irp, STATUS_INVALID_PARAMETER, USBD_STATUS_INVALID_PARAMETER);
                 return ContinueCompletion;
         }
@@ -256,7 +257,7 @@ NTSTATUS send_select_interface(
         }
 
         auto end = reinterpret_cast<const char*>(&r) + r.Hdr.Length;
-        if (r.Hdr.Length < offsetof(_URB_SELECT_INTERFACE, Interface) || !is_valid(&r.Interface, end)) {
+        if (!(r.Hdr.Length >= offsetof(_URB_SELECT_INTERFACE, Interface) && is_valid(&r.Interface, end))) {
                 Trace(TRACE_LEVEL_ERROR, "Invalid _URB_SELECT_INTERFACE");
                 fail_urb_irp(orig_irp, STATUS_INVALID_PARAMETER, USBD_STATUS_INVALID_PARAMETER);
                 return ContinueCompletion;
@@ -268,6 +269,7 @@ NTSTATUS send_select_interface(
         ULONG buf_size{};
         auto req = alloc_filter_request(buf, buf_size, port, device_id,
                                         vhci::ioctl::filter_usb_op::select_interface, intf.NumberOfPipes);
+
         if (!req) {
                 fail_urb_irp(orig_irp, STATUS_INSUFFICIENT_RESOURCES, USBD_STATUS_INSUFFICIENT_RESOURCES);
                 return ContinueCompletion;
@@ -278,6 +280,46 @@ NTSTATUS send_select_interface(
         copy_pipes(req->pipes, intf);
 
         return send_request(fltr, vhci, lck, buf, buf_size, orig_irp);
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+bool validate_select_configuration(_In_ const _URB_SELECT_CONFIGURATION &r, _Out_ ULONG &pipe_count)
+{
+        pipe_count = 0;
+
+        if (r.Hdr.Length < offsetof(_URB_SELECT_CONFIGURATION, Interface)) {
+                Trace(TRACE_LEVEL_ERROR, "Invalid _URB_SELECT_CONFIGURATION");
+                return false;
+        }
+
+        auto cd = r.ConfigurationDescriptor; // null if unconfigured
+        if (!cd) {
+                return true;
+        }
+
+        if (!is_valid(*cd)) {
+                Trace(TRACE_LEVEL_ERROR, "Invalid ConfigurationDescriptor");
+                return false;
+        }
+
+        auto cfg_end = reinterpret_cast<const char*>(&r) + r.Hdr.Length;
+        auto intf = &r.Interface;
+
+        int i = 0;
+        for (; i < cd->bNumInterfaces && is_valid(intf, cfg_end); ++i, intf = next(intf)) {
+                auto st = RtlULongAdd(pipe_count, intf->NumberOfPipes, &pipe_count);
+                if (!NT_SUCCESS(st)) {
+                        return false;
+                }
+        }
+
+        if (i != cd->bNumInterfaces) {
+                Trace(TRACE_LEVEL_ERROR, "Invalid interface %d of %u in _URB_SELECT_CONFIGURATION", i, cd->bNumInterfaces);
+                return false;
+        }
+
+        return true;
 }
 
 /*
@@ -293,52 +335,36 @@ NTSTATUS send_select_configuration(
                 trace_select_configuration(fltr, r);
         }
 
-        if (r.Hdr.Length < offsetof(_URB_SELECT_CONFIGURATION, Interface)) {
-                Trace(TRACE_LEVEL_ERROR, "Invalid _URB_SELECT_CONFIGURATION");
-                fail_urb_irp(orig_irp, STATUS_INVALID_PARAMETER, USBD_STATUS_INVALID_PARAMETER);
-                return ContinueCompletion;
-        }
-
-        auto cd = r.ConfigurationDescriptor; // null if unconfigured
-        if (cd && !is_valid(*cd)) {
-                Trace(TRACE_LEVEL_ERROR, "Invalid ConfigurationDescriptor");
-                fail_urb_irp(orig_irp, STATUS_INVALID_PARAMETER, USBD_STATUS_INVALID_PARAMETER);
-                return ContinueCompletion;
-        }
-
         ULONG pipe_count{};
-        auto cfg_end = reinterpret_cast<const char*>(&r) + r.Hdr.Length;
-
-        if (cd) {
-                auto intf = &r.Interface;
-                for (int i = 0; i < cd->bNumInterfaces && is_valid(intf, cfg_end); ++i, intf = next(intf)) {
-                        auto st = RtlULongAdd(pipe_count, intf->NumberOfPipes, &pipe_count);
-                        if (!NT_SUCCESS(st)) {
-                                fail_urb_irp(orig_irp, STATUS_INVALID_PARAMETER, USBD_STATUS_INVALID_PARAMETER);
-                                return ContinueCompletion;
-                        }
-                }
+        if (!validate_select_configuration(r, pipe_count)) {
+                fail_urb_irp(orig_irp, STATUS_INVALID_PARAMETER, USBD_STATUS_INVALID_PARAMETER);
+                return ContinueCompletion;
         }
 
         unique_ptr buf;
         ULONG buf_size{};
         auto req = alloc_filter_request(buf, buf_size, port, device_id,
                                         vhci::ioctl::filter_usb_op::select_configuration, pipe_count);
+
         if (!req) {
                 fail_urb_irp(orig_irp, STATUS_INSUFFICIENT_RESOURCES, USBD_STATUS_INSUFFICIENT_RESOURCES);
                 return ContinueCompletion;
         }
 
-        if (cd) {
+        if (auto cd = r.ConfigurationDescriptor) {
                 req->select_configuration.config_value = cd->bConfigurationValue;
 
-                ULONG idx{};
                 auto intf = &r.Interface;
-                for (int i = 0; i < cd->bNumInterfaces && is_valid(intf, cfg_end); ++i, intf = next(intf)) {
+                ULONG idx{};
+
+                for (int i = 0; i < cd->bNumInterfaces; ++i, intf = next(intf)) {
+                        NT_ASSERT(is_valid(intf, reinterpret_cast<const char*>(&r) + r.Hdr.Length));
                         NT_ASSERT(idx + intf->NumberOfPipes <= pipe_count);
                         copy_pipes(req->pipes + idx, *intf);
                         idx += intf->NumberOfPipes;
                 }
+
+                NT_ASSERT(idx == pipe_count);
         }
 
         return send_request(fltr, vhci, lck, buf, buf_size, orig_irp);
@@ -377,43 +403,11 @@ NTSTATUS post_process_urb(
         case URB_FUNCTION_SELECT_CONFIGURATION:
                 return send_select_configuration(fltr, vhci, port, device_id, lck, urb.UrbSelectConfiguration, orig_irp);
         default:
-                NT_ASSERT(false);
+                NT_ASSERT(!"hdr.Function");
                 return ContinueCompletion;
         }
 }
 
-/*
-// _URB_CONTROL_DESCRIPTOR_REQUEST
-case URB_FUNCTION_GET_DESCRIPTOR_FROM_DEVICE:
-case URB_FUNCTION_GET_DESCRIPTOR_FROM_INTERFACE:
-case URB_FUNCTION_GET_DESCRIPTOR_FROM_ENDPOINT:
-//
-case URB_FUNCTION_SET_DESCRIPTOR_TO_DEVICE:
-case URB_FUNCTION_SET_DESCRIPTOR_TO_INTERFACE:
-case URB_FUNCTION_SET_DESCRIPTOR_TO_ENDPOINT:
-
-// _URB_CONTROL_FEATURE_REQUEST
-case URB_FUNCTION_SET_FEATURE_TO_DEVICE:
-case URB_FUNCTION_SET_FEATURE_TO_INTERFACE:
-case URB_FUNCTION_SET_FEATURE_TO_ENDPOINT:
-case URB_FUNCTION_SET_FEATURE_TO_OTHER:
-//
-case URB_FUNCTION_CLEAR_FEATURE_TO_DEVICE:
-case URB_FUNCTION_CLEAR_FEATURE_TO_INTERFACE:
-case URB_FUNCTION_CLEAR_FEATURE_TO_ENDPOINT:
-case URB_FUNCTION_CLEAR_FEATURE_TO_OTHER:
-
-// _URB_CONTROL_GET_STATUS_REQUEST
-case URB_FUNCTION_GET_STATUS_FROM_DEVICE:
-case URB_FUNCTION_GET_STATUS_FROM_INTERFACE:
-case URB_FUNCTION_GET_STATUS_FROM_ENDPOINT:
-case URB_FUNCTION_GET_STATUS_FROM_OTHER:
-
-case URB_FUNCTION_GET_CONFIGURATION: // _URB_CONTROL_GET_CONFIGURATION_REQUEST
-case URB_FUNCTION_GET_INTERFACE: // _URB_CONTROL_GET_INTERFACE_REQUEST
-
-case URB_FUNCTION_GET_MS_FEATURE_DESCRIPTOR: // _URB_OS_FEATURE_DESCRIPTOR_REQUEST
-*/
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 constexpr auto get_request_type(_In_ const URB &urb)
@@ -482,6 +476,16 @@ auto vendor_class_to_control(_Inout_ URB &urb, _In_ UCHAR bmRequestType)
         auto &s = urb.UrbControlVendorClassRequest;
 
         static_assert(sizeof(d) == sizeof(s));
+
+        static_assert(offsetof(_URB_CONTROL_VENDOR_OR_CLASS_REQUEST, TransferFlags) ==
+                      offsetof(_URB_CONTROL_TRANSFER, TransferFlags));
+
+        static_assert(offsetof(_URB_CONTROL_VENDOR_OR_CLASS_REQUEST, RequestTypeReservedBits) ==
+                      offsetof(_URB_CONTROL_TRANSFER, SetupPacket));
+
+        static_assert(offsetof(_URB_CONTROL_VENDOR_OR_CLASS_REQUEST, Reserved1) ==
+                      offsetof(_URB_CONTROL_TRANSFER, SetupPacket) + offsetof(USB_DEFAULT_PIPE_SETUP_PACKET, wLength));
+
         NT_ASSERT(d.Hdr.Length >= sizeof(d));
 
         legacy_ctrl_context ctx;
@@ -610,8 +614,10 @@ NTSTATUS usbip::int_dev_ctrl(_In_ DEVICE_OBJECT *devobj, _In_ IRP *irp)
 
         if (DeviceIoControlCode(irp) == IOCTL_INTERNAL_USB_SUBMIT_URB) {
                 auto urb = urb_from_irp(irp);
-                if (!urb) {
-                        Trace(TRACE_LEVEL_ERROR, "dev %04x, submit URB has no URB pointer", ptr04x(fltr.self));
+
+                if (!(urb && urb->UrbHeader.Length >= sizeof(urb->UrbHeader))) {
+                        Trace(TRACE_LEVEL_ERROR, "dev %04x, invalid URB (%04x, Length %hu)",
+                              ptr04x(fltr.self), ptr04x(urb), urb ? urb->UrbHeader.Length : USHORT{});
                         return CompleteRequest(irp, STATUS_INVALID_PARAMETER);
                 }
 

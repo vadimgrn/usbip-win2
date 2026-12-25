@@ -85,6 +85,7 @@ The project uses `libusbip_check` as a **compile-time validation** tool (not a r
 - Zero structures by assigning `{}` (e.g., `info = {};` or `*ptr = {};`) instead of calling `RtlZeroMemory` (e.g., `info = {};` instead of `RtlZeroMemory(&info, sizeof(info))`). If a function writes to a pointer on success only, initialization of such struct is not required. The exception is only if a struct can be partially written.
 - Prefer designated initializers for aggregates and structs to improve readability, self-documentation, and safety against member reordering or additions (e.g., `vhci::ioctl::get_port_isolation req{ .port = port };` instead of `req{ port };`)
 - Lambdas: Pass an anonymous lambda inline in a function call only when it is very small (e.g., a single short expression); otherwise, prefer assigning the lambda to a named `auto` variable and passing that variable to the function. Do not use `[&]` default capture; capture variables explicitly
+- Unconditional assertions: Do NOT use `assert(false)`, `NT_ASSERT(false)`, `wxASSERT(false)`, etc. Always use a descriptive string literal message via `assert(!"message")` / `NT_ASSERT(!"message")` / `wxASSERT(!"message")` (e.g., `NT_ASSERT(!"unexpected URB function")`)
 
 ## Key Dependencies
 

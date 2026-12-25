@@ -100,8 +100,6 @@
     </DriverSign>
     <ClCompile>
       <LanguageStandard>stdcpp23</LanguageStandard>
-    </ClCompile>
-    <ClCompile>
       <LanguageStandard_C>stdc17</LanguageStandard_C>
       <WppEnabled>true</WppEnabled>
       <WppRecorderEnabled>true</WppRecorderEnabled>
@@ -122,8 +120,6 @@
     </DriverSign>
     <ClCompile>
       <LanguageStandard>stdcpp23</LanguageStandard>
-    </ClCompile>
-    <ClCompile>
       <LanguageStandard_C>stdc17</LanguageStandard_C>
       <WppEnabled>true</WppEnabled>
       <WppRecorderEnabled>true</WppRecorderEnabled>
@@ -144,8 +140,6 @@
     </DriverSign>
     <ClCompile>
       <LanguageStandard>stdcpp23</LanguageStandard>
-    </ClCompile>
-    <ClCompile>
       <LanguageStandard_C>stdc17</LanguageStandard_C>
       <WppEnabled>true</WppEnabled>
       <WppRecorderEnabled>true</WppRecorderEnabled>
@@ -166,8 +160,6 @@
     </DriverSign>
     <ClCompile>
       <LanguageStandard>stdcpp23</LanguageStandard>
-    </ClCompile>
-    <ClCompile>
       <LanguageStandard_C>stdc17</LanguageStandard_C>
       <WppEnabled>true</WppEnabled>
       <WppRecorderEnabled>true</WppRecorderEnabled>
