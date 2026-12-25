@@ -6,7 +6,7 @@
 
 /*
  * kmdf/1.27/wdfdevice.h(504)
- * warning C4471: '_WDF_REQUEST_TYPE': a forward declaration of an unscoped enumeration 
+ * warning C4471: '_WDF_REQUEST_TYPE': a forward declaration of an unscoped enumeration
  * must have an underlying type.
  * P.S. Set C++ "All Options"/AdditionalOptions: /Zc:__cplusplus
  */
@@ -58,7 +58,7 @@ public:
         friend constexpr bool operator ==(const ObjectRef &a, const ObjectRef &b) { return a.m_handle == b.m_handle; }
 
         constexpr auto get(this auto&& self) { return self.m_handle; }
- 
+
         template<typename T>
         constexpr auto get(this auto&& self) { return static_cast<T>(self.m_handle); }
 
@@ -90,13 +90,13 @@ class waitlock
 {
 public:
         constexpr waitlock() = default;
-                
+
         _IRQL_requires_same_
         _IRQL_requires_max_(PASSIVE_LEVEL)
         [[nodiscard]] PAGED explicit waitlock(_In_ WDFWAITLOCK lock) : m_lock(lock)
-        { 
+        {
                 PAGED_CODE();
-                WdfWaitLockAcquire(m_lock, nullptr); 
+                WdfWaitLockAcquire(m_lock, nullptr);
         }
 
         _IRQL_requires_same_
@@ -137,19 +137,21 @@ public:
         _IRQL_requires_max_(DISPATCH_LEVEL)
         _IRQL_raises_(DISPATCH_LEVEL)
         _IRQL_saves_global_(m_lock, this)
+        _Acquires_lock_(this->m_lock)
         [[nodiscard]] explicit spinlock(
                 _In_
                 _Requires_lock_not_held_(_Curr_)
-                _Acquires_lock_(_Curr_)
                 _IRQL_saves_
                 WDFSPINLOCK lock) : m_lock(lock)
-        { 
+        {
                 WdfSpinLockAcquire(m_lock);
         }
 
         _IRQL_requires_max_(DISPATCH_LEVEL)
         _IRQL_requires_min_(DISPATCH_LEVEL)
         _IRQL_restores_global_(m_lock, this)
+        _Requires_lock_held_(this->m_lock)
+        _Releases_lock_(this->m_lock)
         ~spinlock()
         {
                 WdfSpinLockRelease(m_lock);
@@ -207,6 +209,18 @@ struct type_size<void>
 
 namespace impl
 {
+
+template <typename T>
+struct is_size_ptr
+{
+        static constexpr bool value = false;
+};
+
+template <>
+struct is_size_ptr<size_t*>
+{
+        static constexpr bool value = true;
+};
 
 /*
  * @return buffer and length will be zeroed on error
@@ -267,20 +281,22 @@ inline auto retrieve_output_buffer(
         return impl::retrieve_buffer<WdfRequestRetrieveOutputBuffer>(request, buffer, min_size, length);
 }
 
-template <typename T>
+template <typename T, typename Len>
+requires impl::is_size_ptr<Len>::value
 _Must_inspect_result_
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-inline auto retrieve_input_buffer(_In_ WDFREQUEST request, _Out_ const T* &buffer, _Out_ size_t *length)
+inline auto retrieve_input_buffer(_In_ WDFREQUEST request, _Out_ const T* &buffer, _Out_ Len length)
 {
         return retrieve_input_buffer(request, buffer, type_size<T>::value, length);
 }
 
-template <typename T>
+template <typename T, typename Len>
+requires impl::is_size_ptr<Len>::value
 _Must_inspect_result_
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-inline auto retrieve_output_buffer(_In_ WDFREQUEST request, _Out_ T* &buffer, _Out_ size_t *length)
+inline auto retrieve_output_buffer(_In_ WDFREQUEST request, _Out_ T* &buffer, _Out_ Len length)
 {
         return retrieve_output_buffer(request, buffer, type_size<T>::value, length);
 }

@@ -28,10 +28,10 @@ inline void bswap(_Inout_ header_basic &r)
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-inline void bswap(_Inout_ header_cmd_submit &r) 
+inline void bswap(_Inout_ header_cmd_submit &r)
 {
-	static_assert(sizeof(r.transfer_flags) == sizeof(unsigned long));
-	r.transfer_flags = RtlUlongByteSwap(r.transfer_flags);
+        static_assert(sizeof(r.transfer_flags) == sizeof(unsigned long));
+        r.transfer_flags = RtlUlongByteSwap(r.transfer_flags);
         r.transfer_buffer_length = RtlUlongByteSwap(r.transfer_buffer_length);
         r.start_frame = RtlUlongByteSwap(r.start_frame);
         r.number_of_packets = RtlUlongByteSwap(r.number_of_packets);
@@ -40,7 +40,7 @@ inline void bswap(_Inout_ header_cmd_submit &r)
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-inline void bswap(_Inout_ header_ret_submit &r) 
+inline void bswap(_Inout_ header_ret_submit &r)
 {
         static_assert(sizeof(r.status) == sizeof(unsigned long));
         r.status = RtlUlongByteSwap(r.status);
@@ -52,18 +52,18 @@ inline void bswap(_Inout_ header_ret_submit &r)
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-inline void bswap(_Inout_ header_cmd_unlink &r) 
+inline void bswap(_Inout_ header_cmd_unlink &r)
 {
-	static_assert(sizeof(r.seqnum) == sizeof(unsigned long));
-	r.seqnum = RtlUlongByteSwap(r.seqnum);
+        static_assert(sizeof(r.seqnum) == sizeof(unsigned long));
+        r.seqnum = RtlUlongByteSwap(r.seqnum);
 }
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-inline void bswap(_Inout_ header_ret_unlink &r) 
+inline void bswap(_Inout_ header_ret_unlink &r)
 {
-	static_assert(sizeof(r.status) == sizeof(unsigned long));
-	r.status = RtlUlongByteSwap(r.status);
+        static_assert(sizeof(r.status) == sizeof(unsigned long));
+        r.status = RtlUlongByteSwap(r.status);
 }
 
 struct packet_layout
@@ -134,50 +134,50 @@ auto get_packet_layout(_In_ const header &hdr)
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-void libdrv::byteswap_header(_Inout_ header &hdr, _In_ swap_dir dir) 
+void libdrv::byteswap_header(_Inout_ header &hdr, _In_ swap_dir dir)
 {
-	if (dir == swap_dir::net2host) {
-		bswap(hdr);
-	}
+        if (dir == swap_dir::net2host) {
+                bswap(hdr);
+        }
 
-	switch (hdr.command) {
-	case CMD_SUBMIT:
-		bswap(hdr.cmd_submit);
-		break;
-	case RET_SUBMIT:
-		bswap(hdr.ret_submit);
-		break;
-	case CMD_UNLINK:
-		bswap(hdr.cmd_unlink);
-		break;
-	case RET_UNLINK:
-		bswap(hdr.ret_unlink);
-		break;
+        switch (hdr.command) {
+        case CMD_SUBMIT:
+                bswap(hdr.cmd_submit);
+                break;
+        case RET_SUBMIT:
+                bswap(hdr.ret_submit);
+                break;
+        case CMD_UNLINK:
+                bswap(hdr.cmd_unlink);
+                break;
+        case RET_UNLINK:
+                bswap(hdr.ret_unlink);
+                break;
         default:
                 NT_ASSERT(dir == swap_dir::net2host);
-	}
+        }
 
-	if (dir == swap_dir::host2net) {
-		bswap(hdr);
-	}
+        if (dir == swap_dir::host2net) {
+                bswap(hdr);
+        }
 }
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-void libdrv::byteswap(_Inout_updates_(cnt) iso_packet_descriptor *d, _In_ size_t cnt) 
+void libdrv::byteswap(_Inout_updates_(cnt) iso_packet_descriptor *d, _In_ size_t cnt)
 {
-	static_assert(sizeof(d->offset) == sizeof(unsigned long));
+        static_assert(sizeof(d->offset) == sizeof(unsigned long));
 
-	for (const auto end = d + cnt; d != end; ++d) {
-		d->offset = RtlUlongByteSwap(d->offset);
-		d->length = RtlUlongByteSwap(d->length);
-		d->actual_length = RtlUlongByteSwap(d->actual_length);
-		d->status = RtlUlongByteSwap(d->status);
-	}
+        for (const auto end = d + cnt; d != end; ++d) {
+                d->offset = RtlUlongByteSwap(d->offset);
+                d->length = RtlUlongByteSwap(d->length);
+                d->actual_length = RtlUlongByteSwap(d->actual_length);
+                d->status = RtlUlongByteSwap(d->status);
+        }
 }
 
 /*
- * For a server's response, set hdr.base.direction to the value from the corresponding request, 
+ * For a server's response, set hdr.base.direction to the value from the corresponding request,
  * otherwise the result will be incorrect.
  *
  * Server's responses always have zeroes in usbip_header_basic's devid, direction, ep.

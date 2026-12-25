@@ -74,7 +74,7 @@ _When_(timeout != NULL && *timeout != 0, _IRQL_requires_max_(PASSIVE_LEVEL))
 _When_(timeout != NULL, _Must_inspect_result_)
 NTSTATUS wdf::waitlock::acquire(_In_ WDFWAITLOCK lock, _In_opt_ LONGLONG *timeout)
 {
-        auto ret = m_lock ? STATUS_ALREADY_INITIALIZED : WdfWaitLockAcquire(lock, timeout); 
+        auto ret = m_lock ? STATUS_ALREADY_INITIALIZED : WdfWaitLockAcquire(lock, timeout);
         if (ret == STATUS_SUCCESS) {
                 static_assert(NT_SUCCESS(STATUS_TIMEOUT)); // why NT_SUCCESS(ret) is not used
                 m_lock = lock;

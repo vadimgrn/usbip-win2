@@ -16,7 +16,7 @@ PAGED NTSTATUS initialize();
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED void shutdown(); 
+PAGED void shutdown();
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -39,7 +39,7 @@ PAGED NTSTATUS socket(
         _In_ USHORT SocketType,
         _In_ ULONG Protocol,
         _In_ ULONG Flags,
-        _In_opt_ void *SocketContext, 
+        _In_opt_ void *SocketContext,
         _In_opt_ const void *Dispatch);
 
 _IRQL_requires_same_
@@ -135,7 +135,7 @@ PAGED NTSTATUS getaddrinfo(
         _Out_opt_ bool *submitted = nullptr);
 
 _IRQL_requires_same_
-_IRQL_requires_max_(APC_LEVEL)
+_IRQL_requires_(PASSIVE_LEVEL)
 PAGED void free(_In_opt_ ADDRINFOEXW *AddrInfo);
 
 //

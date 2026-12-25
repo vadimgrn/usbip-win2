@@ -13,6 +13,7 @@ _IRQL_requires_(PASSIVE_LEVEL)
 PAGED NTSTATUS libdrv::unicode_to_utf8(_Inout_ UTF8_STRING &dst, _In_ const UNICODE_STRING &src)
 {
         PAGED_CODE();
+        dst.Length = 0;
 
         auto st = RtlUnicodeStringValidate(&src);
         if (!NT_SUCCESS(st)) {
@@ -23,7 +24,6 @@ PAGED NTSTATUS libdrv::unicode_to_utf8(_Inout_ UTF8_STRING &dst, _In_ const UNIC
         st = RtlUnicodeToUTF8N(dst.Buffer, dst.MaximumLength, &actual, src.Buffer, src.Length);
 
         if (actual > UNICODE_STRING_MAX_BYTES) [[unlikely]] {
-                dst.Length = 0;
                 return STATUS_NAME_TOO_LONG;
         }
 
@@ -33,25 +33,26 @@ PAGED NTSTATUS libdrv::unicode_to_utf8(_Inout_ UTF8_STRING &dst, _In_ const UNIC
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED NTSTATUS libdrv::unicode_to_utf8(_Out_writes_bytes_opt_(maxlen) char *utf8, _In_ USHORT maxlen, _In_ const UNICODE_STRING &src)
+PAGED NTSTATUS libdrv::unicode_to_utf8(_Out_writes_bytes_(maxlen) char *utf8, _In_ USHORT maxlen, _In_ const UNICODE_STRING &src)
 {
         PAGED_CODE();
 
+        if (!(utf8 && maxlen)) {
+                return STATUS_INVALID_PARAMETER;
+        }
+
         UTF8_STRING s {
-                .MaximumLength = static_cast<USHORT>(maxlen ? maxlen - 1 : 0),
+                .MaximumLength = static_cast<USHORT>(maxlen - 1),
                 .Buffer = utf8
         };
 
         auto st = unicode_to_utf8(s, src);
-
-        if (s.Buffer && maxlen) {
-                s.Buffer[s.Length] = '\0';
-        }
+        utf8[s.Length] = '\0';
 
         return st;
 }
 
-/** 
+/**
  * @return libdrv::FreeUnicodeString must be used to release a memory
  * @see RtlUTF8StringToUnicodeString since Windows 10, version 2004
  */
@@ -109,20 +110,20 @@ PAGED NTSTATUS libdrv::utf8_to_unicode(
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED NTSTATUS libdrv::utf8_to_unicode(
-        _Inout_ UNICODE_STRING &dst, _In_ const char *utf8, _In_ USHORT maxlen, 
+        _Inout_ UNICODE_STRING &dst, _In_ const char *utf8, _In_ USHORT maxlen,
         _In_ POOL_TYPE pooltype, _In_ ULONG pooltag)
 {
         PAGED_CODE();
 
         size_t cb;
         auto st = RtlStringCbLengthA(utf8, maxlen, &cb);
-        if (!NT_SUCCESS(st)) { 
+        if (!NT_SUCCESS(st)) {
                 return st;
         }
 
         UTF8_STRING u8 {
                 .Length = static_cast<USHORT>(cb),
-                .MaximumLength = maxlen, 
+                .MaximumLength = maxlen,
                 .Buffer = const_cast<char*>(utf8)
         };
 
@@ -165,7 +166,7 @@ PAGED int libdrv::strchr(_In_ const UNICODE_STRING &s, _In_ WCHAR ch)
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED void libdrv::split(
-        _Out_ UNICODE_STRING &head, _Out_ UNICODE_STRING &tail, 
+        _Out_ UNICODE_STRING &head, _Out_ UNICODE_STRING &tail,
         _In_ const UNICODE_STRING &str, _In_ WCHAR sep)
 {
         PAGED_CODE();

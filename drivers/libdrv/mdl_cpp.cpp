@@ -171,7 +171,7 @@ NTSTATUS libdrv::Mdl::lock(_In_ LOCK_OPERATION Operation)
 
         NT_ASSERT(m_mdl == m_tail);
 
-        if (locked()) { 
+        if (locked()) {
                 return STATUS_ALREADY_COMPLETE;
         }
 
@@ -187,10 +187,30 @@ NTSTATUS libdrv::Mdl::lock(_In_ LOCK_OPERATION Operation)
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
+bool libdrv::Mdl::contains(_In_opt_ const MDL *m) const
+{
+        if (!m) {
+                return false;
+        }
+
+        for (auto cur = m_mdl; cur; cur = cur->Next) {
+                if (cur == m) {
+                        return true;
+                }
+                if (cur == m_tail) {
+                        break;
+                }
+        }
+
+        return false;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
 void libdrv::Mdl::next(_In_opt_ MDL *m)
-{ 
+{
         if (m_tail) {
-                NT_ASSERT(m_tail != m);
+                NT_ASSERT(!contains(m));
                 m_tail->Next = m;
         }
 }
@@ -235,7 +255,7 @@ NTSTATUS libdrv::Mdl::prepare_paged(_In_ LOCK_OPERATION Operation)
 
 /*
  * nonpaged() and partial() can be set both.
- * 
+ *
  * When a partial MDL is constructed using IoBuildPartialMdl, the partial MDL inherits MDL_PAGES_LOCKED from SourceMdl.
  * Per Microsoft WDK documentation on IoBuildPartialMdl:
  * "A driver must not call MmUnlockPages on a partial MDL created by IoBuildPartialMdl.
@@ -273,7 +293,7 @@ void libdrv::Mdl::unprepare()
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 void* libdrv::Mdl::sysaddr(_In_ ULONG Priority)
-{ 
+{
         if (!m_mdl) {
                 return nullptr;
         }
@@ -282,6 +302,8 @@ void* libdrv::Mdl::sysaddr(_In_ ULONG Priority)
                 NT_ASSERT(!"Cannot map chained MDL into contiguous system VA");
                 return nullptr;
         }
+
+        NT_ASSERT(locked() || nonpaged());
 
         if (m_mapped) { // skip flag checks, we already did it
                 return MmGetSystemAddressForMdlSafe(m_mdl, Priority);

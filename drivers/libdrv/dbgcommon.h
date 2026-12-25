@@ -72,21 +72,20 @@ enum { DBG_USBIP_HDR_BUFSZ = 255 };
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 const char *dbg_usbip_hdr(
-	_Out_writes_bytes_(len) char *buf, _In_ size_t len, _In_ const usbip::header *hdr, _In_ bool setup_packet);
+        _Out_writes_bytes_(len) char *buf, _In_ size_t len, _In_ const usbip::header *hdr, _In_ bool setup_packet);
 
 enum { USB_SETUP_PKT_STR_BUFSZ = 128 };
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 const char *usb_setup_pkt_str(
-	_Out_writes_bytes_(len) char *buf, _In_ size_t len, _In_ const void *packet);
+        _Out_writes_bytes_(len) char *buf, _In_ size_t len, _In_ const void *packet);
 
 enum { USBD_TRANSFER_FLAGS_BUFSZ = 36 };
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 const char *usbd_transfer_flags(
-	_Out_writes_bytes_(len) char *buf, _In_ size_t len, _In_ ULONG TransferFlags);
+        _Out_writes_bytes_(len) char *buf, _In_ size_t len, _In_ ULONG TransferFlags);
 
 } // namespace libdrv
-

@@ -230,9 +230,12 @@ PAGED auto receive(_Inout_ wsk_context &ctx, _Inout_ WSK_BUF &buf)
 
 	TraceWSK("req %04x, %!STATUS!, %Iu byte(s)", ptr04x(ctx.request), st, actual);
 
+	static_assert(!NT_SUCCESS(STATUS_PARTIAL_COPY));
+	static_assert(!NT_SUCCESS(STATUS_CONNECTION_DISCONNECTED));
+
 	return  !NT_SUCCESS(st) ? st :
 		actual == buf.Length ? STATUS_SUCCESS :
-		actual ? STATUS_RECEIVE_PARTIAL : 
+		actual ? STATUS_PARTIAL_COPY :
 		STATUS_CONNECTION_DISCONNECTED; // EOF
 }
 

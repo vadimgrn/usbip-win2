@@ -159,6 +159,7 @@ Enables running build and validation commands:
 - **Driver Frameworks**:
   - `drivers/ude` is a **KMDF driver**
   - `drivers/ude_filter` is a **WDM driver**
+- **Reference ReactOS Sources for Kernel Internals**: When investigating Windows kernel API implementations, IRQL requirements, `PAGED_CODE` checks, pool residency (`PagedPool` vs. `NonPagedPool`), or undocumented/edge-case behavior in driver code, consult the ReactOS source code at `https://github.com/reactos/reactos` (e.g., `sdk/lib/rtl/`, `ntoskrnl/`, `drivers/usb/`).
 - **No C++ Standard Library (`std::`)**: Drivers compile with `/kernel`. STL headers (`<utility>`, `<memory>`, `<algorithm>`, `<vector>`, `<string>`, `<functional>`, `<type_traits>`, `<ranges>`, `<span>`, etc.) are not available or permitted.
   - Do NOT use `std::move` — use `static_cast<T&&>(val)`.
   - Do NOT use `std::swap` — use `::swap` from `drivers/libdrv/utils.h` or class-specific `swap()`.

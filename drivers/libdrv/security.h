@@ -12,7 +12,7 @@ namespace usbip
 struct sid_blob;
 
 /*
- * Compares two sid_blob structures for binary SID equality using RtlEqualSid.
+ * Compares two sid_blob structures for binary SID equality without invoking paged RTL SID routines.
  */
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
@@ -55,10 +55,12 @@ PAGED NTSTATUS get_requestor_logon_sid(_In_ IRP *irp, _Out_ sid_blob &result);
 /*
  * The Terminal Server session that issued the request, or session::invalid if it cannot be
  * determined (e.g. a kernel-mode request), which denies ownership by design.
+ * Honors thread impersonation tokens (failing closed below SecurityImpersonation),
+ * falling back to IoGetRequestorSessionId.
  * @return session id or session::invalid
  */
 _IRQL_requires_same_
-_IRQL_requires_max_(APC_LEVEL)
+_IRQL_requires_(PASSIVE_LEVEL)
 PAGED ULONG get_requestor_session_id(_In_ IRP *irp);
 
 /*

@@ -127,6 +127,10 @@ private:
 
         _IRQL_requires_same_
         _IRQL_requires_max_(DISPATCH_LEVEL)
+        bool contains(_In_opt_ const MDL *m) const;
+
+        _IRQL_requires_same_
+        _IRQL_requires_max_(DISPATCH_LEVEL)
         NTSTATUS lock(_In_ LOCK_OPERATION Operation);
 
         _IRQL_requires_same_

@@ -17,7 +17,7 @@ using namespace libdrv;
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 const USBD_INTERFACE_INFORMATION *next_interface(
-	_In_ const USBD_INTERFACE_INFORMATION *iface, _In_opt_ const void *cfg_end)
+        _In_ const USBD_INTERFACE_INFORMATION *iface, _In_opt_ const void *cfg_end)
 {
         if (!is_valid(iface, cfg_end)) {
                 return nullptr;
@@ -36,61 +36,61 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 inline const void *get_configuration_end(_In_ const _URB_SELECT_CONFIGURATION *cfg)
 {
-	return reinterpret_cast<const char*>(cfg) + cfg->Hdr.Length;
+        return reinterpret_cast<const char*>(cfg) + cfg->Hdr.Length;
 }
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 inline const void *get_interface_end(_In_ const _URB_SELECT_INTERFACE &iface)
 {
-	return reinterpret_cast<const char*>(&iface) + iface.Hdr.Length;
+        return reinterpret_cast<const char*>(&iface) + iface.Hdr.Length;
 }
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 void interfaces_str(
-	_Out_writes_bytes_(len) char *buf, _In_ size_t len, _In_ const USBD_INTERFACE_INFORMATION *r, _In_ int cnt, 
-	_In_opt_ const void *cfg_end)
+        _Out_writes_bytes_(len) char *buf, _In_ size_t len, _In_ const USBD_INTERFACE_INFORMATION *r, _In_ int cnt,
+        _In_opt_ const void *cfg_end)
 {
-	auto st = STATUS_SUCCESS;
+        auto st = STATUS_SUCCESS;
 
-	for (int i = 0; i < cnt && NT_SUCCESS(st) && is_valid(r, cfg_end); ++i) {
+        for (int i = 0; i < cnt && NT_SUCCESS(st) && is_valid(r, cfg_end); ++i) {
 
-		st = RtlStringCbPrintfExA(buf, len, &buf, &len, 0,
-			"\nInterface(Length %d, InterfaceNumber %d, AlternateSetting %d, "
-			"Class %#x, SubClass %#x, Protocol %#x, InterfaceHandle %04x, NumberOfPipes %lu)", 
-			r->Length, 
-			r->InterfaceNumber,
-			r->AlternateSetting,
-			r->Class,
-			r->SubClass,
-			r->Protocol,
-			ptr04x(r->InterfaceHandle),
-			r->NumberOfPipes);
+                st = RtlStringCbPrintfExA(buf, len, &buf, &len, 0,
+                        "\nInterface(Length %d, InterfaceNumber %d, AlternateSetting %d, "
+                        "Class %#x, SubClass %#x, Protocol %#x, InterfaceHandle %04x, NumberOfPipes %lu)",
+                        r->Length,
+                        r->InterfaceNumber,
+                        r->AlternateSetting,
+                        r->Class,
+                        r->SubClass,
+                        r->Protocol,
+                        ptr04x(r->InterfaceHandle),
+                        r->NumberOfPipes);
 
-		for (ULONG j = 0; j < r->NumberOfPipes && !st; ++j) {
+                for (ULONG j = 0; j < r->NumberOfPipes && !st; ++j) {
 
-			auto &p = r->Pipes[j];
+                        auto &p = r->Pipes[j];
 
-			st = RtlStringCbPrintfExA(buf, len, &buf, &len, 0,
-				"\nPipes[%lu](MaximumPacketSize %d, EndpointAddress %#x{%s[%d]}, Interval %d, %s, "
-				"PipeHandle %04x, MaximumTransferSize %lu, PipeFlags %#lx)",
-				j,
-				p.MaximumPacketSize,
-				p.EndpointAddress,
-				USB_ENDPOINT_DIRECTION_IN(p.EndpointAddress) ? "IN" : "OUT",
-				p.EndpointAddress & USB_ENDPOINT_ADDRESS_MASK,
-				p.Interval,
-				usbd_pipe_type_str(p.PipeType),
-				ptr04x(p.PipeHandle),
-				p.MaximumTransferSize,
-				p.PipeFlags);
-		}
+                        st = RtlStringCbPrintfExA(buf, len, &buf, &len, 0,
+                                "\nPipes[%lu](MaximumPacketSize %d, EndpointAddress %#x{%s[%d]}, Interval %d, %s, "
+                                "PipeHandle %04x, MaximumTransferSize %lu, PipeFlags %#lx)",
+                                j,
+                                p.MaximumPacketSize,
+                                p.EndpointAddress,
+                                USB_ENDPOINT_DIRECTION_IN(p.EndpointAddress) ? "IN" : "OUT",
+                                p.EndpointAddress & USB_ENDPOINT_ADDRESS_MASK,
+                                p.Interval,
+                                usbd_pipe_type_str(p.PipeType),
+                                ptr04x(p.PipeHandle),
+                                p.MaximumTransferSize,
+                                p.PipeFlags);
+                }
 
-		if (i + 1 < cnt) {
-			r = next_interface(r, cfg_end);
-		}
-	}
+                if (i + 1 < cnt) {
+                        r = next_interface(r, cfg_end);
+                }
+        }
 }
 
 } // namespace
@@ -99,66 +99,66 @@ void interfaces_str(
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 const char* libdrv::select_configuration_str(
-	_Out_writes_bytes_(len) char *buf, _In_ size_t len, _In_ const _URB_SELECT_CONFIGURATION *cfg)
+        _Out_writes_bytes_(len) char *buf, _In_ size_t len, _In_ const _URB_SELECT_CONFIGURATION *cfg)
 {
-	if (!(buf && len && cfg &&
-	      cfg->Hdr.Length >= offsetof(_URB_SELECT_CONFIGURATION, Interface))) {
-		return "select_configuration_str invalid parameter";
-	}
+        if (!(buf && len && cfg &&
+              cfg->Hdr.Length >= offsetof(_URB_SELECT_CONFIGURATION, Interface))) {
+                return "select_configuration_str invalid parameter";
+        }
 
-	auto cd = cfg->ConfigurationDescriptor;
-	if (!cd) {
-		auto st = RtlStringCbPrintfA(buf, len, 
-				"ConfigurationHandle %04x, ConfigurationDescriptor NULL (unconfigured)", 
-				ptr04x(cfg->ConfigurationHandle));
+        auto cd = cfg->ConfigurationDescriptor;
+        if (!cd) {
+                auto st = RtlStringCbPrintfA(buf, len,
+                                "ConfigurationHandle %04x, ConfigurationDescriptor NULL (unconfigured)",
+                                ptr04x(cfg->ConfigurationHandle));
 
-		return st != STATUS_INVALID_PARAMETER ? buf : "select_configuration_str invalid parameter";
-	}
-	
-	const char *result = buf;
+                return st != STATUS_INVALID_PARAMETER ? buf : "select_configuration_str invalid parameter";
+        }
 
-	auto st = RtlStringCbPrintfExA(buf, len, &buf, &len, 0,
-			"ConfigurationHandle %04x, "
-			"ConfigurationDescriptor(bLength %d, bDescriptorType %d (must be %d), wTotalLength %d, "
-			"bNumInterfaces %d, bConfigurationValue %d, iConfiguration %d, bmAttributes %#x, MaxPower %d)",
-		        ptr04x(cfg->ConfigurationHandle),
-			cd->bLength,
-			cd->bDescriptorType,
-			USB_CONFIGURATION_DESCRIPTOR_TYPE,
-			cd->wTotalLength,
-			cd->bNumInterfaces,
-			cd->bConfigurationValue,
-			cd->iConfiguration,
-			cd->bmAttributes,
-			cd->MaxPower);
+        const char *result = buf;
 
-	if (!st) {
-		auto cfg_end = get_configuration_end(cfg);
-		interfaces_str(buf, len, &cfg->Interface, cd->bNumInterfaces, cfg_end);
-	}
+        auto st = RtlStringCbPrintfExA(buf, len, &buf, &len, 0,
+                        "ConfigurationHandle %04x, "
+                        "ConfigurationDescriptor(bLength %d, bDescriptorType %d (must be %d), wTotalLength %d, "
+                        "bNumInterfaces %d, bConfigurationValue %d, iConfiguration %d, bmAttributes %#x, MaxPower %d)",
+                        ptr04x(cfg->ConfigurationHandle),
+                        cd->bLength,
+                        cd->bDescriptorType,
+                        USB_CONFIGURATION_DESCRIPTOR_TYPE,
+                        cd->wTotalLength,
+                        cd->bNumInterfaces,
+                        cd->bConfigurationValue,
+                        cd->iConfiguration,
+                        cd->bmAttributes,
+                        cd->MaxPower);
 
-	return st != STATUS_INVALID_PARAMETER ? result : "select_configuration_str error";
+        if (!st) {
+                auto cfg_end = get_configuration_end(cfg);
+                interfaces_str(buf, len, &cfg->Interface, cd->bNumInterfaces, cfg_end);
+        }
+
+        return st != STATUS_INVALID_PARAMETER ? result : "select_configuration_str error";
 }
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 const char* libdrv::select_interface_str(
-	_Out_writes_bytes_(len) char *buf, _In_ size_t len, _In_ const _URB_SELECT_INTERFACE &iface)
+        _Out_writes_bytes_(len) char *buf, _In_ size_t len, _In_ const _URB_SELECT_INTERFACE &iface)
 {
-	if (!(buf && len &&
-	      iface.Hdr.Length >= offsetof(_URB_SELECT_INTERFACE, Interface))) {
-		return "select_interface_str invalid parameter";
-	}
+        if (!(buf && len &&
+              iface.Hdr.Length >= offsetof(_URB_SELECT_INTERFACE, Interface))) {
+                return "select_interface_str invalid parameter";
+        }
 
-	const char *result = buf;
-	auto st = RtlStringCbPrintfExA(buf, len, &buf, &len, 0, 
-				       "ConfigurationHandle %04x", ptr04x(iface.ConfigurationHandle));
+        const char *result = buf;
+        auto st = RtlStringCbPrintfExA(buf, len, &buf, &len, 0,
+                                       "ConfigurationHandle %04x", ptr04x(iface.ConfigurationHandle));
 
-	if (!st) {
-		interfaces_str(buf, len, &iface.Interface, 1, get_interface_end(iface));
-	}
+        if (!st) {
+                interfaces_str(buf, len, &iface.Interface, 1, get_interface_end(iface));
+        }
 
-	return st != STATUS_INVALID_PARAMETER ? result : "select_interface_str error";
+        return st != STATUS_INVALID_PARAMETER ? result : "select_interface_str error";
 }
 
 /*
