@@ -35,10 +35,14 @@ PAGED ULONG NTAPI ProviderNpiInit(
         NT_ASSERT(!Context);
 
         auto prov = static_cast<WSK_PROVIDER_NPI*>(Parameter);
+        if (!(prov && BitTest(&g_init_flags, F_REGISTER))) {
+                return false;
+        }
+
         enum { TIMEOUT = 5*60*1000 }; // milliseconds, @see WSK_INFINITE_WAIT
 
         static_assert(NT_SUCCESS(STATUS_TIMEOUT)); // why NT_SUCCESS is not used
-        auto ok = prov && WskCaptureProviderNPI(&g_Registration, TIMEOUT, prov) == STATUS_SUCCESS;
+        auto ok = WskCaptureProviderNPI(&g_Registration, TIMEOUT, prov) == STATUS_SUCCESS;
         if (ok) {
                 InterlockedBitTestAndSet(&g_init_flags, F_CAPTURE);
         }
@@ -56,8 +60,8 @@ PAGED auto GetProviderNPI(bool testonly = false)
 {
         PAGED_CODE();
 
-        RtlRunOnceExecuteOnce(&g_npi_once, ProviderNpiInit, testonly ? nullptr : &g_npi_prov, nullptr);
-        return BitTest(&g_init_flags, F_CAPTURE) ? &g_npi_prov : nullptr;
+        auto st = RtlRunOnceExecuteOnce(&g_npi_once, ProviderNpiInit, testonly ? nullptr : &g_npi_prov, nullptr);
+        return NT_SUCCESS(st) ? &g_npi_prov : nullptr;
 }
 
 _IRQL_requires_same_
@@ -77,22 +81,27 @@ PAGED void ReleaseProviderNPI()
 
 struct wsk::SOCKET
 {
-        WSK_SOCKET *Self;
+        WSK_SOCKET *Self{};
 
-        sync_irp recv_irp; // recv/send can be called concurrently
-        sync_irp send_irp;
-        sync_irp close_irp; // exclusively for wsk::close
+        sync_irp recv_irp{ libdrv::defer_init }; // recv/send can be called concurrently
+        sync_irp send_irp{ libdrv::defer_init };
+        sync_irp close_irp{ libdrv::defer_init }; // exclusively for wsk::close
 
         union { // shortcuts to Self->Dispatch
-                const WSK_PROVIDER_BASIC_DISPATCH *Basic;
+                const WSK_PROVIDER_BASIC_DISPATCH *Basic{};
                 const WSK_PROVIDER_LISTEN_DISPATCH *Listen;
                 const WSK_PROVIDER_DATAGRAM_DISPATCH *Datagram;
                 const WSK_PROVIDER_CONNECTION_DISPATCH *Connection;
                 const WSK_PROVIDER_STREAM_DISPATCH *Stream;
         };
 
-        EX_RUNDOWN_REF rundown;
-        LONG is_closed;
+        EX_RUNDOWN_REF rundown{};
+        KEVENT close_done{};
+        LONG is_closed{};
+
+        static void* operator new(size_t, void *ptr) noexcept { return ptr; }
+        static void operator delete(void*, void*) noexcept {}
+        static void operator delete(void *ptr, size_t) noexcept { ExFreePoolWithTag(ptr, WSK_POOL_TAG); }
 
         template<typename F, typename... Args>
         _IRQL_requires_same_
@@ -130,12 +139,15 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 auto alloc_socket(_Out_ SOCKET* &sock)
 {
-        sock = (SOCKET*)ExAllocatePoolZero(NonPagedPoolNx, sizeof(SOCKET), WSK_POOL_TAG);
-        if (!sock) {
+        auto raw = ExAllocatePoolZero(NonPagedPoolNx, sizeof(SOCKET), WSK_POOL_TAG);
+        if (!raw) {
+                sock = nullptr;
                 return STATUS_INSUFFICIENT_RESOURCES;
         }
 
+        sock = new (raw) SOCKET();
         ExInitializeRundownProtection(&sock->rundown);
+        KeInitializeEvent(&sock->close_done, NotificationEvent, false);
 
         sync_irp* v[] = {
                 &sock->recv_irp,
@@ -258,7 +270,9 @@ PAGED NTSTATUS wsk::receive(_In_ SOCKET *sock, _In_ WSK_BUF *buffer, _In_ ULONG 
         if (actual) {
                 *actual = received;
         } else if (NT_SUCCESS(st) && received != buffer->Length) {
-                st = STATUS_RECEIVE_PARTIAL;
+                static_assert(!NT_SUCCESS(STATUS_PARTIAL_COPY));
+                static_assert(!NT_SUCCESS(STATUS_CONNECTION_DISCONNECTED));
+                st = received ? STATUS_PARTIAL_COPY : STATUS_CONNECTION_DISCONNECTED;
         }
 
         return st;
@@ -301,7 +315,7 @@ PAGED NTSTATUS wsk::getaddrinfo(
 }
 
 _IRQL_requires_same_
-_IRQL_requires_max_(APC_LEVEL)
+_IRQL_requires_(PASSIVE_LEVEL)
 PAGED void wsk::free(_In_opt_ ADDRINFOEXW *AddrInfo)
 {
         PAGED_CODE();
@@ -426,6 +440,7 @@ PAGED NTSTATUS wsk::control(
         _Out_opt_ SIZE_T *OutputSizeReturnedIrp)
 {
         PAGED_CODE();
+        NT_ASSERT(sock);
 
         if (OutputSizeReturnedIrp) {
                 *OutputSizeReturnedIrp = 0;
@@ -482,11 +497,11 @@ PAGED NTSTATUS wsk::event_callback_control(_In_ SOCKET *sock, _In_ ULONG EventMa
 }
 
 /*
- * Before calling the WskCloseSocket function, a WSK application must ensure that there are no other 
- * function calls in progress to any of the socket's functions, including any extension functions, 
+ * Before calling the WskCloseSocket function, a WSK application must ensure that there are no other
+ * function calls in progress to any of the socket's functions, including any extension functions,
  * in any of the application's other threads.
  *
- * After ExWaitForRundownProtectionRelease returns, the shared object is in a run-down state. 
+ * After ExWaitForRundownProtectionRelease returns, the shared object is in a run-down state.
  * If the driver is to delete the object, the driver typically calls the ExFreePool routine
  * to free the memory that was allocated for the object. ExRundownCompleted is strictly required
  * only if you plan to reinitialize and reuse EX_RUNDOWN_REF via ExReInitializeRundownProtection.
@@ -494,7 +509,7 @@ PAGED NTSTATUS wsk::event_callback_control(_In_ SOCKET *sock, _In_ ULONG EventMa
  * Cache-aware run-down protection is not used. At peak load, at most two threads (1 sender + 1 receiver)
  * ever touch sock->rundown concurrently for a given device. Two threads do not cause cache line bouncing
  * or CPU stall cycles.
- * 
+ *
  * After this call, further calls must return STATUS_NOT_SUPPORTED.
  * @see SOCKET::invoke
  */
@@ -509,6 +524,7 @@ PAGED NTSTATUS wsk::close(_In_ SOCKET *sock)
         }
 
         if (InterlockedExchange(&sock->is_closed, true)) {
+                NT_VERIFY(KeWaitForSingleObject(&sock->close_done, Executive, KernelMode, false, nullptr) == STATUS_SUCCESS);
                 return STATUS_NOT_SUPPORTED;
         }
 
@@ -520,22 +536,19 @@ PAGED NTSTATUS wsk::close(_In_ SOCKET *sock)
         auto st = sock->Basic->WskCloseSocket(sock->Self, irp.get());
         irp.wait_for_completion(st);
 
+        KeSetEvent(&sock->close_done, IO_NO_INCREMENT, false);
         return st;
 }
 
 /*
- * @param sock must be closed 
+ * @param sock must be closed
  */
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 void wsk::free(_Inout_ SOCKET* &sock)
 {
         if (auto &s = sock) {
-                s->recv_irp.dtor();
-                s->send_irp.dtor();
-                s->close_irp.dtor();
-
-                ExFreePoolWithTag(s, WSK_POOL_TAG);
+                delete s;
                 s = nullptr;
         }
 }
@@ -545,6 +558,7 @@ _IRQL_requires_max_(APC_LEVEL)
 PAGED NTSTATUS wsk::bind(_In_ SOCKET *sock, _In_ SOCKADDR *LocalAddress)
 {
         PAGED_CODE();
+        NT_ASSERT(sock);
 
         sync_irp irp;
         if (!irp) {
@@ -568,6 +582,7 @@ _IRQL_requires_max_(APC_LEVEL)
 PAGED NTSTATUS wsk::disconnect(_In_ SOCKET *sock, _In_opt_ WSK_BUF *buffer, _In_ ULONG flags)
 {
         PAGED_CODE();
+        NT_ASSERT(sock);
 
         sync_irp irp;
         if (!irp) {
@@ -583,6 +598,7 @@ _IRQL_requires_max_(APC_LEVEL)
 PAGED NTSTATUS wsk::getlocaladdr(_In_ SOCKET *sock, _Out_ SOCKADDR *LocalAddress)
 {
         PAGED_CODE();
+        NT_ASSERT(sock);
 
         sync_irp irp;
         if (!irp) {
@@ -598,6 +614,7 @@ _IRQL_requires_max_(APC_LEVEL)
 PAGED NTSTATUS wsk::getremoteaddr(_In_ SOCKET *sock, _Out_ SOCKADDR *RemoteAddress)
 {
         PAGED_CODE();
+        NT_ASSERT(sock);
 
         sync_irp irp;
         if (!irp) {

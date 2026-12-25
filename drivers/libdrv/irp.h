@@ -31,27 +31,31 @@ class irp_ptr : public generic_handle<irp_ptr_traits>
 public:
         using generic_handle<irp_ptr_traits>::generic_handle;
 
-	_IRQL_requires_same_
-	_IRQL_requires_max_(DISPATCH_LEVEL)
+        _IRQL_requires_same_
+        _IRQL_requires_max_(DISPATCH_LEVEL)
         irp_ptr(_In_ CCHAR StackSize, _In_ bool ChargeQuota) :
                 irp_ptr(IoAllocateIrp(StackSize, ChargeQuota)) {}
 
-	_IRQL_requires_same_
-	_IRQL_requires_max_(DISPATCH_LEVEL)
-	constexpr auto operator ->(this auto&& self)
-	{
-		NT_ASSERT(self.get());
-		return self.get();
-	}
+        _IRQL_requires_same_
+        _IRQL_requires_max_(DISPATCH_LEVEL)
+        constexpr auto operator ->(this auto&& self)
+        {
+                NT_ASSERT(self.get());
+                return self.get();
+        }
 
-	_IRQL_requires_same_
-	_IRQL_requires_max_(DISPATCH_LEVEL)
-	constexpr auto& operator *(this auto&& self)
-	{
-		NT_ASSERT(self.get());
-		return *self.get();
-	}
+        _IRQL_requires_same_
+        _IRQL_requires_max_(DISPATCH_LEVEL)
+        constexpr auto& operator *(this auto&& self)
+        {
+                NT_ASSERT(self.get());
+                return *self.get();
+        }
 };
+
+
+struct defer_init_t { explicit defer_init_t() = default; };
+inline constexpr defer_init_t defer_init;
 
 
 class sync_irp
@@ -60,6 +64,8 @@ public:
         _IRQL_requires_same_
         _IRQL_requires_max_(DISPATCH_LEVEL)
         sync_irp() { ctor(); } // works for allocations on stack
+
+        constexpr explicit sync_irp(defer_init_t) {}
 
         _IRQL_requires_same_
         _IRQL_requires_max_(DISPATCH_LEVEL)
@@ -123,7 +129,7 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 constexpr auto list_entry(_In_ IRP *irp)
 {
-	return &irp->Tail.Overlay.ListEntry;
+        return &irp->Tail.Overlay.ListEntry;
 }
 
 /*
@@ -154,7 +160,7 @@ inline auto& get_params_others(_In_ IO_STACK_LOCATION *loc)
         auto &p = loc->Parameters.Others;
 
         static_assert(sizeof(T) <= sizeof(p));
-        static_assert(alignof(T) <= alignof(decltype(p))); 
+        static_assert(alignof(T) <= alignof(decltype(p)));
 
         return reinterpret_cast<T&>(p);
 }
@@ -187,4 +193,3 @@ PAGED NTSTATUS device_io_control(
         _In_ bool internal = false);
 
 } // namespace libdrv
-

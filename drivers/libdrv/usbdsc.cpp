@@ -59,7 +59,7 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 bool libdrv::is_valid(_In_ const USB_OS_STRING_DESCRIPTOR &d)
 {
-	return  d.bLength == sizeof(d) && 
-		d.bDescriptorType == USB_STRING_DESCRIPTOR_TYPE && 
-		RtlEqualMemory(d.Signature, L"MSFT100", sizeof(d.Signature));
+        return  d.bLength == sizeof(d) &&
+                d.bDescriptorType == USB_STRING_DESCRIPTOR_TYPE &&
+                RtlEqualMemory(d.Signature, L"MSFT100", sizeof(d.Signature));
 }

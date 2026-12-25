@@ -16,7 +16,7 @@ namespace libdrv
 /*
  * Hub request types
  */
-enum { 
+enum {
         USB_RT_HUB  = USB_TYPE_CLASS | USB_RECIP_DEVICE,
         USB_RT_PORT = USB_TYPE_CLASS | USB_RECIP_OTHER,
 };

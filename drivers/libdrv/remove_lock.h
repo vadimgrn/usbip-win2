@@ -24,12 +24,12 @@ public:
 
         _IRQL_requires_same_
         _IRQL_requires_max_(DISPATCH_LEVEL)
-        remove_lock_guard(_Inout_ IO_REMOVE_LOCK &lock, _In_ adopt_lock_t, _In_opt_ void *tag = nullptr) : 
+        remove_lock_guard(_Inout_ IO_REMOVE_LOCK &lock, _In_ adopt_lock_t, _In_opt_ void *tag = nullptr) :
                 m_lock(&lock), m_tag(tag) {}
 
         _IRQL_requires_same_
         _IRQL_requires_max_(DISPATCH_LEVEL)
-        ~remove_lock_guard() 
+        ~remove_lock_guard()
         {
                 if (m_lock) {
                         IoReleaseRemoveLock(m_lock, m_tag);
@@ -45,9 +45,9 @@ public:
         auto status() const { return m_status; }
         auto tag() const { return m_tag; }
 
-        auto clear() 
-        { 
-                m_lock = nullptr; 
+        auto clear()
+        {
+                m_lock = nullptr;
 
                 auto tag = m_tag;
                 m_tag = nullptr;

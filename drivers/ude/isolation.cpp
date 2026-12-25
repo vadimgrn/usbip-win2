@@ -28,7 +28,7 @@ struct vhci_session_ctx
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(vhci_session_ctx, get_vhci_session_ctx)
 
 _IRQL_requires_same_
-_IRQL_requires_max_(APC_LEVEL)
+_IRQL_requires_(PASSIVE_LEVEL)
 PAGED auto get_requestor_session_id(_In_ WDFREQUEST request)
 {
         PAGED_CODE();

@@ -13,9 +13,9 @@ struct _USBD_INTERFACE_INFORMATION;
 namespace libdrv
 {
 
-enum { 
-	SELECT_CONFIGURATION_STR_BUFSZ = 1024, 
-	SELECT_INTERFACE_STR_BUFSZ = SELECT_CONFIGURATION_STR_BUFSZ 
+enum {
+        SELECT_CONFIGURATION_STR_BUFSZ = 1024,
+        SELECT_INTERFACE_STR_BUFSZ = SELECT_CONFIGURATION_STR_BUFSZ
 };
 
 _IRQL_requires_same_
@@ -25,11 +25,11 @@ bool is_valid(_In_ const _USBD_INTERFACE_INFORMATION *iface, _In_opt_ const void
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 const char *select_configuration_str(
-	_Out_writes_bytes_(len) char *buf, _In_ size_t len, _In_ const _URB_SELECT_CONFIGURATION *cfg);
+        _Out_writes_bytes_(len) char *buf, _In_ size_t len, _In_ const _URB_SELECT_CONFIGURATION *cfg);
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 const char *select_interface_str(
-	_Out_writes_bytes_(len) char *buf, _In_ size_t len, _In_ const _URB_SELECT_INTERFACE &iface);
+        _Out_writes_bytes_(len) char *buf, _In_ size_t len, _In_ const _URB_SELECT_INTERFACE &iface);
 
 } // namespace libdrv

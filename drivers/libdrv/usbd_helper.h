@@ -46,22 +46,22 @@ UINT32 to_linux_flags(_In_ ULONG TransferFlags, _In_ bool dir_in, _In_ USBD_PIPE
 
 constexpr auto IsTransferDirectionIn(ULONG TransferFlags)
 {
-	return USBD_TRANSFER_DIRECTION_IN == USBD_TRANSFER_DIRECTION_FLAG(TransferFlags);
+        return USBD_TRANSFER_DIRECTION_IN == USBD_TRANSFER_DIRECTION_FLAG(TransferFlags);
 }
 
 constexpr auto IsTransferDirectionOut(ULONG TransferFlags)
 {
-	return USBD_TRANSFER_DIRECTION_OUT == USBD_TRANSFER_DIRECTION_FLAG(TransferFlags);
+        return USBD_TRANSFER_DIRECTION_OUT == USBD_TRANSFER_DIRECTION_FLAG(TransferFlags);
 }
 
 constexpr auto is_transfer_dir_in(_In_ const USB_DEFAULT_PIPE_SETUP_PACKET &r)
 {
-	return r.bmRequestType.s.Dir == BMREQUEST_DEVICE_TO_HOST;
+        return r.bmRequestType.s.Dir == BMREQUEST_DEVICE_TO_HOST;
 }
 
 constexpr auto is_transfer_dir_out(_In_ const USB_DEFAULT_PIPE_SETUP_PACKET &r)
 {
-	return r.bmRequestType.s.Dir == BMREQUEST_HOST_TO_DEVICE;
+        return r.bmRequestType.s.Dir == BMREQUEST_HOST_TO_DEVICE;
 }
 
 template<typename Transfer>
@@ -85,9 +85,9 @@ inline decltype(auto) get_setup_packet(_Inout_ Transfer &r)
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 inline bool operator == (
-	_In_ const USB_DEFAULT_PIPE_SETUP_PACKET &a, _In_ const USB_DEFAULT_PIPE_SETUP_PACKET &b)
+        _In_ const USB_DEFAULT_PIPE_SETUP_PACKET &a, _In_ const USB_DEFAULT_PIPE_SETUP_PACKET &b)
 {
-	return RtlEqualMemory(&a, &b, sizeof(a));
+        return RtlEqualMemory(&a, &b, sizeof(a));
 }
 
 template<typename Transfer>
@@ -95,8 +95,8 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 inline auto is_transfer_dir_in(_In_ const Transfer &r)
 {
-	auto &pkt = get_setup_packet(r);
-	return is_transfer_dir_in(pkt);
+        auto &pkt = get_setup_packet(r);
+        return is_transfer_dir_in(pkt);
 }
 
 template<typename Transfer>
@@ -104,25 +104,25 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 inline auto is_transfer_dir_out(_In_ const Transfer &r)
 {
-	auto &pkt = get_setup_packet(r);
-	return is_transfer_dir_out(pkt);
+        auto &pkt = get_setup_packet(r);
+        return is_transfer_dir_out(pkt);
 }
 
 constexpr auto is_transfer_dir_in(const usbip::header &h)
 {
-	return h.direction == usbip::direction::in;
+        return h.direction == usbip::direction::in;
 }
 
 constexpr auto is_transfer_dir_out(const usbip::header &h)
 {
-	return h.direction == usbip::direction::out;
+        return h.direction == usbip::direction::out;
 }
 
 constexpr auto is_isoch(_In_ const URB &urb)
 {
-	auto f = urb.UrbHeader.Function;
-	return  f == URB_FUNCTION_ISOCH_TRANSFER || 
-		f == URB_FUNCTION_ISOCH_TRANSFER_USING_CHAINED_MDL;
+        auto f = urb.UrbHeader.Function;
+        return  f == URB_FUNCTION_ISOCH_TRANSFER ||
+                f == URB_FUNCTION_ISOCH_TRANSFER_USING_CHAINED_MDL;
 }
 
 } // namespace libdrv

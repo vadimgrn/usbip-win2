@@ -35,9 +35,37 @@ static_assert(user_sid_subauthority_cnt == 5);
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
+constexpr ULONG length_sid(_In_ const SID &s)
+{
+        return static_cast<ULONG>(offsetof(SID, SubAuthority) + s.SubAuthorityCount*sizeof(*s.SubAuthority));
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
 auto operator==(_In_ const SID_IDENTIFIER_AUTHORITY &a, _In_ const SID_IDENTIFIER_AUTHORITY &b)
 {
         return RtlCompareMemory(&a, &b, sizeof(a)) == sizeof(a);
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+auto is_nt_authority_single_rid(_In_ const sid_blob &sid, _Out_ ULONG &rid)
+{
+        rid = 0;
+
+        if (!libdrv::is_valid(sid)) {
+                return false;
+        }
+
+        const auto &s = *reinterpret_cast<const SID*>(sid.data);
+        constexpr SID_IDENTIFIER_AUTHORITY nt_auth = SECURITY_NT_AUTHORITY;
+
+        if (!(s.SubAuthorityCount == 1 && s.IdentifierAuthority == nt_auth)) {
+                return false;
+        }
+
+        rid = s.SubAuthority[0];
+        return true;
 }
 
 /*
@@ -448,17 +476,26 @@ PAGED bool libdrv::is_caller_sid(_In_ IRP *irp, _In_ const sid_blob &expected_si
 }
 
 /*
- * @aee libusbip/src/sid.cpp, is_valid
+ * Validates sid_blob directly in nonpaged code rather than calling RtlValidSid/RtlLengthSid:
+ * both RTL routines are paged (<= APC_LEVEL, see ReactOS sdk/lib/rtl/sid.c).
+ * @see libusbip/src/sid.cpp, is_valid
  */
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 bool libdrv::is_valid(_In_ const sid_blob &sid)
 {
-        auto psid = const_cast<UCHAR*>(sid.data);
+        static_assert(alignof(sid_blob) >= alignof(SID));
+        static_assert(offsetof(sid_blob, data) % alignof(SID) == 0);
 
-        return check_sid_length_range(sid.length) &&
-               RtlValidSid(psid) &&
-               sid.length == RtlLengthSid(psid);
+        if (!check_sid_length_range(sid.length)) {
+                return false;
+        }
+
+        const auto &s = *reinterpret_cast<const SID*>(sid.data);
+
+        return  s.Revision == SID_REVISION &&
+                s.SubAuthorityCount <= SID_MAX_SUB_AUTHORITIES &&
+                sid.length == length_sid(s);
 }
 
 _IRQL_requires_same_
@@ -470,33 +507,35 @@ bool libdrv::is_user_sid(_In_ const sid_blob &sid)
 }
 
 /*
- * SeExports is an exported global structure from ntoskrnl.exe.
- * During early Phase 0 kernel boot (inside SepVariableInitialization),
- * Security Reference Monitor statically allocates and initializes
- * the well-known system SIDs (including SeLocalSystemSid for S-1-5-18,
- * SeWorldSid, SeAnonymousLogonSid, etc.) long before any driver is loaded.
+ * Compares directly against SECURITY_NT_AUTHORITY and SECURITY_LOCAL_SYSTEM_RID instead of
+ * SeExports->SeLocalSystemSid because well-known SIDs in SeExports are allocated from PagedPool
+ * (see ReactOS ntoskrnl/se/sid.c) and cannot be dereferenced at DISPATCH_LEVEL.
  */
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 bool libdrv::is_system_sid(_In_ const sid_blob &sid)
 {
-        return is_valid(sid) &&
-               RtlEqualSid(const_cast<UCHAR*>(sid.data), SeExports->SeLocalSystemSid);
+        ULONG rid;
+        return is_nt_authority_single_rid(sid, rid) && rid == SECURITY_LOCAL_SYSTEM_RID;
 }
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 bool libdrv::is_service_sid(_In_ const sid_blob &sid)
 {
-        if (!is_valid(sid)) {
+        ULONG rid;
+        if (!is_nt_authority_single_rid(sid, rid)) {
                 return false;
         }
 
-        auto psid = const_cast<UCHAR*>(sid.data);
+        switch (rid) {
+        case SECURITY_LOCAL_SYSTEM_RID:
+        case SECURITY_LOCAL_SERVICE_RID:
+        case SECURITY_NETWORK_SERVICE_RID:
+                return true;
+        }
 
-        return RtlEqualSid(psid, SeExports->SeLocalSystemSid)  ||
-               RtlEqualSid(psid, SeExports->SeLocalServiceSid) ||
-               RtlEqualSid(psid, SeExports->SeNetworkServiceSid);
+        return false;
 }
 
 _IRQL_requires_same_
@@ -535,10 +574,11 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 bool usbip::operator==(_In_ const sid_blob &a, _In_ const sid_blob &b)
 {
+        // RtlEqualSid is paged (<= APC_LEVEL, calls RtlLengthSid; see ReactOS sdk/lib/rtl/sid.c).
         return a.length == b.length &&
                libdrv::is_valid(a) &&
                libdrv::is_valid(b) &&
-               RtlEqualSid(const_cast<UCHAR*>(a.data), const_cast<UCHAR*>(b.data));
+               RtlEqualMemory(a.data, b.data, a.length);
 }
 
 /*
@@ -562,17 +602,30 @@ bool usbip::operator==(_In_ const sid_blob &a, _In_ const sid_blob &b)
  * }
  */
 _IRQL_requires_same_
-_IRQL_requires_max_(APC_LEVEL)
+_IRQL_requires_(PASSIVE_LEVEL)
 PAGED ULONG libdrv::get_requestor_session_id(_In_ IRP *irp)
 {
         PAGED_CODE();
         NT_ASSERT(irp);
 
-        auto id = session::invalid;
-        if (!NT_SUCCESS(IoGetRequestorSessionId(irp, &id))) {
-                NT_ASSERT(id == session::invalid);
+        if (auto thread = irp->Tail.Overlay.Thread) {
+                BOOLEAN copy_on_open;
+                BOOLEAN effective_only;
+                SECURITY_IMPERSONATION_LEVEL level;
+                if (auto token = PsReferenceImpersonationToken(thread, &copy_on_open, &effective_only, &level)) {
+                        token_handle h(token);
+                        if (level < SecurityImpersonation) {
+                                return session::invalid;
+                        }
+                        ULONG id;
+                        auto st = SeQuerySessionIdToken(h.get(), &id);
+                        return NT_SUCCESS(st) ? id : session::invalid;
+                }
         }
-        return id;
+
+        ULONG id;
+        auto st = IoGetRequestorSessionId(irp, &id);
+        return NT_SUCCESS(st) ? id : session::invalid;
 }
 
 _IRQL_requires_same_
