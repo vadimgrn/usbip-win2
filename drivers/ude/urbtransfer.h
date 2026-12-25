@@ -13,14 +13,14 @@ namespace usbip
 
 struct UrbTransfer
 {
-	using type = _URB_CONTROL_TRANSFER;
+        using type = _URB_CONTROL_TRANSFER;
 
-	UCHAR Reserved[offsetof(type, PipeHandle)];
-	decltype(type::PipeHandle) PipeHandle;
-	decltype(type::TransferFlags) TransferFlags;
-	decltype(type::TransferBufferLength) TransferBufferLength;
-	decltype(type::TransferBuffer) TransferBuffer;
-	decltype(type::TransferBufferMDL) TransferBufferMDL;
+        UCHAR Reserved[offsetof(type, PipeHandle)];
+        decltype(type::PipeHandle) PipeHandle;
+        decltype(type::TransferFlags) TransferFlags;
+        decltype(type::TransferBufferLength) TransferBufferLength;
+        decltype(type::TransferBuffer) TransferBuffer;
+        decltype(type::TransferBufferMDL) TransferBufferMDL;
 };
 
 constexpr auto has_transfer_buffer(_In_ const URB &urb)
@@ -70,16 +70,16 @@ constexpr auto has_transfer_buffer(_In_ const URB &urb)
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-inline auto& AsUrbTransfer(_In_ URB &urb) 
-{ 
+inline auto& AsUrbTransfer(_In_ URB &urb)
+{
         NT_ASSERT(has_transfer_buffer(urb));
         return reinterpret_cast<UrbTransfer&>(urb);
 }
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-inline auto& AsUrbTransfer(_In_ const URB &urb) 
-{ 
+inline auto& AsUrbTransfer(_In_ const URB &urb)
+{
         NT_ASSERT(has_transfer_buffer(urb));
         return reinterpret_cast<const UrbTransfer&>(urb);
 }

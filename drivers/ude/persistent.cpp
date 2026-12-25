@@ -17,7 +17,7 @@
 
 #include <ntstrsafe.h>
 
-namespace 
+namespace
 {
 
 using namespace usbip;
@@ -194,10 +194,11 @@ auto is_match(_In_ const attach_ctx &r, _In_ const stop_attach_options &opt)
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-auto reattach_req_remove(_Inout_ vhci_ctx &vhci, _In_ const stop_attach_options &opt)
+auto reattach_req_remove(_Inout_ vhci_ctx &vhci, _In_ const stop_attach_options &opt, _Out_ bool &timer_stopped)
 {
         wdf::ObjectRef ref;
         auto col = vhci.reattach_req;
+        timer_stopped = false;
 
         wdf::spinlock lck(vhci.reattach_req_lock);
 
@@ -215,6 +216,7 @@ auto reattach_req_remove(_Inout_ vhci_ctx &vhci, _In_ const stop_attach_options 
                 }
 
                 set_flag(r.canceled);
+                timer_stopped = WdfTimerStop(r.timer, false);
                 ref.reset(req);
                 WdfCollectionRemoveItem(col, i);
                 break;
@@ -574,11 +576,20 @@ void send_plugin_hardware(
 
         WdfRequestSetCompletionRoutine(request, on_plugin_hardware, WDF_NO_CONTEXT);
 
+        wdf::ObjectRef ref(request);
+        auto &r = *get_attach_ctx(request);
+        auto &vhci = *get_vhci_ctx(r.vhci);
+
         if (!WdfRequestSend(request, target, WDF_NO_SEND_OPTIONS)) {
                 auto err = WdfRequestGetStatus(request);
                 Trace(TRACE_LEVEL_ERROR, "WdfRequestSend %!STATUS!", err);
         } else {
                 req.release();
+                if (auto reason = cancel_reason(r, vhci)) {
+                        auto delivered = WdfRequestCancelSentRequest(request);
+                        TraceDbg("req %04x, %s after send, cancel delivered %!BOOLEAN!",
+                                 ptr04x(request), reason, delivered);
+                }
         }
 }
 
@@ -835,7 +846,7 @@ PAGED auto validate_trailing_nulls(_In_ const wchar_t *p, _In_ const wchar_t *en
         return STATUS_SUCCESS;
 }
 
-} // namespace 
+} // namespace
 
 
 /*
@@ -869,9 +880,16 @@ PAGED void usbip::start_attach_attempts(
                 ++r.retry_cnt;
 
                 enum { DELAY = 30 }; // long delay after UdecxUsbDevicePlugOutAndDelete
-                NT_VERIFY(!WdfTimerStart(r.timer, WDF_REL_TIMEOUT_IN_SEC(DELAY)));
+                {
+                        wdf::spinlock lck(ctx.reattach_req_lock);
+                        if (auto reason = cancel_reason(r, ctx)) {
+                                TraceDbg("req %04x, %s before timer arm", ptr04x(req.get()), reason);
+                                return;
+                        }
+                        NT_VERIFY(!WdfTimerStart(r.timer, WDF_REL_TIMEOUT_IN_SEC(DELAY)));
+                        TraceDbg("req %04x, delayed for %u secs.", ptr04x(req.get()), DELAY);
+                }
 
-                TraceDbg("req %04x, delayed for %u secs.", ptr04x(req.get()), DELAY);
                 req.release();
         }
 }
@@ -880,12 +898,12 @@ PAGED void usbip::start_attach_attempts(
  * You cannot access request's context space here even when an extra reference is acquired.
  * The request can be in undefined state (completing/completed), a BSOD can occur.
  *
- * The timer callback will be fired. Because WdfRequestReuse() clears WDF's internal
- * cancellation flag, attach_ctx::canceled is also set under reattach_req_lock in
- * reattach_req_remove() and checked by on_plugin_hardware() and on_attach_timer().
+ * Because WdfRequestReuse() clears WDF's internal cancellation flag, attach_ctx::canceled is
+ * also set under reattach_req_lock in reattach_req_remove() and checked by on_plugin_hardware(),
+ * on_attach_timer(), start_attach_attempts(), and send_plugin_hardware().
  *
- * If timer in system queue, its callback will delete cancelled request sooner or later.
- * The latter is a problem, these requests will be piling up and can cause Denial Of Service.
+ * If WdfTimerStop() dequeues the pending timer before its callback runs, the canceled request
+ * is deleted immediately instead of waiting for the timer delay (up to ReattachMaxDelay).
  */
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
@@ -894,10 +912,19 @@ int usbip::stop_attach_attempts(_Inout_ vhci_ctx &vhci, _In_ const stop_attach_o
         auto owner = get_owner(opt);
         auto session_id = owner ? owner->session_id : session::invalid;
         int cnt = 0;
+        bool timer_stopped;
 
-        while (auto req = reattach_req_remove(vhci, opt)) {
+        while (auto req = reattach_req_remove(vhci, opt, timer_stopped)) {
 
                 ++cnt;
+
+                if (timer_stopped) {
+                        TraceDbg("hash %lx, session %lu -> req %04x, timer stopped, deleting",
+                                  opt.location_hash, session_id, ptr04x(req.get()));
+                        WdfObjectDelete(req.get());
+                        continue;
+                }
+
                 auto delivered = WdfRequestCancelSentRequest(req.get<WDFREQUEST>());
 
                 TraceDbg("hash %lx, session %lu -> req %04x, cancel request was delivered %!BOOLEAN!",
@@ -1211,8 +1238,8 @@ PAGED NTSTATUS usbip::hash_location(_Inout_ ULONG &hash, _In_ const device_attri
                 pbuf = buf.get<wchar_t>();
         }
 
-        UNICODE_STRING str { 
-                .MaximumLength = cb, 
+        UNICODE_STRING str {
+                .MaximumLength = cb,
                 .Buffer = pbuf
         };
 

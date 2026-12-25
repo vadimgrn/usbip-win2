@@ -59,6 +59,7 @@ struct workitem_ctx
         ADDRINFOEXW *addrinfo; // list head
         irp_args args;
         bool one_attempt;
+        bool connecting_emitted;
 
         workitem_ctx& operator=(const workitem_ctx&) = delete;
         workitem_ctx& operator=(workitem_ctx &&src);
@@ -79,6 +80,8 @@ workitem_ctx& workitem_ctx::operator=(workitem_ctx &&src)
         vhci = src.vhci;
         args = src.args;
         one_attempt = src.one_attempt;
+        connecting_emitted = src.connecting_emitted;
+        src.connecting_emitted = false;
 
         NT_ASSERT(!request);
         request = src.request;
@@ -112,10 +115,10 @@ PAGED void log(_In_ const usbip_usb_device &d)
         PAGED_CODE();
         TraceDbg("usbip_usb_device(path '%s', busid %s, busnum %d, devnum %d, %!usb_device_speed!,"
                 "vid %#x, pid %#x, rev %#x, class/sub/proto %x/%x/%x, "
-                "bConfigurationValue %d, bNumConfigurations %d, bNumInterfaces %d)", 
-                d.path, d.busid, d.busnum, d.devnum, d.speed, 
+                "bConfigurationValue %d, bNumConfigurations %d, bNumInterfaces %d)",
+                d.path, d.busid, d.busnum, d.devnum, d.speed,
                 d.idVendor, d.idProduct, d.bcdDevice,
-                d.bDeviceClass, d.bDeviceSubClass, d.bDeviceProtocol, 
+                d.bDeviceClass, d.bDeviceSubClass, d.bDeviceProtocol,
                 d.bConfigurationValue, d.bNumConfigurations, d.bNumInterfaces);
 }
 
@@ -207,8 +210,8 @@ PAGED auto import_remote_device(_Inout_ device_ctx_ext &ext)
         if (!NT_SUCCESS(st)) {
                 return st;
         }
- 
-        auto &udev = reply.udev; 
+
+        auto &udev = reply.udev;
         log(udev);
 
         {
@@ -225,10 +228,9 @@ PAGED auto import_remote_device(_Inout_ device_ctx_ext &ext)
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED NTSTATUS plugin(_In_ UDECXUSBDEVICE device, _Inout_ int &port, _Inout_ bool &plugged)
+PAGED NTSTATUS plugin(_In_ UDECXUSBDEVICE device, _Inout_ int &port)
 {
         PAGED_CODE();
-        NT_ASSERT(!plugged);
 
         auto st = vhci::claim_roothub_port(device, port);
         if (!NT_SUCCESS(st)) {
@@ -244,22 +246,33 @@ PAGED NTSTATUS plugin(_In_ UDECXUSBDEVICE device, _Inout_ int &port, _Inout_ boo
         auto &dev = *get_device_ctx(device);
         auto speed = dev.speed();
 
-        UDECX_USB_DEVICE_PLUG_IN_OPTIONS options; 
+        UDECX_USB_DEVICE_PLUG_IN_OPTIONS options;
         UDECX_USB_DEVICE_PLUG_IN_OPTIONS_INIT(&options);
 
         auto &portnum = speed < USB_SPEED_SUPER ? options.Usb20PortNumber : options.Usb30PortNumber;
         portnum = port;
 
+        waitlock lck(dev.state_lock);
+
+        if (get_flag(dev.unplugged)) {
+                TraceDbg("dev %04x, unplugged before plug-in", ptr04x(device));
+                return STATUS_CANCELLED;
+        }
+
         st = UdecxUsbDevicePlugIn(device, &options);
         if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "UdecxUsbDevicePlugIn %!STATUS!", st);
                 return st;
-        } else { // UdecxUsbDevicePlugOutAndDelete must be called instead of WdfObjectDelete
-                plugged = true;
         }
 
+        dev.plugged = true;
+
         auto f = dev.wsk_events() ? events::start_receive_data : start_receive_data_irp;
-        return f(device);
+        st = f(device);
+        if (NT_SUCCESS(st)) {
+                device_state_changed(dev, vhci::state::plugged);
+        }
+        return st;
 }
 
 _IRQL_requires_same_
@@ -335,7 +348,7 @@ PAGED auto set_options(_In_ wsk::SOCKET *sock)
 
         Trace(TRACE_LEVEL_VERBOSE, "set keepalive: idle(%d) + cnt(%d)*intvl(%d) => %I64u sec",
                 idle, cnt, intvl, keepalive(idle, cnt, intvl));
-        
+
         return STATUS_SUCCESS;
 }
 
@@ -372,23 +385,16 @@ PAGED auto connected(_In_ WDFREQUEST request, _Inout_ workitem_ctx &ctx, _Inout_
         if (!NT_SUCCESS(st)) {
                 return st;
         }
+        ObjectRef dev_ref(dev);
         ctx.ctx_ext = WDF_NO_HANDLE; // now dev owns it
 
-        bool plugout_and_delete{};
-        st = plugin(dev, out->port, plugout_and_delete);
-
+        st = plugin(dev, out->port);
         if (!NT_SUCCESS(st)) {
-                device::detach(dev, plugout_and_delete);
-                if (!plugout_and_delete) {
-                        WdfObjectDelete(dev);
-                }
+                device::detach(dev, true);
                 return st;
         }
 
         Trace(TRACE_LEVEL_INFORMATION, "dev %04x plugged in, port %d", ptr04x(dev), out->port);
-
-        auto dc = get_device_ctx(dev);
-        device_state_changed(*dc, vhci::state::plugged);
 
         WdfRequestSetInformation(request, out_sz);
         return STATUS_SUCCESS;
@@ -418,8 +424,8 @@ PAGED auto create_socket(_Inout_ SOCKET* &sock, _In_ const ADDRINFOEXW &ai, _In_
         PAGED_CODE();
         NT_ASSERT(!sock);
 
-        auto st = socket(sock, static_cast<ADDRESS_FAMILY>(ai.ai_family), 
-                         static_cast<USHORT>(ai.ai_socktype), ai.ai_protocol, 
+        auto st = socket(sock, static_cast<ADDRESS_FAMILY>(ai.ai_family),
+                         static_cast<USHORT>(ai.ai_socktype), ai.ai_protocol,
                          WSK_FLAG_CONNECTION_SOCKET, socket_ctx, events::wsk_dispatch);
 
         if (!NT_SUCCESS(st)) {
@@ -483,12 +489,20 @@ PAGED auto connect(
 {
         PAGED_CODE();
 
-        if (auto &sa = *reinterpret_cast<SOCKADDR_INET*>(ai.ai_addr); sa.si_family == AF_INET) {
-                auto &v4 = sa.Ipv4;
+        if (!ai.ai_addr) {
+                Trace(TRACE_LEVEL_ERROR, "ai_addr is NULL");
+                return STATUS_INVALID_PARAMETER;
+        }
+
+        if (ai.ai_family == AF_INET && ai.ai_addrlen >= sizeof(SOCKADDR_IN)) {
+                auto &v4 = reinterpret_cast<const SOCKADDR_IN&>(*ai.ai_addr);
                 TraceDbg("%!IPADDR!", v4.sin_addr.s_addr);
-        } else {
-                auto &v6 = sa.Ipv6;
+        } else if (ai.ai_family == AF_INET6 && ai.ai_addrlen >= sizeof(SOCKADDR_IN6)) {
+                auto &v6 = reinterpret_cast<const SOCKADDR_IN6&>(*ai.ai_addr);
                 TraceDbg("%!BIN!", WppBinary(&v6.sin6_addr, sizeof(v6.sin6_addr)));
+        } else {
+                Trace(TRACE_LEVEL_ERROR, "Unsupported ai_family %d, ai_addrlen %Iu", ai.ai_family, ai.ai_addrlen);
+                return STATUS_NOT_SUPPORTED;
         }
 
         auto st = create_socket(ext.sock, ai, &ext);
@@ -596,8 +610,12 @@ PAGED void NTAPI complete(_In_ WDFWORKITEM wi)
         } else if (auto ai = ctx.args.ai) {
                 st = on_connect(request, ctx, ext, *ai);
         } else if (NT_SUCCESS(st)) { // on_addrinfo
-                NT_ASSERT(ctx.addrinfo);
-                st = connect(request, ctx, ext, *ctx.addrinfo);
+                if (!ctx.addrinfo) {
+                        Trace(TRACE_LEVEL_ERROR, "addrinfo is NULL");
+                        st = STATUS_UNSUCCESSFUL;
+                } else {
+                        st = connect(request, ctx, ext, *ctx.addrinfo);
+                }
         }
 
         if (st == STATUS_PENDING) {
@@ -608,8 +626,13 @@ PAGED void NTAPI complete(_In_ WDFWORKITEM wi)
                 WdfRequestSetInformation(request, 0);
         }
 
-        if (!ctx.one_attempt) {
-                update_attach_attempts(ctx.vhci, vhci, ext.attr, st);
+        auto vhci_dev = ctx.vhci;
+        auto one_attempt = ctx.one_attempt;
+
+        del.reset(); // run workitem_cleanup (close_socket, free addrinfo) before retry or completion
+
+        if (!one_attempt) {
+                update_attach_attempts(vhci_dev, vhci, ext.attr, st);
         }
 
         TraceDbg("req %04x, %!STATUS!", ptr04x(request), st);
@@ -625,11 +648,11 @@ _IRQL_requires_(PASSIVE_LEVEL)
 PAGED void workitem_cleanup(_In_ WDFOBJECT object)
 {
         PAGED_CODE();
-        
+
         auto wi = static_cast<WDFWORKITEM>(object); // WdfWorkItemGetParentObject(wi) returns NULL
         auto &ctx = *get_workitem_ctx(wi);
 
-        TraceDbg("req %04x, addrinfo %04x, device_ctx_ext %04x", 
+        TraceDbg("req %04x, addrinfo %04x, device_ctx_ext %04x",
                   ptr04x(ctx.request), ptr04x(ctx.addrinfo), ptr04x(ctx.ctx_ext));
 
         wsk::free(ctx.addrinfo);
@@ -639,7 +662,9 @@ PAGED void workitem_cleanup(_In_ WDFOBJECT object)
                 auto &ext = get_device_ctx_ext(mem); // or ctx.ext()
 
                 close_socket(ext.sock);
-                device_state_changed(ctx.vhci, ext.attr, 0, vhci::state::disconnected);
+                if (ctx.connecting_emitted) {
+                        device_state_changed(ctx.vhci, ext.attr, 0, vhci::state::disconnected);
+                }
 
                 WdfObjectDelete(mem);
                 mem = WDF_NO_HANDLE;
@@ -791,6 +816,7 @@ PAGED auto plugin_hardware(
                 return st;
         }
 
+        ctx.connecting_emitted = true;
         device_state_changed(vhci, ext.attr, 0, vhci::state::connecting);
 
         st = getaddrinfo(request, wi, ctx, ext); // completion handler will be called if STATUS_PENDING
@@ -895,7 +921,7 @@ PAGED NTSTATUS stop_attach_attempts(
         } else if (in_sz != sizeof(*in)) {
                 return STATUS_INVALID_BUFFER_SIZE;
         } else if (in->size != sizeof(*in)) {
-                Trace(TRACE_LEVEL_ERROR, "stop_attach_attempts.size %lu != sizeof(stop_attach_attempts) %Iu", 
+                Trace(TRACE_LEVEL_ERROR, "stop_attach_attempts.size %lu != sizeof(stop_attach_attempts) %Iu",
                         in->size, sizeof(*in));
 
                 return USBIP_ERROR_ABI;
@@ -1603,9 +1629,9 @@ PAGED void device_control(
 }
 
 /*
- * There is an internal lock on the registry, but that’s just to ensure that registry operations are atomic; 
- * that is, that if one thread writes a value to the registry and another thread reads that same value 
- * from the registry, then the value that comes back is either the value before the write took place 
+ * There is an internal lock on the registry, but that’s just to ensure that registry operations are atomic;
+ * that is, that if one thread writes a value to the registry and another thread reads that same value
+ * from the registry, then the value that comes back is either the value before the write took place
  * or the value after the write took place, but not some sort of mixture of the two.
  *
  * @see Raymond Chen, The inability to lock someone out of the registry is a feature, not a bug
@@ -1645,8 +1671,8 @@ PAGED void device_control_parallel(
         NTSTATUS st;
 
         if (auto handler = get_parallel_handler(IoControlCode)) {
-                TraceDbg("req %04x, %s(%#08lX), OutputBufferLength %Iu, InputBufferLength %Iu", 
-                          ptr04x(Request), device_control_name(IoControlCode), IoControlCode, 
+                TraceDbg("req %04x, %s(%#08lX), OutputBufferLength %Iu, InputBufferLength %Iu",
+                          ptr04x(Request), device_control_name(IoControlCode), IoControlCode,
                           OutputBufferLength, InputBufferLength);
 
                 st = handler(Request, OutputBufferLength, InputBufferLength);
@@ -1788,7 +1814,7 @@ PAGED void internal_device_control(
 {
         PAGED_CODE();
 
-        TraceDbg("%s(%#08lX), OutputBufferLength %Iu, InputBufferLength %Iu", 
+        TraceDbg("%s(%#08lX), OutputBufferLength %Iu, InputBufferLength %Iu",
                   device_control_name(ioctl), ioctl, output_len, input_len);
 
         auto st = ioctl == vhci::ioctl::INTERNAL_GET_PORT_ISOLATION ?

@@ -46,18 +46,18 @@ enum : ULONG { URB_BUF_LEN = MAXULONG }; // set mdl_size to URB.TransferBufferLe
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS make_transfer_buffer_mdl(
-	_Inout_ Mdl &mdl, _In_ ULONG mdl_size, _In_ LOCK_OPERATION operation, _In_ const _URB &urb);
+        _Inout_ Mdl &mdl, _In_ ULONG mdl_size, _In_ LOCK_OPERATION operation, _In_ const _URB &urb);
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 inline auto verify(_In_ const WSK_BUF &buf, _In_ bool exact)
 {
-	if (buf.Offset || !buf.Length) {
-		return false;
-	}
+        if (buf.Offset || !buf.Length) {
+                return false;
+        }
 
-	auto sz = libdrv::size(buf.Mdl);
-	return exact ? buf.Length == sz : buf.Length <= sz;
+        auto sz = libdrv::size(buf.Mdl);
+        return exact ? buf.Length == sz : buf.Length <= sz;
 }
 
 } // namespace usbip

@@ -139,7 +139,7 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 _Must_inspect_result_
 auto wsk_receive(
         _In_opt_ void *SocketContext, _In_ ULONG Flags,
-	_In_opt_ _WSK_DATA_INDICATION *DataIndication,
+        _In_opt_ _WSK_DATA_INDICATION *DataIndication,
         _In_ SIZE_T BytesIndicated, _Inout_ SIZE_T *BytesAccepted)
 {
         *BytesAccepted = 0;
@@ -244,6 +244,7 @@ PAGED NTSTATUS usbip::events::start_receive_data(_In_ UDECXUSBDEVICE device)
         st = wsk::event_callback_control(dev.sock(), wsk_event_mask, false);
         if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "event_callback_control %!STATUS!", st);
+                free(dev.recv_buf);
         }
         return st;
 }

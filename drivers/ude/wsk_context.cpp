@@ -25,7 +25,7 @@ void free_function_ex(_In_ __drv_freesMem(Mem) void *Buffer, _Inout_ LOOKASIDE_L
         auto ctx = static_cast<wsk_context*>(Buffer);
         NT_ASSERT(ctx);
 
-        TraceWSK("%04x, isoc[%Iu]", ptr04x(ctx), ctx->isoc_alloc_cnt);
+        TraceWSK("%04x, isoc[%lu]", ptr04x(ctx), ctx->isoc_alloc_cnt);
 
         ctx->reset_mdl_buf();
         ctx->mdl_hdr.reset();
@@ -134,7 +134,7 @@ NTSTATUS usbip::init_wsk_context_list()
                 return STATUS_ALREADY_INITIALIZED;
         }
 
-        auto st = ExInitializeLookasideListEx(&g_lookaside, allocate_function_ex, free_function_ex, 
+        auto st = ExInitializeLookasideListEx(&g_lookaside, allocate_function_ex, free_function_ex,
                                                NonPagedPoolNx, 0, sizeof(wsk_context), unique_ptr::pooltag, 0);
 
         g_initialized = NT_SUCCESS(st);
@@ -222,6 +222,12 @@ NTSTATUS usbip::prepare_isoc(_Inout_ wsk_context &ctx, _In_ ULONG NumberOfPacket
                 return STATUS_SUCCESS;
         }
 
+        if (NumberOfPackets > max_iso_packets) {
+                Trace(TRACE_LEVEL_ERROR, "NumberOfPackets(%lu) > max_iso_packets(%d)",
+                                          NumberOfPackets, max_iso_packets);
+                return STATUS_INVALID_PARAMETER;
+        }
+
         ULONG isoc_len = NumberOfPackets*sizeof(*ctx.isoc);
 
         if (ctx.isoc_alloc_cnt < NumberOfPackets) {
@@ -268,16 +274,16 @@ void usbip::wsk_context_ptr::reset(wsk_context *ctx, bool reuse)
 }
 
 wsk_context* usbip::wsk_context_ptr::release()
-{ 
+{
         auto tmp = m_ctx;
-        m_ctx = nullptr; 
+        m_ctx = nullptr;
         return tmp;
 }
 
 seqnum_t usbip::wsk_context_ptr::seqnum(bool byte_swap) const
 {
         NT_ASSERT(m_ctx);
-        
+
         auto seqnum = m_ctx->hdr.seqnum;
         static_assert(sizeof(seqnum) == sizeof(unsigned long));
 

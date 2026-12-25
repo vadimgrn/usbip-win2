@@ -62,9 +62,9 @@ NTSTATUS usbip::realloc(_Inout_ ring_buffer_data* &data, _In_ size_t bytes)
         auto p = ptr.release<ring_buffer_data>();
 
         p->capacity = capacity;
-        p->size = buf_size; 
+        p->size = buf_size;
 
-        p->head = buf_size;
+        p->head = buf_size < capacity ? buf_size : 0;
         p->tail = 0;
 
         p->buf = reinterpret_cast<char*>(p + 1);

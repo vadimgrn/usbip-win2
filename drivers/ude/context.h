@@ -106,15 +106,15 @@ struct device_attributes
 };
 
 /*
- * Context extention for device_ctx. 
+ * Context extention for device_ctx.
  *
- * TCP/IP connection must be established before creation of UDECXUSBDEVICE because UdecxUsbDeviceInitSetSpeed 
- * must be called prior UdecxUsbDeviceCreate. So, these data can't be stored in device_ctx. 
- * The server's response on command OP_REQ_IMPORT contains required usbip_usb_device.speed. 
- * 
- * device_ctx_ext can't be embedded into device_ctx because SocketContext must be passed to WskSocket(). 
+ * TCP/IP connection must be established before creation of UDECXUSBDEVICE because UdecxUsbDeviceInitSetSpeed
+ * must be called prior UdecxUsbDeviceCreate. So, these data can't be stored in device_ctx.
+ * The server's response on command OP_REQ_IMPORT contains required usbip_usb_device.speed.
+ *
+ * device_ctx_ext can't be embedded into device_ctx because SocketContext must be passed to WskSocket().
  * Pointer to instance of device_ctx_ext will be passed.
- * 
+ *
  * Alternative is to claim portnum in vhci_ctx.devices and pass it as SocketContext.
  */
 struct device_ctx_ext
@@ -158,7 +158,7 @@ struct device_ctx
 
         UINT64 id; // monotonic non-zero per-device id for ude_filter -> vhci requests
 
-        UDECXUSBENDPOINT ep0; // default control pipe
+        LIST_ENTRY endpoints; // head for endpoint_ctx::entry, protected by endpoint_list_lock
         WDFSPINLOCK endpoint_list_lock; // for endpoint_ctx::entry
 
         LIST_ENTRY requests; // list head, requests that are waiting for USBIP_RET_SUBMIT from a server
@@ -187,8 +187,10 @@ struct device_ctx
         EX_RUNDOWN_REF sends_rundown;
         LONG sending;
 
+        WDFWAITLOCK state_lock; // serializes plug-in/receive startup against detach
         LONG unplugged; // initiated detach that may still be ongoing, use set_flag/get_flag
         USHORT bcdUSB; // USB_DEVICE_DESCRIPTOR.bcdUSB
+        bool plugged; // protected by state_lock
         bool ep0_added;
 };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(device_ctx, get_device_ctx)
@@ -216,8 +218,8 @@ struct endpoint_ctx
         };
 
         USBD_PIPE_HANDLE PipeHandle;
-        LIST_ENTRY entry; // list head if default control pipe, protected by device_ctx::endpoint_list_lock
-};        
+        LIST_ENTRY entry; // head is device_ctx::endpoints, protected by device_ctx::endpoint_list_lock
+};
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(endpoint_ctx, get_endpoint_ctx)
 
 WDF_DECLARE_CONTEXT_TYPE(UDECXUSBENDPOINT); // WdfObjectGet_UDECXUSBENDPOINT

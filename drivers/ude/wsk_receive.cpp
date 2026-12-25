@@ -13,6 +13,7 @@
 #include "urbtransfer.h"
 #include "request_list.h"
 
+#include <libdrv/ch9.h>
 #include <libdrv/usbd_helper.h>
 #include <libdrv/dbgcommon.h>
 #include <libdrv/usbdsc.h>
@@ -28,22 +29,22 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 void log(_In_ const USB_DEVICE_DESCRIPTOR &d)
 {
-	TraceUrb("DEV: bLength %d, bcdUSB %#x, bDeviceClass %#x, bDeviceSubClass %#x, bDeviceProtocol %#x, "
-		"bMaxPacketSize0 %d, idVendor %#x, idProduct %#x, bcdDevice %#x, "
-		"iManufacturer %d, iProduct %d, iSerialNumber %d, bNumConfigurations %d",
-		d.bLength, d.bcdUSB, d.bDeviceClass, d.bDeviceSubClass, d.bDeviceProtocol, 
-		d.bMaxPacketSize0, d.idVendor, d.idProduct, d.bcdDevice, 
-		d.iManufacturer, d.iProduct, d.iSerialNumber, d.bNumConfigurations);
+        TraceUrb("DEV: bLength %d, bcdUSB %#x, bDeviceClass %#x, bDeviceSubClass %#x, bDeviceProtocol %#x, "
+                "bMaxPacketSize0 %d, idVendor %#x, idProduct %#x, bcdDevice %#x, "
+                "iManufacturer %d, iProduct %d, iSerialNumber %d, bNumConfigurations %d",
+                d.bLength, d.bcdUSB, d.bDeviceClass, d.bDeviceSubClass, d.bDeviceProtocol,
+                d.bMaxPacketSize0, d.idVendor, d.idProduct, d.bcdDevice,
+                d.iManufacturer, d.iProduct, d.iSerialNumber, d.bNumConfigurations);
 }
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 void log(_In_ const USB_CONFIGURATION_DESCRIPTOR &d)
 {
-	TraceUrb("CFG: bLength %d, wTotalLength %hu(%#x), bNumInterfaces %d, "
-		 "bConfigurationValue %d, iConfiguration %d, bmAttributes %#x, MaxPower %d",
-		  d.bLength, d.wTotalLength, d.wTotalLength, d.bNumInterfaces, 
-		  d.bConfigurationValue, d.iConfiguration, d.bmAttributes, d.MaxPower);
+        TraceUrb("CFG: bLength %d, wTotalLength %hu(%#x), bNumInterfaces %d, "
+                 "bConfigurationValue %d, iConfiguration %d, bmAttributes %#x, MaxPower %d",
+                  d.bLength, d.wTotalLength, d.wTotalLength, d.bNumInterfaces,
+                  d.bConfigurationValue, d.iConfiguration, d.bmAttributes, d.MaxPower);
 }
 
 enum : UCHAR { HS_MIN_INTVL = 1, HS_MAX_INTVL = 16 }; // USB_ENDPOINT_DESCRIPTOR.bInterval
@@ -141,8 +142,8 @@ void patch_ls_fs_config(_In_opt_ USB_CONFIGURATION_DESCRIPTOR *cd, _In_ int bcdU
 
                 if (auto eq = e.wMaxPacketSize == old_pkt && e.bInterval == old_intvl; !eq) {
                         TraceDbg("bLength %d, %!usb_descriptor_type!, bEndpointAddress %#x, "
-                                 "bmAttributes %#x, wMaxPacketSize %d (was %d), bInterval %d (was %d)", 
-                                  e.bLength, e.bDescriptorType, e.bEndpointAddress, e.bmAttributes, 
+                                 "bmAttributes %#x, wMaxPacketSize %d (was %d), bInterval %d (was %d)",
+                                  e.bLength, e.bDescriptorType, e.bEndpointAddress, e.bmAttributes,
                                   e.wMaxPacketSize, old_pkt, e.bInterval, old_intvl);
                 }
         }
@@ -158,7 +159,7 @@ auto validate(_In_ const iso_packet_descriptor &sd, _In_ ULONG64 dd_offset, _In_
         }
 
         if (sd.offset != dd_offset) [[unlikely]] { // buffer is compacted, but offsets are intact
-                Trace(TRACE_LEVEL_ERROR, "offset %u != Offset %Iu", sd.offset, dd_offset);
+                Trace(TRACE_LEVEL_ERROR, "offset %u != Offset %I64u", sd.offset, dd_offset);
                 return false;
         }
 
@@ -335,7 +336,7 @@ auto fill_isoc_data(
         _Inout_ _URB_ISOCH_TRANSFER &r, _In_ bool dir_in, _In_opt_ MDL *mdl, _In_opt_ UCHAR *buffer,
         _In_ ULONG buf_len, _In_ ULONG actual_length, _In_ const iso_packet_descriptor *src)
 {
-	for (auto i = static_cast<LONG64>(r.NumberOfPackets) - 1; i >= 0; --i) { // set dd.Status and dd.Length
+        for (auto i = static_cast<LONG64>(r.NumberOfPackets) - 1; i >= 0; --i) { // set dd.Status and dd.Length
                 auto &sd = src[i];
 
                 auto &dd = r.IsoPacket[i];
@@ -447,7 +448,7 @@ auto fill_isoc_data(
 
         if (rb.skip(iso_len); rb.size() != iso.size()) {
                 Trace(TRACE_LEVEL_ERROR, "ring buffer size %Iu != iso[] size %Iu", rb.size(), iso.size());
-                return STATUS_INVALID_BUFFER_SIZE; 
+                return STATUS_INVALID_BUFFER_SIZE;
         }
 
         return STATUS_SUCCESS;
@@ -462,18 +463,18 @@ auto isoch_transfer(_In_ wsk_context &ctx, _In_ bool wsk_events, _In_ const head
 {
         auto cnt = ret.number_of_packets;
 
-	auto &r = urb.UrbIsochronousTransfer;
-	r.ErrorCount = ret.error_count;
+        auto &r = urb.UrbIsochronousTransfer;
+        r.ErrorCount = ret.error_count;
 
-	if (cnt && cnt == ret.error_count) {
-		r.Hdr.Status = USBD_STATUS_ISOCH_REQUEST_FAILED;
-	}
+        if (cnt && cnt == ret.error_count) {
+                r.Hdr.Status = USBD_STATUS_ISOCH_REQUEST_FAILED;
+        }
 
-	if (r.TransferFlags & USBD_START_ISO_TRANSFER_ASAP) {
-		r.StartFrame = ret.start_frame;
-	}
+        if (r.TransferFlags & USBD_START_ISO_TRANSFER_ASAP) {
+                r.StartFrame = ret.start_frame;
+        }
 
-	if (!(cnt >= 0 && static_cast<ULONG>(cnt) == r.NumberOfPackets)) {
+        if (!(cnt >= 0 && static_cast<ULONG>(cnt) == r.NumberOfPackets)) {
                 Trace(TRACE_LEVEL_ERROR, "number_of_packets %d != NumberOfPackets %lu", cnt, r.NumberOfPackets);
                 return STATUS_INVALID_PARAMETER;
         }
@@ -593,9 +594,11 @@ void post_control_transfer(_Inout_ device_ctx &dev, _In_ const _URB_CONTROL_TRAN
 
         USB_COMMON_DESCRIPTOR *dsc;
         auto dsc_len = min(r.TransferBufferLength, buf_len);
+        auto &pkt = get_setup_packet(r);
 
         auto ok = (r.TransferFlags & USBD_DEFAULT_PIPE_TRANSFER) &&
-                  get_setup_packet(r).bRequest == USB_REQUEST_GET_DESCRIPTOR &&
+                  pkt.bmRequestType.B == (USB_DIR_IN | USB_TYPE_STANDARD | USB_RECIP_DEVICE) &&
+                  pkt.bRequest == USB_REQUEST_GET_DESCRIPTOR &&
                   dsc_len >= sizeof(*dsc);
 
         if (!ok) {
@@ -633,12 +636,12 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 void post_process_transfer_buffer(_Inout_ device_ctx &dev, _In_ const URB &urb, _In_ ULONG buf_len)
 {
-	switch (urb.UrbHeader.Function) {
-	case URB_FUNCTION_CONTROL_TRANSFER_EX:
-	case URB_FUNCTION_CONTROL_TRANSFER: // structures are binary compatible, see urbtransfer.cpp
-		static_assert(sizeof(urb.UrbControlTransfer) == sizeof(urb.UrbControlTransferEx));
-		post_control_transfer(dev, urb.UrbControlTransfer, buf_len);
-	}
+        switch (urb.UrbHeader.Function) {
+        case URB_FUNCTION_CONTROL_TRANSFER_EX:
+        case URB_FUNCTION_CONTROL_TRANSFER: // structures are binary compatible, see urbtransfer.cpp
+                static_assert(sizeof(urb.UrbControlTransfer) == sizeof(urb.UrbControlTransferEx));
+                post_control_transfer(dev, urb.UrbControlTransfer, buf_len);
+        }
 }
 
 _IRQL_requires_same_
@@ -672,9 +675,9 @@ auto ret_submit_urb(_Inout_ wsk_context &ctx, _In_ const header_ret_submit &ret,
 
         urb.UrbHeader.Status = ret.status ? to_windows_status(ret.status) : USBD_STATUS_SUCCESS;
 
-	if (is_isoch(urb)) {
-		return isoch_transfer(ctx, wsk_events, ret, urb);
-	}
+        if (is_isoch(urb)) {
+                return isoch_transfer(ctx, wsk_events, ret, urb);
+        }
 
         if (ret.number_of_packets) {
                 Trace(TRACE_LEVEL_ERROR, "non-isoch URB with number_of_packets %d", ret.number_of_packets);
@@ -741,19 +744,19 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 WDFREQUEST usbip::ret_command(_In_ const header &hdr, _Inout_ device_ctx &dev)
 {
-	auto request = hdr.command == RET_SUBMIT ? // request must be completed
-		       device::find_sent_request(dev, hdr.seqnum) : WDF_NO_HANDLE;
+        auto request = hdr.command == RET_SUBMIT ? // request must be completed
+                       device::find_sent_request(dev, hdr.seqnum) : WDF_NO_HANDLE;
 
         if (WPP_LEVEL_FLAGS_ENABLED(TRACE_LEVEL_VERBOSE, FLAG_USBIP)) {
                 size_t len;
                 get_total_size(len, hdr);
 
                 char buf[DBG_USBIP_HDR_BUFSZ];
-                TraceEvents(TRACE_LEVEL_VERBOSE, FLAG_USBIP, "req %04x <- %Iu%s", ptr04x(request), 
+                TraceEvents(TRACE_LEVEL_VERBOSE, FLAG_USBIP, "req %04x <- %Iu%s", ptr04x(request),
                                                  len, dbg_usbip_hdr(buf, sizeof(buf), &hdr, false));
         }
 
-	return request;
+        return request;
 }
 
 _IRQL_requires_same_
@@ -795,37 +798,37 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 bool usbip::validate(_Inout_ header &hdr)
 {
-	byteswap_header(hdr, swap_dir::net2host);
+        byteswap_header(hdr, swap_dir::net2host);
 
-	auto cmd = static_cast<request_type>(hdr.command);
+        auto cmd = static_cast<request_type>(hdr.command);
 
-	switch (cmd) {
-	case RET_SUBMIT: {
-		auto &ret = hdr.ret_submit;
-		if (ret.actual_length < 0) {
-			Trace(TRACE_LEVEL_ERROR, "actual_length(%d) is out of range", ret.actual_length);
-			return false;
-		} else if (ret.number_of_packets == number_of_packets_non_isoch) {
-			ret.number_of_packets = 0;
-		} else if (!is_valid_number_of_packets(ret.number_of_packets)) {
-			Trace(TRACE_LEVEL_ERROR, "number_of_packets(%d) is out of range", ret.number_of_packets);
-			return false;
-		}
-	}	break;
-	case RET_UNLINK:
-		break;
-	default:
-		Trace(TRACE_LEVEL_ERROR, "USBIP_RET_* expected, got %!usbip_request_type!", cmd);
-		return false;
-	}
+        switch (cmd) {
+        case RET_SUBMIT: {
+                auto &ret = hdr.ret_submit;
+                if (ret.actual_length < 0) {
+                        Trace(TRACE_LEVEL_ERROR, "actual_length(%d) is out of range", ret.actual_length);
+                        return false;
+                } else if (ret.number_of_packets == number_of_packets_non_isoch) {
+                        ret.number_of_packets = 0;
+                } else if (!is_valid_number_of_packets(ret.number_of_packets)) {
+                        Trace(TRACE_LEVEL_ERROR, "number_of_packets(%d) is out of range", ret.number_of_packets);
+                        return false;
+                }
+        }       break;
+        case RET_UNLINK:
+                break;
+        default:
+                Trace(TRACE_LEVEL_ERROR, "USBIP_RET_* expected, got %!usbip_request_type!", cmd);
+                return false;
+        }
 
-	auto ok = is_valid_seqnum(hdr.seqnum);
+        auto ok = is_valid_seqnum(hdr.seqnum);
 
-	if (ok) {
-		hdr.direction = extract_dir(hdr.seqnum); // always zero in server response
-	} else {
-		Trace(TRACE_LEVEL_ERROR, "Invalid seqnum %u", hdr.seqnum);
-	}
+        if (ok) {
+                hdr.direction = extract_dir(hdr.seqnum); // always zero in server response
+        } else {
+                Trace(TRACE_LEVEL_ERROR, "Invalid seqnum %u", hdr.seqnum);
+        }
 
-	return ok;
+        return ok;
 }
