@@ -19,6 +19,7 @@
 #include "wsk_receive_events.h"
 
 #include <libdrv/lists.h>
+#include <libdrv/rundown.h>
 #include <libdrv/dbgcommon.h>
 
 namespace
@@ -323,7 +324,8 @@ PAGED auto create_endpoint(
         result = WDF_NO_HANDLE;
 
         auto &dev = *get_device_ctx(device);
-        if (get_flag(dev.unplugged)) {
+        rundown_guard ep_guard(dev.endpoint_rundown);
+        if (!ep_guard || get_flag(dev.unplugged)) {
                 TraceDbg("dev %04x, unplugged", ptr04x(device));
                 return STATUS_DEVICE_NOT_CONNECTED;
         }
@@ -348,6 +350,7 @@ PAGED auto create_endpoint(
                 Trace(TRACE_LEVEL_ERROR, "UdecxUsbEndpointCreate %!STATUS!", st);
                 return st;
         }
+        set_flag(dev.udecx_endpoints_configured);
         wdf::object_delete ep_ptr(ep);
 
         auto &endp = *get_endpoint_ctx(ep);
@@ -426,14 +429,7 @@ PAGED NTSTATUS default_endpoint_add(_In_ UDECXUSBDEVICE dev, _In_ _UDECXUSBENDPO
         PAGED_CODE();
 
         UDECXUSBENDPOINT ep;
-        auto st = create_endpoint(ep, dev, init, EP0);
-
-        if (NT_SUCCESS(st)) {
-                auto &d = *get_device_ctx(dev);
-                d.ep0_added = true;
-        }
-
-        return st;
+        return create_endpoint(ep, dev, init, EP0);
 }
 
 /*
@@ -458,6 +454,7 @@ void endpoints_configure(
         _In_ UDECXUSBDEVICE device, _In_ WDFREQUEST request, _In_ UDECX_ENDPOINTS_CONFIGURE_PARAMS *params)
 {
         NT_ASSERT(!has_urb(request)); // but MajorFunction == IRP_MJ_INTERNAL_DEVICE_CONTROL
+        set_flag(get_device_ctx(device)->udecx_endpoints_configured);
 
         if (auto n = params->EndpointsToConfigureCount) {
                 TraceDbg("dev %04x, EndpointsToConfigure[%lu]%!BIN!", ptr04x(device), n,
@@ -584,6 +581,7 @@ PAGED auto init_device(_In_ UDECXUSBDEVICE device, _Inout_ device_ctx &dev)
         KeInitializeEvent(&dev.sent_requests_drained, NotificationEvent, true);
         InitializeSListHead(&dev.pending_sends);
         ExInitializeRundownProtection(&dev.sends_rundown);
+        ExInitializeRundownProtection(&dev.endpoint_rundown);
 
         WDF_OBJECT_ATTRIBUTES attr;
         WDF_OBJECT_ATTRIBUTES_INIT(&attr);
@@ -868,6 +866,7 @@ PAGED wdm::object_reference usbip::device::detach(
         }
 
         ExWaitForRundownProtectionRelease(&dev.sends_rundown); // cannot send after that
+        ExWaitForRundownProtectionRelease(&dev.endpoint_rundown); // cannot create endpoints after that
         cancel_all_sent_requests(dev);
         stop_request_timeout_timer(dev);
         flush_request_completions(dev);
@@ -889,7 +888,7 @@ PAGED wdm::object_reference usbip::device::detach(
 
         if (plugout_and_delete) {
                 if (was_plugged) {
-                        auto force_delete = !dev.ep0_added;
+                        auto force_delete = !get_flag(dev.udecx_endpoints_configured);
                         ::plugout_and_delete(vhci, device, ext.attr, port, force_delete);
                 } else {
                         WdfObjectDelete(device);
