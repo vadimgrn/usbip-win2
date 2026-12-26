@@ -7,6 +7,7 @@
 
 #include <libusbip/persistent.h>
 
+#include <rpc.h>
 #include <shellapi.h>
 #include <sddl.h>
 
@@ -25,17 +26,65 @@ namespace
 
 using namespace usbip;
 
-constexpr char ascii_tolower(_In_ char ch) noexcept
+HLocal parse_sid(_In_ const std::string &s) noexcept
 {
-        return ch >= 'A' && ch <= 'Z' ? static_cast<char>(ch - 'A' + 'a') : ch;
+        PSID raw{};
+        if (!ConvertStringSidToSidA(s.c_str(), &raw)) {
+                return {};
+        }
+        HLocal sid(raw);
+        if (!IsValidSid(sid.get())) {
+                return {};
+        }
+        return sid;
 }
 
-constexpr bool equal_ascii_ci(_In_ std::string_view a, _In_ std::string_view b) noexcept
+std::wstring utf8_to_wide(_In_ std::string_view s)
 {
-        return std::ranges::equal(a, b, [] (char ca, char cb) {
-                return ascii_tolower(ca) == ascii_tolower(cb);
-        });
+        if (s.empty() || s.size() > static_cast<size_t>(MAXINT)) {
+                return {};
+        }
+        auto len = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+        if (len <= 0) {
+                return {};
+        }
+        std::wstring out(static_cast<size_t>(len), L'\0');
+        auto written = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), len);
+        out.resize(written > 0 ? static_cast<size_t>(written) : 0);
+        return out;
 }
+
+int compare_utf8_ci(_In_ std::string_view a, _In_ std::string_view b)
+{
+        auto wa = utf8_to_wide(a);
+        auto wb = utf8_to_wide(b);
+        auto res = CompareStringOrdinal(wa.c_str(), static_cast<int>(wa.size()),
+                                        wb.c_str(), static_cast<int>(wb.size()), TRUE);
+        if (res == CSTR_LESS_THAN) {
+                return -1;
+        }
+        if (res == CSTR_GREATER_THAN) {
+                return 1;
+        }
+        if (res == CSTR_EQUAL) {
+                return 0;
+        }
+        return a < b ? -1 : (a > b ? 1 : 0);
+}
+
+struct location_ci_less
+{
+        bool operator()(_In_ const device_location &a, _In_ const device_location &b) const
+        {
+                if (auto c = compare_utf8_ci(a.hostname, b.hostname)) {
+                        return c < 0;
+                }
+                if (auto c = compare_utf8_ci(a.service, b.service)) {
+                        return c < 0;
+                }
+                return compare_utf8_ci(a.busid, b.busid) < 0;
+        }
+};
 
 constexpr bool has_sid_prefix(_In_ std::string_view s) noexcept
 {
@@ -96,10 +145,15 @@ bool append_device_line(_Inout_ std::string &out, _In_ const device_config &dev)
 }
 
 std::expected<std::string, DWORD> serialize_payload(
-        _In_ std::string_view caller_sid, _In_ const std::vector<device_config> &devices)
+        _In_ const std::string &caller_sid, _In_ const std::vector<device_config> &devices)
 {
         if (!has_sid_prefix(caller_sid) || has_invalid_chars(caller_sid)) {
                 return std::unexpected(ERROR_INVALID_PARAMETER);
+        }
+
+        auto caller_psid = parse_sid(caller_sid);
+        if (!caller_psid) {
+                return std::unexpected(ERROR_INVALID_SID);
         }
 
         std::string out = std::format("caller_sid={}\n", caller_sid);
@@ -107,6 +161,15 @@ std::expected<std::string, DWORD> serialize_payload(
         for (const auto &dev: devices) {
                 if (!append_device_line(out, dev)) {
                         return std::unexpected(ERROR_INVALID_PARAMETER);
+                }
+                if (dev.iso_mode == isolation::user) {
+                        auto dev_sid = parse_sid(dev.user);
+                        if (!dev_sid) {
+                                return std::unexpected(ERROR_INVALID_SID);
+                        }
+                        if (!EqualSid(dev_sid.get(), caller_psid.get())) {
+                                return std::unexpected(ERROR_ACCESS_DENIED);
+                        }
                 }
         }
 
@@ -296,9 +359,11 @@ std::expected<std::wstring, DWORD> get_self_exe_path()
 struct temp_file_guard
 {
         std::wstring path;
+        Handle handle;
 
         ~temp_file_guard()
         {
+                handle.close();
                 if (!path.empty()) {
                         DeleteFileW(path.c_str());
                 }
@@ -313,15 +378,38 @@ DWORD write_temp_payload(_In_ const std::string &data, _Inout_ temp_file_guard &
                 return dir_len ? ERROR_BUFFER_OVERFLOW : GetLastError();
         }
 
-        wchar_t file[MAX_PATH]{};
-        if (!GetTempFileNameW(dir, L"usb", 0, file)) {
-                return GetLastError();
-        }
-        guard.path = file;
+        std::wstring_view temp_dir(dir, dir_len);
+        Handle h;
 
-        Handle h(CreateFileW(file, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr));
+        for (int attempt = 0; attempt < 8; ++attempt) {
+                UUID uuid{};
+                auto rpc_st = UuidCreate(&uuid);
+                if (!(rpc_st == RPC_S_OK || rpc_st == RPC_S_UUID_LOCAL_ONLY)) {
+                        return static_cast<DWORD>(rpc_st);
+                }
+
+                auto candidate = std::format(
+                        L"{}wusbip-{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}.tmp",
+                        temp_dir,
+                        uuid.Data1, uuid.Data2, uuid.Data3,
+                        uuid.Data4[0], uuid.Data4[1], uuid.Data4[2], uuid.Data4[3],
+                        uuid.Data4[4], uuid.Data4[5], uuid.Data4[6], uuid.Data4[7]);
+
+                h.reset(CreateFileW(candidate.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                    CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY, nullptr));
+                if (h) {
+                        guard.path = std::move(candidate);
+                        break;
+                }
+
+                auto err = GetLastError();
+                if (err != ERROR_FILE_EXISTS) {
+                        return err;
+                }
+        }
+
         if (!h) {
-                return GetLastError();
+                return ERROR_FILE_EXISTS;
         }
 
         size_t offset = 0;
@@ -337,6 +425,11 @@ DWORD write_temp_payload(_In_ const std::string &data, _Inout_ temp_file_guard &
                 offset += written;
         }
 
+        if (!FlushFileBuffers(h.get())) {
+                return GetLastError();
+        }
+
+        guard.handle = std::move(h);
         return ERROR_SUCCESS;
 }
 
@@ -344,7 +437,8 @@ DWORD read_payload_file(_In_ const wchar_t *path, _Out_ std::string &data)
 {
         data.clear();
 
-        Handle h(CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+        Handle h(CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                             OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
         if (!h) {
                 return GetLastError();
         }
@@ -390,22 +484,51 @@ struct sid_deleter
 std::expected<std::vector<device_config>, DWORD> merge_persistent_devices(
         _In_ const std::vector<device_config> &existing,
         _In_ std::vector<device_config> desired,
-        _In_ std::string_view caller_sid)
+        _In_ const std::string &caller_sid)
 {
+        auto caller_psid = parse_sid(caller_sid);
+        if (!caller_psid) {
+                return std::unexpected(ERROR_INVALID_SID);
+        }
+
         std::vector<device_config> merged;
         merged.reserve(existing.size() + desired.size());
 
-        std::set<device_location> foreign_locations;
+        std::set<device_location, location_ci_less> foreign_locations;
         for (const auto &d: existing) {
-                if (d.iso_mode == isolation::user && !equal_ascii_ci(d.user, caller_sid)) {
-                        foreign_locations.insert(d.location);
-                        merged.push_back(d);
+                if (d.iso_mode == isolation::user) {
+                        auto entry_sid = parse_sid(d.user);
+                        if (!entry_sid || !EqualSid(entry_sid.get(), caller_psid.get())) {
+                                foreign_locations.insert(d.location);
+                                merged.push_back(d);
+                        }
                 }
         }
 
+        std::set<device_location, location_ci_less> desired_locations;
         for (const auto &d: desired) {
+                if (d.iso_mode == isolation::user) {
+                        auto entry_sid = parse_sid(d.user);
+                        if (!entry_sid) {
+                                return std::unexpected(ERROR_INVALID_SID);
+                        }
+                        if (!EqualSid(entry_sid.get(), caller_psid.get())) {
+                                return std::unexpected(ERROR_ACCESS_DENIED);
+                        }
+                } else if (d.iso_mode == isolation::none) {
+                        if (!d.user.empty()) {
+                                return std::unexpected(ERROR_INVALID_DATA);
+                        }
+                } else {
+                        return std::unexpected(ERROR_INVALID_DATA);
+                }
+
                 if (foreign_locations.contains(d.location)) {
                         return std::unexpected(ERROR_ACCESS_DENIED);
+                }
+
+                if (!desired_locations.insert(d.location).second) {
+                        return std::unexpected(ERROR_INVALID_DATA);
                 }
         }
 
