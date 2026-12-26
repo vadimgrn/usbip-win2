@@ -817,11 +817,11 @@ void usbip::async_detach_and_delete_all(_In_ WDFDEVICE vhci, _In_ const detach_a
 }
 
 /*
- * Must be called from EvtIoDeviceControl of default queue only.
- * The default queue has WdfIoQueueDispatchSequential and WdfExecutionLevelPassive.
- * If you need to call it from somewhere else, call async_detach.
+ * Callers passing plugout_and_delete = true must run at PASSIVE_LEVEL under
+ * vhci_ctx::ude_lock (serializing against device::create / plugin).
+ * Callers from other contexts or IRQLs must use async_detach_and_delete.
  *
- * @see vhci_ioctl.cpp, device_control.
+ * @see vhci_ioctl.cpp, plugout_hardware.
  *
  * Call UdecxUsbDevicePlugOutAndDelete if UdecxUsbDevicePlugIn was successful.
  * After UdecxUsbDevicePlugOutAndDelete the client driver can no longer use UDECXUSBDEVICE.
