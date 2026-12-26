@@ -17,6 +17,7 @@
 #include <libdrv/lists.h>
 #include <libdrv/timeout.h>
 #include <libdrv/dbgcommon.h>
+#include <libdrv/wdm_cpp.h>
 
 namespace
 {
@@ -193,21 +194,21 @@ void complete(_In_ WDFREQUEST request, _In_ NTSTATUS status)
         UdecxUrbComplete(request, st);
 }
 
-_Function_class_(EVT_WDF_DPC)
 _IRQL_requires_same_
-_IRQL_requires_(DISPATCH_LEVEL)
-void request_completion_dpc(_In_ WDFDPC dpc)
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void drain_request_completions(_Inout_ device_ctx &dev)
 {
-        auto device = static_cast<UDECXUSBDEVICE>(WdfDpcGetParentObject(dpc));
-        auto &dev = *get_device_ctx(device);
+        wdf::ObjectRef dev_guard(get_handle(&dev));
 
         for (auto head = &dev.request_completions; ; ) {
 
                 WDFREQUEST request;
                 NTSTATUS status;
+                wdf::ObjectRef req_dev_ref;
+                bool counted{};
 
                 {
-                        wdf::spinlock lck(dev.requests_lock);
+                        wdm::spin_lock lck(dev.requests_lock);
 
                         if (IsListEmpty(head)) {
                                 break;
@@ -220,12 +221,36 @@ void request_completion_dpc(_In_ WDFDPC dpc)
                         NT_ASSERT(!in_sent_list(req));
                         check_request_locked(req);
 
+                        req_dev_ref.reset(req.device, false); // adopt ref
+                        req.device = WDF_NO_HANDLE;
+
+                        counted = req.counted_in_sent;
+                        req.counted_in_sent = false;
+
                         request = get_handle(&req);
                         status = req.completion_status;
                 }
 
                 complete(request, status); // do not touch request or its context after this call
+
+                if (counted) {
+                        wdm::spin_lock lck(dev.requests_lock);
+                        NT_ASSERT(dev.active_sent_requests);
+                        if (--dev.active_sent_requests == 0) {
+                                KeSetEvent(&dev.sent_requests_drained, IO_NO_INCREMENT, false);
+                        }
+                }
         }
+}
+
+_Function_class_(EVT_WDF_DPC)
+_IRQL_requires_same_
+_IRQL_requires_(DISPATCH_LEVEL)
+void request_completion_dpc(_In_ WDFDPC dpc)
+{
+        auto device = static_cast<UDECXUSBDEVICE>(WdfDpcGetParentObject(dpc));
+        auto &dev = *get_device_ctx(device);
+        drain_request_completions(dev);
 }
 
 _Function_class_(EVT_WDF_REQUEST_CANCEL)
@@ -238,7 +263,7 @@ void cancel(_In_ WDFREQUEST request)
         auto dev = get_device_ctx(device);
 
         {
-                wdf::spinlock lck(dev->requests_lock);
+                wdm::spin_lock lck(dev->requests_lock);
 
                 remove_from_sent_list_locked(req);
                 if (req.cancelable) {
@@ -284,7 +309,7 @@ WDFREQUEST pop_expired_request(_Inout_ device_ctx &dev)
         auto now = KeQueryUnbiasedInterruptTime();
         ULONGLONG earliest{};
 
-        wdf::spinlock lck(dev.requests_lock);
+        wdm::spin_lock lck(dev.requests_lock);
 
         for (auto head = &dev.requests, entry = head->Flink; entry != head; ) {
 
@@ -411,6 +436,21 @@ PAGED void usbip::device::stop_request_timeout_timer(_Inout_ device_ctx &dev)
 }
 
 _IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED void usbip::device::flush_request_completions(_Inout_ device_ctx &dev)
+{
+        PAGED_CODE();
+
+        drain_request_completions(dev);
+        NT_VERIFY(KeWaitForSingleObject(&dev.sent_requests_drained, Executive, KernelMode, false, nullptr) == STATUS_SUCCESS);
+
+        if (dev.request_completion_dpc) {
+                WdfDpcCancel(dev.request_completion_dpc, true);
+        }
+        drain_request_completions(dev);
+}
+
+_IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS usbip::device::init_request_ctx(_In_ WDFREQUEST request, _In_ UDECXUSBDEVICE device)
 {
@@ -438,6 +478,14 @@ NTSTATUS usbip::device::init_request_ctx(_In_ WDFREQUEST request, _In_ UDECXUSBD
         NT_ASSERT(!req->send_completion_pending);
         NT_ASSERT(!req->response_in_progress);
         NT_ASSERT(!req->timeout_due);
+        NT_ASSERT(!req->counted_in_sent);
+
+        if (req->device != device) {
+                WdfObjectReference(device);
+                if (req->device) {
+                        WdfObjectDereference(req->device);
+                }
+        }
 
         *req = request_ctx {
                 .device = device,
@@ -470,7 +518,12 @@ void usbip::device::add_request_to_sent_list(
         check_request_locked(req);
 
         {
-                wdf::spinlock lck(dev.requests_lock);
+                wdm::spin_lock lck(dev.requests_lock);
+                NT_ASSERT(!req.counted_in_sent);
+                req.counted_in_sent = true;
+                if (++dev.active_sent_requests == 1) {
+                        KeClearEvent(&dev.sent_requests_drained);
+                }
                 InsertTailList(&dev.requests, &req.entry);
         }
 }
@@ -496,7 +549,7 @@ NTSTATUS usbip::device::on_send_complete(
         bool enqueue{};
 
         {
-                wdf::spinlock lck(dev.requests_lock);
+                wdm::spin_lock lck(dev.requests_lock);
 
                 NT_ASSERT(req.seqnum == seqnum);
                 NT_ASSERT(req.send_completion_pending);
@@ -541,7 +594,7 @@ WDFREQUEST usbip::device::find_sent_request(_Inout_ device_ctx &dev, _In_ seqnum
         NT_ASSERT(is_valid_seqnum(seqnum));
         WDFREQUEST request = WDF_NO_HANDLE;
 
-        wdf::spinlock lck(dev.requests_lock);
+        wdm::spin_lock lck(dev.requests_lock);
 
         for (auto head = &dev.requests, entry = head->Flink; entry != head; entry = entry->Flink) {
 
@@ -582,7 +635,7 @@ void usbip::device::enqueue_for_completion(_In_ WDFREQUEST request, _In_ NTSTATU
         bool enqueue{};
 
         {
-                wdf::spinlock lck(dev.requests_lock);
+                wdm::spin_lock lck(dev.requests_lock);
 
                 if (req.response_in_progress) {
                         req.response_in_progress = false;
@@ -610,7 +663,7 @@ void usbip::device::cancel_all_sent_requests(_Inout_ device_ctx &dev, _In_ NTSTA
         bool enqueue{};
 
         {
-                wdf::spinlock lck(dev.requests_lock);
+                wdm::spin_lock lck(dev.requests_lock);
 
                 for (auto head = &dev.requests; !IsListEmpty(head); ) {
 
