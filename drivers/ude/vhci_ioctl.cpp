@@ -397,7 +397,8 @@ PAGED auto connected(_In_ WDFREQUEST request, _Inout_ workitem_ctx &ctx, _Inout_
 
         st = plugin(dev, out->port);
         if (!NT_SUCCESS(st)) {
-                device::detach(dev, true);
+                auto abortive = get_flag(get_vhci_ctx(ctx.vhci)->removing);
+                device::detach(dev, true, false, abortive);
                 return st;
         }
 
@@ -667,8 +668,9 @@ PAGED void workitem_cleanup(_In_ WDFOBJECT object)
 
         if (auto &mem = ctx.ctx_ext) {
                 auto &ext = get_device_ctx_ext(mem); // or ctx.ext()
+                auto abortive = get_flag(get_vhci_ctx(ctx.vhci)->removing);
 
-                close_socket(ext.sock);
+                close_socket(ext.sock, abortive);
                 if (ctx.connecting_emitted) {
                         device_state_changed(ctx.vhci, ext.attr, 0, vhci::state::disconnected);
                 }
