@@ -111,6 +111,7 @@ The project uses `libusbip_check` as a **compile-time validation** tool (not a r
 
 ### Building a single project
 - Right-click project > Build (or use Ctrl+Shift+B on selected project)
+- From CLI, target the project through `usbip_win2.slnx` (e.g., `msbuild usbip_win2.slnx -t:libusbip /p:Configuration=Release /p:Platform=x64`) so `.slnx` `<BuildDependency>` entries (such as `resources.vcxproj` generating `<resources/messages.h>`) are honored
 - Output goes to architecture-specific folder (e.g., `x64/Debug/`)
 
 ### Debugging drivers
@@ -130,7 +131,7 @@ Enables querying commit history, branch information, and blame data:
 
 ### Bash Server
 Enables running build and validation commands:
-- Build individual projects: `msbuild userspace/libusbip/libusbip.vcxproj /p:Configuration=Release`
+- Build individual projects: `msbuild usbip_win2.slnx -t:libusbip /p:Configuration=Release /p:Platform=x64`
 - Run libusbip_check for API validation
 - Query project structure with PowerShell
 
