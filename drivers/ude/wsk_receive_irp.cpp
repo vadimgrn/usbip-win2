@@ -102,6 +102,11 @@ PAGED auto validate_urb_payload(_In_ WDFREQUEST request, _In_ const header &hdr,
                         Trace(TRACE_LEVEL_ERROR, "number_of_packets %d != NumberOfPackets %lu", ret.number_of_packets, n);
                         return STATUS_INVALID_PARAMETER;
                 }
+                if (!(ret.error_count >= 0 && ret.error_count <= ret.number_of_packets)) {
+                        Trace(TRACE_LEVEL_ERROR, "error_count %d out of range [0..%d]",
+                              ret.error_count, ret.number_of_packets);
+                        return STATUS_INVALID_PARAMETER;
+                }
         } else if (ret.number_of_packets) {
                 Trace(TRACE_LEVEL_ERROR, "non-isoch URB with number_of_packets %d", ret.number_of_packets);
                 return STATUS_INVALID_PARAMETER;
@@ -115,14 +120,15 @@ PAGED auto validate_urb_payload(_In_ WDFREQUEST request, _In_ const header &hdr,
         auto TransferBufferLength = AsUrbTransfer(urb).TransferBufferLength;
         bool fail;
 
-        if (isoc) { // always has payload
+        if (isoc) { // always has payload (iso_packet_descriptor[])
                 fail = !NT_SUCCESS(check(TransferBufferLength, ret.actual_length)); // do not change buffer length
         } else { // actual_length MUST be assigned, must not have payload for OUT
                 fail = is_transfer_dir_out(hdr) || !NT_SUCCESS(assign(TransferBufferLength, ret.actual_length));
                 UdecxUrbSetBytesCompleted(request, fail ? 0 : TransferBufferLength);
+                fail = fail || !TransferBufferLength;
         }
 
-        if (fail || !TransferBufferLength) {
+        if (fail) {
                 Trace(TRACE_LEVEL_ERROR, "TransferBufferLength(%lu), actual_length(%d), %!usbip_dir!",
                                           TransferBufferLength, ret.actual_length, hdr.direction);
 
