@@ -192,7 +192,9 @@ PAGED auto getsockopt(_In_ SOCKET *sock, int level, int optname, void *optval, s
 
 _IRQL_requires_same_
 _IRQL_requires_max_(APC_LEVEL)
-PAGED auto transfer(_In_ SOCKET *sock, _In_ WSK_BUF *buffer, _In_ ULONG flags, _Out_ SIZE_T &actual, _In_ bool send)
+PAGED auto transfer(
+        _In_ SOCKET *sock, _In_ WSK_BUF *buffer, _In_ ULONG flags, _Out_ SIZE_T &actual,
+        _In_ bool send, _In_ const wait_options &opt)
 {
         PAGED_CODE();
         NT_ASSERT(sock);
@@ -211,7 +213,7 @@ PAGED auto transfer(_In_ SOCKET *sock, _In_ WSK_BUF *buffer, _In_ ULONG flags, _
         irp->reset();
 
         auto st = sock->invoke(func, sock->Self, buffer, flags, irp->get());
-        irp->wait_for_completion(st);
+        irp->wait_for_completion(st, opt.abort_cnt, opt.abort_events, opt.timeout);
 
         actual = NT_SUCCESS(st) ? (*irp)->IoStatus.Information : 0;
         return st;
@@ -240,12 +242,12 @@ NTSTATUS wsk::receive(
 
 _IRQL_requires_same_
 _IRQL_requires_max_(APC_LEVEL)
-PAGED NTSTATUS wsk::send(_In_ SOCKET *sock, _In_ WSK_BUF *buffer, _In_ ULONG flags)
+PAGED NTSTATUS wsk::send(_In_ SOCKET *sock, _In_ WSK_BUF *buffer, _In_ ULONG flags, _In_ const wait_options &opt)
 {
         PAGED_CODE();
 
         SIZE_T sent = 0;
-        auto st = transfer(sock, buffer, flags, sent, true);
+        auto st = transfer(sock, buffer, flags, sent, true, opt);
 
         if (NT_SUCCESS(st) && sent != buffer->Length) {
                 st = STATUS_PARTIAL_COPY;
@@ -256,7 +258,9 @@ PAGED NTSTATUS wsk::send(_In_ SOCKET *sock, _In_ WSK_BUF *buffer, _In_ ULONG fla
 
 _IRQL_requires_same_
 _IRQL_requires_max_(APC_LEVEL)
-PAGED NTSTATUS wsk::receive(_In_ SOCKET *sock, _In_ WSK_BUF *buffer, _In_ ULONG flags, _Out_opt_ SIZE_T *actual)
+PAGED NTSTATUS wsk::receive(
+        _In_ SOCKET *sock, _In_ WSK_BUF *buffer, _In_ ULONG flags, _Out_opt_ SIZE_T *actual,
+        _In_ const wait_options &opt)
 {
         PAGED_CODE();
 
@@ -265,7 +269,7 @@ PAGED NTSTATUS wsk::receive(_In_ SOCKET *sock, _In_ WSK_BUF *buffer, _In_ ULONG 
         }
 
         SIZE_T received = 0;
-        auto st = transfer(sock, buffer, flags, received, false);
+        auto st = transfer(sock, buffer, flags, received, false, opt);
 
         if (actual) {
                 *actual = received;

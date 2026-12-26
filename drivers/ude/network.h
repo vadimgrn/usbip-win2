@@ -25,13 +25,22 @@ _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED bool close_socket(_In_ SOCKET *sock, _In_ bool abortive = false);
 
-_IRQL_requires_same_
-_IRQL_requires_(PASSIVE_LEVEL)
-PAGED NTSTATUS send(_In_ SOCKET *sock, _In_ memory pool, _In_ void *data, _In_ ULONG len);
+struct io_abort
+{
+        KEVENT* const *events{};
+        ULONG events_cnt{};
+        ULONGLONG deadline{}; // KeQueryUnbiasedInterruptTime() in 100ns units, 0 = none
+};
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED NTSTATUS recv(_In_ SOCKET *sock, _In_ memory pool, _Inout_ void *data, _In_ ULONG len);
+PAGED NTSTATUS send(
+        _In_ SOCKET *sock, _In_ memory pool, _In_ void *data, _In_ ULONG len, _In_ const io_abort &abort = {});
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED NTSTATUS recv(
+        _In_ SOCKET *sock, _In_ memory pool, _Inout_ void *data, _In_ ULONG len, _In_ const io_abort &abort = {});
 
 _IRQL_requires_same_
 _IRQL_requires_max_(APC_LEVEL)
@@ -39,7 +48,8 @@ PAGED NTSTATUS set_recvbuf_size(_In_ SOCKET *sock, _In_ ULONG size);
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED USBIP_STATUS recv_op_common(_In_ SOCKET *sock, _In_ UINT16 expected_code);
+PAGED USBIP_STATUS recv_op_common(
+        _In_ SOCKET *sock, _In_ UINT16 expected_code, _In_ const io_abort &abort = {});
 
 enum : ULONG { URB_BUF_LEN = MAXULONG }; // set mdl_size to URB.TransferBufferLength
 

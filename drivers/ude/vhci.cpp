@@ -52,6 +52,7 @@ PAGED void vhci_cleanup(_In_ WDFOBJECT object)
         auto &ctx = *get_vhci_ctx(vhci);
 
         set_flag(ctx.removing); // used to set earlier
+        KeSetEvent(&ctx.removing_event, IO_NO_INCREMENT, false);
 
         if (auto &dev = ctx.shutdown_device) {
                 WdfObjectDelete(dev);
@@ -379,6 +380,7 @@ PAGED auto init_context(_In_ WDFDEVICE vhci)
         }
 
         InitializeListHead(&ctx.fileobjects);
+        KeInitializeEvent(&ctx.removing_event, NotificationEvent, false);
 
         WDF_OBJECT_ATTRIBUTES attr;
         WDF_OBJECT_ATTRIBUTES_INIT(&attr);
@@ -550,6 +552,7 @@ PAGED NTSTATUS vhci_query_remove(_In_ WDFDEVICE vhci)
 
         auto &ctx = *get_vhci_ctx(vhci);
         set_flag(ctx.removing);
+        KeSetEvent(&ctx.removing_event, IO_NO_INCREMENT, false);
 
         session::stop_volume_notification(vhci);
         stop_attach_attempts(ctx);
@@ -571,6 +574,7 @@ PAGED void vhci_cancel_remove(
 
         auto &ctx = *get_vhci_ctx(vhci);
         InterlockedExchange(&ctx.removing, false);
+        KeClearEvent(&ctx.removing_event);
 
         session::resume_volume_notification(vhci);
 
@@ -625,6 +629,7 @@ PAGED void vhci_shutdown(_In_ WDFDEVICE control_device)
 
         auto &ctx = *get_vhci_ctx(vhci);
         set_flag(ctx.removing);
+        KeSetEvent(&ctx.removing_event, IO_NO_INCREMENT, false);
 
         session::stop_volume_notification(vhci);
         stop_attach_attempts(ctx);
@@ -683,6 +688,7 @@ PAGED void vhci_self_managed_io_cleanup(_In_ WDFDEVICE vhci)
 
         auto &ctx = *get_vhci_ctx(vhci);
         set_flag(ctx.removing);
+        KeSetEvent(&ctx.removing_event, IO_NO_INCREMENT, false);
 
         session::stop_volume_notification(vhci);
         stop_attach_attempts(ctx);

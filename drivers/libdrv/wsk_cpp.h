@@ -78,13 +78,23 @@ _IRQL_requires_same_
 _IRQL_requires_max_(APC_LEVEL)
 PAGED NTSTATUS getremoteaddr(_In_ SOCKET *sock, _Out_ SOCKADDR *RemoteAddress);
 
-_IRQL_requires_same_
-_IRQL_requires_max_(APC_LEVEL)
-PAGED NTSTATUS send(_In_ SOCKET *sock, _In_ WSK_BUF *buffer, _In_ ULONG flags = 0);
+struct wait_options
+{
+        KEVENT* const *abort_events{};
+        ULONG abort_cnt{};
+        LARGE_INTEGER *timeout{};
+};
 
 _IRQL_requires_same_
 _IRQL_requires_max_(APC_LEVEL)
-PAGED NTSTATUS receive(_In_ SOCKET *sock, _In_ WSK_BUF *buffer, _In_ ULONG flags = 0, _Out_opt_ SIZE_T *actual = nullptr);
+PAGED NTSTATUS send(
+        _In_ SOCKET *sock, _In_ WSK_BUF *buffer, _In_ ULONG flags = 0, _In_ const wait_options &opt = {});
+
+_IRQL_requires_same_
+_IRQL_requires_max_(APC_LEVEL)
+PAGED NTSTATUS receive(
+        _In_ SOCKET *sock, _In_ WSK_BUF *buffer, _In_ ULONG flags = 0, _Out_opt_ SIZE_T *actual = nullptr,
+        _In_ const wait_options &opt = {});
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)

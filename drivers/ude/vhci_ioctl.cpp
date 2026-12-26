@@ -26,6 +26,7 @@
 #include <libdrv/dbgcommon.h>
 #include <libdrv/strconv.h>
 #include <libdrv/security.h>
+#include <libdrv/timeout.h>
 #include <libdrv/utils.h>
 
 #include <ntstrsafe.h>
@@ -58,6 +59,7 @@ struct workitem_ctx
 
         ADDRINFOEXW *addrinfo; // list head
         irp_args args;
+        KEVENT abort_event;
         bool one_attempt;
         bool connecting_emitted;
 
@@ -122,12 +124,29 @@ PAGED void log(_In_ const usbip_usb_device &d)
                 d.bConfigurationValue, d.bNumConfigurations, d.bNumInterfaces);
 }
 
+struct import_cancel_ctx
+{
+        WDFWORKITEM wi;
+};
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(import_cancel_ctx, get_import_cancel_ctx)
+
+_Function_class_(EVT_WDF_REQUEST_CANCEL)
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void cancel_import_handshake(_In_ WDFREQUEST request)
+{
+        auto wi = get_import_cancel_ctx(request)->wi;
+        auto &ctx = *get_workitem_ctx(wi);
+        KeSetEvent(&ctx.abort_event, IO_NO_INCREMENT, false);
+        WdfObjectDereference(wi);
+}
+
 /*
  * @see <linux>/tools/usb/usbip/src/usbipd.c, recv_request_import
  */
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED auto send_req_import(_In_ device_ctx_ext &ext)
+PAGED auto send_req_import(_In_ device_ctx_ext &ext, _In_ const io_abort &abort)
 {
         PAGED_CODE();
 
@@ -150,22 +169,23 @@ PAGED auto send_req_import(_In_ device_ctx_ext &ext)
         byteswap(req.hdr);
         byteswap(req.body);
 
-        return send(ext.sock, memory::stack, &req, sizeof(req));
+        return send(ext.sock, memory::stack, &req, sizeof(req), abort);
 }
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED NTSTATUS recv_rep_import(_In_ device_ctx_ext &ext, _In_ memory pool, _Out_ op_import_reply &reply)
+PAGED NTSTATUS recv_rep_import(
+        _In_ device_ctx_ext &ext, _In_ memory pool, _Out_ op_import_reply &reply, _In_ const io_abort &abort)
 {
         PAGED_CODE();
         reply = {};
 
-        auto st = recv_op_common(ext.sock, OP_REP_IMPORT);
+        auto st = recv_op_common(ext.sock, OP_REP_IMPORT, abort);
         if (!NT_SUCCESS(st)) {
                 return st;
         }
 
-        st = recv(ext.sock, pool, &reply, sizeof(reply));
+        st = recv(ext.sock, pool, &reply, sizeof(reply), abort);
         if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "Receive op_import_reply %!STATUS!", st);
                 return st;
@@ -195,18 +215,18 @@ PAGED NTSTATUS recv_rep_import(_In_ device_ctx_ext &ext, _In_ memory pool, _Out_
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED auto import_remote_device(_Inout_ device_ctx_ext &ext)
+PAGED auto import_remote_device(_Inout_ device_ctx_ext &ext, _In_ const io_abort &abort)
 {
         PAGED_CODE();
 
-        auto st = send_req_import(ext);
+        auto st = send_req_import(ext, abort);
         if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "Send OP_REQ_IMPORT %!STATUS!", st);
                 return st;
         }
 
         op_import_reply reply;
-        st = recv_rep_import(ext, memory::stack, reply);
+        st = recv_rep_import(ext, memory::stack, reply, abort);
         if (!NT_SUCCESS(st)) {
                 return st;
         }
@@ -359,7 +379,8 @@ PAGED auto set_options(_In_ wsk::SOCKET *sock)
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED auto connected(_In_ WDFREQUEST request, _Inout_ workitem_ctx &ctx, _Inout_ device_ctx_ext &ext)
+PAGED auto connected(
+        _In_ WDFWORKITEM wi, _In_ WDFREQUEST request, _Inout_ workitem_ctx &ctx, _Inout_ device_ctx_ext &ext)
 {
         PAGED_CODE();
         Trace(TRACE_LEVEL_INFORMATION, "%!USTR!:%!USTR!", &ext.attr.node_name, &ext.attr.service_name);
@@ -375,7 +396,49 @@ PAGED auto connected(_In_ WDFREQUEST request, _Inout_ workitem_ctx &ctx, _Inout_
 
         device_state_changed(ctx.vhci, ext.attr, 0, vhci::state::connected);
 
-        st = import_remote_device(ext);
+        KeInitializeEvent(&ctx.abort_event, NotificationEvent, false);
+
+        auto cctx = get_import_cancel_ctx(request);
+        if (!cctx) {
+                WDF_OBJECT_ATTRIBUTES attr;
+                WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, import_cancel_ctx);
+                st = WdfObjectAllocateContext(request, &attr, reinterpret_cast<PVOID*>(&cctx));
+                if (!NT_SUCCESS(st)) {
+                        Trace(TRACE_LEVEL_ERROR, "WdfObjectAllocateContext(import_cancel_ctx) %!STATUS!", st);
+                        return st;
+                }
+        }
+        cctx->wi = wi;
+
+        WdfObjectReference(wi);
+        st = WdfRequestMarkCancelableEx(request, cancel_import_handshake);
+        if (!NT_SUCCESS(st)) {
+                WdfObjectDereference(wi);
+                return st;
+        }
+
+        enum { IMPORT_TIMEOUT_SEC = 20 };
+        KEVENT* abort_events[] { &ctx.abort_event, &get_vhci_ctx(ctx.vhci)->removing_event };
+        const io_abort abort {
+                .events = abort_events,
+                .events_cnt = ARRAYSIZE(abort_events),
+                .deadline = KeQueryUnbiasedInterruptTime() + IMPORT_TIMEOUT_SEC*static_cast<ULONGLONG>(wdm::second),
+        };
+
+        st = import_remote_device(ext, abort);
+
+        auto unmark_st = WdfRequestUnmarkCancelable(request);
+        if (unmark_st == STATUS_CANCELLED) {
+                NT_VERIFY(KeWaitForSingleObject(&ctx.abort_event, Executive, KernelMode, false, nullptr) == STATUS_SUCCESS);
+                st = STATUS_CANCELLED;
+        } else {
+                NT_ASSERT(NT_SUCCESS(unmark_st));
+                WdfObjectDereference(wi);
+                if (NT_SUCCESS(st) && get_flag(get_vhci_ctx(ctx.vhci)->removing)) {
+                        st = STATUS_CANCELLED;
+                }
+        }
+
         if (!NT_SUCCESS(st)) {
                 return st;
         }
@@ -542,6 +605,7 @@ PAGED auto connect(
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED auto on_connect(
+        _In_ WDFWORKITEM wi,
         _In_ WDFREQUEST request,
         _Inout_ workitem_ctx &ctx,
         _Inout_ device_ctx_ext &ext,
@@ -552,7 +616,7 @@ PAGED auto on_connect(
         auto st = WdfRequestGetStatus(request);
 
         if (NT_SUCCESS(st)) {
-                st = connected(request, ctx, ext);
+                st = connected(wi, request, ctx, ext);
                 NT_ASSERT(st != STATUS_PENDING);
         } else {
                 NT_VERIFY(NT_SUCCESS(close(ext.sock)));
@@ -616,7 +680,7 @@ PAGED void NTAPI complete(_In_ WDFWORKITEM wi)
                 st = STATUS_CANCELLED;
                 TraceDbg("req %04x, set %!STATUS!, vhci is being removing", ptr04x(request), st);
         } else if (auto ai = ctx.args.ai) {
-                st = on_connect(request, ctx, ext, *ai);
+                st = on_connect(wi, request, ctx, ext, *ai);
         } else if (NT_SUCCESS(st)) { // on_addrinfo
                 if (!ctx.addrinfo) {
                         Trace(TRACE_LEVEL_ERROR, "addrinfo is NULL");
