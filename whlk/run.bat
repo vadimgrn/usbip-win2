@@ -13,6 +13,9 @@ if errorlevel 1 goto :done
 call :analyze_driver "%USBIP_HOME%\drivers\ude" usbip2_ude.vcxproj usbip2_ude usbip2_ude
 if errorlevel 1 goto :done
 
+call :analyze_driver "%USBIP_HOME%\drivers\ude_filter" ude_filter.vcxproj usbip2_filter ude_filter
+if errorlevel 1 goto :done
+
 call :analyze_driver "%USBIP_HOME%\drivers\vhci_filter" vhci_filter.vcxproj usbip2_vhci_flt vhci_filter
 
 :done
