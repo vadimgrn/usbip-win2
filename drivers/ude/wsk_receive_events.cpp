@@ -122,16 +122,12 @@ auto received(_In_ UDECXUSBDEVICE device, _Inout_ device_ctx &dev, _In_ const ch
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-auto async_reattach(_In_ UDECXUSBDEVICE device, _Inout_ device_ctx &dev, _In_ NTSTATUS st)
+void schedule_async_reattach(_In_ UDECXUSBDEVICE device, _Inout_ device_ctx &dev)
 {
-        if (get_flag(dev.unplugged)) {
-                TraceDbg("dev %04x, %!STATUS!", ptr04x(device), st);
-        } else {
-                TraceDbg("dev %04x, detaching, %!STATUS!", ptr04x(device), st);
+        if (!set_flag(dev.recv_aborted) && !get_flag(dev.unplugged)) {
+                TraceDbg("dev %04x, detaching", ptr04x(device));
                 device::async_detach_and_delete(device, true);
         }
-
-        return st;
 }
 
 _IRQL_requires_same_
@@ -154,8 +150,14 @@ auto wsk_receive(
                           BytesIndicated, wsk::ReceiveEventFlags(buf, sizeof(buf), Flags));
         }
 
+        if (get_flag(dev.unplugged) || get_flag(dev.recv_aborted)) {
+                *BytesAccepted = BytesIndicated;
+                return STATUS_SUCCESS;
+        }
+
         if (!DataIndication) [[unlikely]] { // the socket must be closed ASAP, WSK_EVENT_DISCONNECT will not be called
-                return async_reattach(device, dev, STATUS_SUCCESS);
+                schedule_async_reattach(device, dev);
+                return STATUS_SUCCESS;
         }
 
         for (auto di = DataIndication; di; di = di->Next) {
@@ -178,14 +180,18 @@ auto wsk_receive(
                         auto addr = (const char*)MmGetSystemAddressForMdlSafe(mdl, priority);
                         if (!addr) [[unlikely]] {
                                 Trace(TRACE_LEVEL_ERROR, "MmGetSystemAddressForMdlSafe error");
-                                return async_reattach(device, dev, *BytesAccepted ? STATUS_SUCCESS : STATUS_DATA_NOT_ACCEPTED);
+                                schedule_async_reattach(device, dev);
+                                *BytesAccepted = BytesIndicated;
+                                return STATUS_SUCCESS;
                         }
 
                         SIZE_T len = mdl_len - offset;
                         len = min(len, length);
 
                         if (!received(device, dev, addr + offset, len)) [[unlikely]] {
-                                return async_reattach(device, dev, *BytesAccepted ? STATUS_SUCCESS : STATUS_DATA_NOT_ACCEPTED);
+                                schedule_async_reattach(device, dev);
+                                *BytesAccepted = BytesIndicated;
+                                return STATUS_SUCCESS;
                         }
 
                         *BytesAccepted += len;
@@ -212,7 +218,8 @@ auto wsk_disconnect(_In_opt_ void *SocketContext, _In_ ULONG Flags)
                 TraceDbg("dev %04x, Flags[%s]", ptr04x(device), wsk::DisconnectEventFlags(buf, sizeof(buf), Flags));
         }
 
-        return async_reattach(device, dev, STATUS_SUCCESS);
+        schedule_async_reattach(device, dev);
+        return STATUS_SUCCESS;
 }
 
 constexpr ULONG wsk_events[] {WSK_EVENT_RECEIVE, WSK_EVENT_DISCONNECT};

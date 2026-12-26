@@ -193,6 +193,7 @@ struct device_ctx
 
         EX_RUNDOWN_REF endpoint_rundown;
         LONG udecx_endpoints_configured; // UdecxUsbEndpointCreate succeeded or endpoints_configure ran, use set_flag/get_flag
+        LONG recv_aborted; // fatal WSK event receive/disconnect latch, use set_flag/get_flag
         WDFWAITLOCK state_lock; // serializes plug-in/receive startup against detach
         LONG unplugged; // initiated detach that may still be ongoing, use set_flag/get_flag
         USHORT bcdUSB; // USB_DEVICE_DESCRIPTOR.bcdUSB
