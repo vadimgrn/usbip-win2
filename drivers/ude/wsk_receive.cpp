@@ -462,8 +462,18 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 auto isoch_transfer(_In_ wsk_context &ctx, _In_ bool wsk_events, _In_ const header_ret_submit &ret, _Inout_ URB &urb)
 {
         auto cnt = ret.number_of_packets;
-
         auto &r = urb.UrbIsochronousTransfer;
+
+        if (!(cnt >= 0 && static_cast<ULONG>(cnt) == r.NumberOfPackets)) {
+                Trace(TRACE_LEVEL_ERROR, "number_of_packets %d != NumberOfPackets %lu", cnt, r.NumberOfPackets);
+                return STATUS_INVALID_PARAMETER;
+        }
+
+        if (!(ret.error_count >= 0 && ret.error_count <= cnt)) {
+                Trace(TRACE_LEVEL_ERROR, "error_count %d out of range [0..%d]", ret.error_count, cnt);
+                return STATUS_INVALID_PARAMETER;
+        }
+
         r.ErrorCount = ret.error_count;
 
         if (cnt && cnt == ret.error_count) {
@@ -472,11 +482,6 @@ auto isoch_transfer(_In_ wsk_context &ctx, _In_ bool wsk_events, _In_ const head
 
         if (r.TransferFlags & USBD_START_ISO_TRANSFER_ASAP) {
                 r.StartFrame = ret.start_frame;
-        }
-
-        if (!(cnt >= 0 && static_cast<ULONG>(cnt) == r.NumberOfPackets)) {
-                Trace(TRACE_LEVEL_ERROR, "number_of_packets %d != NumberOfPackets %lu", cnt, r.NumberOfPackets);
-                return STATUS_INVALID_PARAMETER;
         }
 
         MDL *mdl{};
@@ -522,6 +527,13 @@ constexpr auto is_maybe_storage_class(_In_ UCHAR cls)
                cls == USB_DEVICE_CLASS_VENDOR_SPECIFIC;
 }
 
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+inline void add_storage_flags(_Inout_ UCHAR &storage_flags, _In_ UCHAR flags)
+{
+        _InterlockedOr8(reinterpret_cast<volatile char*>(&storage_flags), static_cast<char>(flags));
+}
+
 /*
  * Inspects every interface descriptor in a full configuration descriptor and
  * latches flag_config_seen (plus flag_maybe_storage if any interface
@@ -531,22 +543,43 @@ constexpr auto is_maybe_storage_class(_In_ UCHAR cls)
  */
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-void update_storage_flags(_Inout_ UCHAR &storage_flags, _In_ USB_CONFIGURATION_DESCRIPTOR &cd)
+void update_storage_flags(_Inout_ UCHAR &storage_flags, _In_ const USB_CONFIGURATION_DESCRIPTOR &cd)
 {
+        if (!is_valid(cd)) {
+                add_storage_flags(storage_flags, vhci::imported_device_hardware::flag_maybe_storage);
+                return;
+        }
+
         UCHAR flags = vhci::imported_device_hardware::flag_config_seen;
         bool has_iface{};
 
-        for (USB_INTERFACE_DESCRIPTOR *cur{};
-             (cur = find_next<USB_INTERFACE_DESCRIPTOR>(&cd, cur)); ) {
-                has_iface = true;
-                if (is_maybe_storage_class(cur->bInterfaceClass)) {
-                        flags |= vhci::imported_device_hardware::flag_maybe_storage;
-                        break;
+        auto base = reinterpret_cast<const char*>(&cd);
+        auto end_bytes = base + cd.wTotalLength;
+
+        for (auto cur = reinterpret_cast<const USB_COMMON_DESCRIPTOR*>(base + cd.bLength);
+             reinterpret_cast<const char*>(cur) < end_bytes; cur = next(cur)) {
+
+                auto remaining = static_cast<size_t>(end_bytes - reinterpret_cast<const char*>(cur));
+                if (remaining < sizeof(*cur) || !is_valid(*cur) || cur->bLength > remaining) [[unlikely]] {
+                        add_storage_flags(storage_flags, vhci::imported_device_hardware::flag_maybe_storage);
+                        return;
+                }
+
+                if (cur->bDescriptorType == USB_INTERFACE_DESCRIPTOR_TYPE) {
+                        if (cur->bLength != sizeof(USB_INTERFACE_DESCRIPTOR)) [[unlikely]] {
+                                add_storage_flags(storage_flags, vhci::imported_device_hardware::flag_maybe_storage);
+                                return;
+                        }
+                        has_iface = true;
+                        auto iface = reinterpret_cast<const USB_INTERFACE_DESCRIPTOR*>(cur);
+                        if (is_maybe_storage_class(iface->bInterfaceClass)) {
+                                flags |= vhci::imported_device_hardware::flag_maybe_storage;
+                        }
                 }
         }
 
         if (has_iface) {
-                storage_flags |= flags;
+                add_storage_flags(storage_flags, flags);
         }
 }
 
@@ -561,7 +594,7 @@ void post_process(_Inout_ device_ctx &dev, _Inout_ USB_DEVICE_DESCRIPTOR &d)
         auto &attr = dev.attributes();
 
         if (is_maybe_storage_class(d.bDeviceClass)) {
-                attr.hw.storage_flags |= vhci::imported_device_hardware::flag_maybe_storage;
+                add_storage_flags(attr.hw.storage_flags, vhci::imported_device_hardware::flag_maybe_storage);
         }
 
         if (*attr.config.serial) {
@@ -596,8 +629,7 @@ void post_control_transfer(_Inout_ device_ctx &dev, _In_ const _URB_CONTROL_TRAN
         auto dsc_len = min(r.TransferBufferLength, buf_len);
         auto &pkt = get_setup_packet(r);
 
-        auto ok = (r.TransferFlags & USBD_DEFAULT_PIPE_TRANSFER) &&
-                  pkt.bmRequestType.B == (USB_DIR_IN | USB_TYPE_STANDARD | USB_RECIP_DEVICE) &&
+        auto ok = pkt.bmRequestType.B == (USB_DIR_IN | USB_TYPE_STANDARD | USB_RECIP_DEVICE) &&
                   pkt.bRequest == USB_REQUEST_GET_DESCRIPTOR &&
                   dsc_len >= sizeof(*dsc);
 
@@ -609,6 +641,11 @@ void post_control_transfer(_Inout_ device_ctx &dev, _In_ const _URB_CONTROL_TRAN
                 get_contiguous_buffer(r.TransferBufferMDL, r.TransferBuffer, dsc_len));
 
         if (!dsc) {
+                if (pkt.wValue.HiByte == USB_DEVICE_DESCRIPTOR_TYPE ||
+                    pkt.wValue.HiByte == USB_CONFIGURATION_DESCRIPTOR_TYPE) {
+                        add_storage_flags(dev.attributes().hw.storage_flags,
+                                          vhci::imported_device_hardware::flag_maybe_storage);
+                }
                 return;
         }
 
@@ -625,7 +662,8 @@ void post_control_transfer(_Inout_ device_ctx &dev, _In_ const _URB_CONTROL_TRAN
                 break;
         case USB_CONFIGURATION_DESCRIPTOR_TYPE:
                 if (auto &d = reinterpret_cast<USB_CONFIGURATION_DESCRIPTOR&>(*dsc);
-                        dsc_len > sizeof(d) && d.bLength == sizeof(d) && d.wTotalLength == dsc_len) {
+                    dsc_len >= sizeof(d) && d.bLength == sizeof(d) &&
+                    d.wTotalLength > sizeof(d) && d.wTotalLength <= dsc_len) {
                         post_process(dev, d);
                 }
                 break;
