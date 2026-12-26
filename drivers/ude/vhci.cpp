@@ -392,10 +392,12 @@ PAGED auto init_context(_In_ WDFDEVICE vhci)
                 }
         }
 
-        st = WdfWaitLockCreate(&attr, &ctx.events_lock);
-        if (!NT_SUCCESS(st)) {
-                Trace(TRACE_LEVEL_ERROR, "WdfWaitLockCreate %!STATUS!", st);
-                return st;
+        for (WDFWAITLOCK* v[] { &ctx.events_lock, &ctx.ude_lock }; auto lck: v) {
+                st = WdfWaitLockCreate(&attr, lck);
+                if (!NT_SUCCESS(st)) {
+                        Trace(TRACE_LEVEL_ERROR, "WdfWaitLockCreate %!STATUS!", st);
+                        return st;
+                }
         }
 
         st = WdfCollectionCreate(&attr, &ctx.reattach_req);

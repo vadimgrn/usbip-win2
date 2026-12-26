@@ -52,8 +52,10 @@ struct vhci_ctx
 
         LIST_ENTRY fileobjects; // @see fileobject_ctx::entry
         WDFQUEUE reads; // IRP_MJ_READ
+        WDFQUEUE ioctl_parallel; // PASSIVE_LEVEL parallel IOCTL queue
         int events_subscribers; // SUM(fileobject_ctx::process_events)
         WDFWAITLOCK events_lock;
+        WDFWAITLOCK ude_lock; // serializes device create/plug-in against plugout_hardware
 
         WDFIOTARGET target_self;
         WDFDEVICE shutdown_device; // handles WdfDeviceShutdown

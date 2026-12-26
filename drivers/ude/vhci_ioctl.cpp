@@ -244,6 +244,11 @@ PAGED NTSTATUS plugin(_In_ UDECXUSBDEVICE device, _Inout_ int &port)
         TraceDbg("port %d claimed", port);
 
         auto &dev = *get_device_ctx(device);
+        if (dev.is_isolated() && !is_filter_attached(dev.vhci)) {
+                Trace(TRACE_LEVEL_ERROR, "usbip2_filter detached before plug-in");
+                return STATUS_DEVICE_NOT_READY;
+        }
+
         auto speed = dev.speed();
 
         UDECX_USB_DEVICE_PLUG_IN_OPTIONS options;
@@ -374,6 +379,8 @@ PAGED auto connected(_In_ WDFREQUEST request, _Inout_ workitem_ctx &ctx, _Inout_
         if (!NT_SUCCESS(st)) {
                 return st;
         }
+
+        waitlock ude_lck(get_vhci_ctx(ctx.vhci)->ude_lock);
 
         if (ext.attr.config.iso.mode != vhci::isolation::none && !is_filter_attached(ctx.vhci)) {
                 Trace(TRACE_LEVEL_ERROR, "usbip2_filter is not attached to root hub; refusing isolated plug-in");
@@ -1088,6 +1095,7 @@ PAGED NTSTATUS plugout_hardware(_In_ WDFREQUEST request, _In_ bool reattach)
                   port, args.source_id, reattach, args.owner.session_id, is_admin);
 
         auto vhci = get_vhci(request);
+        waitlock ude_lck(get_vhci_ctx(vhci)->ude_lock);
 
         if (port > 0) {
                 return detach_device(vhci, port, args.source_id, is_admin, args.owner, reattach);
@@ -1100,6 +1108,24 @@ PAGED NTSTATUS plugout_hardware(_In_ WDFREQUEST request, _In_ bool reattach)
         };
 
         return detach_all(vhci, opt);
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED NTSTATUS plugout_hardware_ioctl(
+        _In_ WDFREQUEST request, _In_ size_t /*output_len*/, _In_ size_t /*input_len*/)
+{
+        PAGED_CODE();
+        return plugout_hardware(request, false);
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED NTSTATUS plugout_hardware_and_reattach_ioctl(
+        _In_ WDFREQUEST request, _In_ size_t /*output_len*/, _In_ size_t /*input_len*/)
+{
+        PAGED_CODE();
+        return plugout_hardware(request, true);
 }
 
 _IRQL_requires_same_
@@ -1392,7 +1418,8 @@ PAGED NTSTATUS check_isolate_port_volume(
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED NTSTATUS isolate_port_volume(_In_ WDFREQUEST request)
+PAGED NTSTATUS isolate_port_volume(
+        _In_ WDFREQUEST request, _In_ size_t /*output_len*/, _In_ size_t /*input_len*/)
 {
         PAGED_CODE();
         WdfRequestSetInformation(request, 0);
@@ -1608,15 +1635,6 @@ PAGED void device_control(
         case vhci::ioctl::PLUGIN_HARDWARE_ONCE:
                 st = plugin_hardware(request, true);
                 break;
-        case vhci::ioctl::PLUGOUT_HARDWARE:
-                st = plugout_hardware(request, false);
-                break;
-        case vhci::ioctl::PLUGOUT_HARDWARE_AND_REATTACH:
-                st = plugout_hardware(request, true);
-                break;
-        case vhci::ioctl::ISOLATE_PORT_VOLUME:
-                st = isolate_port_volume(request);
-                break;
         default:
                 st = handle_controller_ioctl(WdfIoQueueGetDevice(queue), request, ioctl);
                 break;
@@ -1651,6 +1669,12 @@ PAGED decltype(get_persistent) *get_parallel_handler(_In_ ULONG IoControlCode)
                 return get_persistent;
         case vhci::ioctl::STOP_ATTACH_ATTEMPTS:
                 return stop_attach_attempts;
+        case vhci::ioctl::PLUGOUT_HARDWARE:
+                return plugout_hardware_ioctl;
+        case vhci::ioctl::PLUGOUT_HARDWARE_AND_REATTACH:
+                return plugout_hardware_and_reattach_ioctl;
+        case vhci::ioctl::ISOLATE_PORT_VOLUME:
+                return isolate_port_volume;
         default:
                 return nullptr;
         }
@@ -1769,7 +1793,9 @@ PAGED void device_read(_In_ WDFQUEUE queue, _In_ WDFREQUEST request, _In_ size_t
  * stays pending across async WSK I/O (SET_CONFIGURATION / SET_INTERFACE /
  * CLEAR_ENDPOINT_STALL) and may arrive at DISPATCH_LEVEL. Handling it on the
  * sequential default queue would deadlock with PLUGOUT_HARDWARE/PnP and block
- * concurrent devices; PASSIVE_LEVEL internal IOCTLs are forwarded there instead.
+ * concurrent devices; PASSIVE_LEVEL internal IOCTLs are forwarded to the
+ * passive parallel IOCTL queue so slow PLUGIN_HARDWARE connects on the default
+ * queue cannot stall PnP (INTERNAL_GET_PORT_ISOLATION).
  */
 _Function_class_(EVT_WDF_IO_QUEUE_IO_INTERNAL_DEVICE_CONTROL)
 _IRQL_requires_same_
@@ -1788,9 +1814,9 @@ void internal_device_control_parallel(
 
                 st = filter::handle_usb_request(vhci, request);
         } else {
-                auto def_queue = WdfDeviceGetDefaultQueue(vhci);
+                auto passive_queue = get_vhci_ctx(vhci)->ioctl_parallel;
 
-                st = WdfRequestForwardToIoQueue(request, def_queue); // -> internal_device_control
+                st = WdfRequestForwardToIoQueue(request, passive_queue); // -> internal_device_control
                 if (!NT_SUCCESS(st)) [[unlikely]] {
                         Trace(TRACE_LEVEL_ERROR, "WdfRequestForwardToIoQueue %!STATUS!", st);
                 } else {
@@ -1856,7 +1882,8 @@ PAGED auto create_dispatch_queue(
         _In_ WDFDEVICE vhci,
         _Inout_ WDF_IO_QUEUE_CONFIG &cfg,
         _In_ WDF_EXECUTION_LEVEL level,
-        _In_ WDF_REQUEST_TYPE type)
+        _In_ WDF_REQUEST_TYPE type,
+        _Out_opt_ WDFQUEUE *out = nullptr)
 {
         PAGED_CODE();
 
@@ -1869,6 +1896,11 @@ PAGED auto create_dispatch_queue(
         st = WdfDeviceConfigureRequestDispatching(vhci, queue, type);
         if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "WdfDeviceConfigureRequestDispatching %!STATUS!", st);
+                return st;
+        }
+
+        if (out) {
+                *out = queue;
         }
         return st;
 }
@@ -1885,18 +1917,26 @@ PAGED NTSTATUS usbip::vhci::create_queues(_In_ WDFDEVICE vhci)
         WDF_IO_QUEUE_CONFIG cfg;
         WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&cfg, WdfIoQueueDispatchSequential); // WdfDeviceGetDefaultQueue
         cfg.EvtIoDeviceControl = device_control;
-        cfg.EvtIoInternalDeviceControl = internal_device_control;
-        cfg.EvtIoRead = device_read;
 
         auto st = create_queue(vhci, cfg, WdfExecutionLevelPassive);
         if (!NT_SUCCESS(st)) {
                 return st;
         }
 
+        WDF_IO_QUEUE_CONFIG_INIT(&cfg, WdfIoQueueDispatchSequential);
+        cfg.EvtIoRead = device_read;
+
+        st = create_dispatch_queue(vhci, cfg, WdfExecutionLevelPassive, WdfRequestTypeRead);
+        if (!NT_SUCCESS(st)) {
+                return st;
+        }
+
         WDF_IO_QUEUE_CONFIG_INIT(&cfg, WdfIoQueueDispatchParallel);
         cfg.EvtIoDeviceControl = device_control_parallel;
+        cfg.EvtIoInternalDeviceControl = internal_device_control;
 
-        st = create_dispatch_queue(vhci, cfg, WdfExecutionLevelPassive, WdfRequestTypeDeviceControl);
+        st = create_dispatch_queue(vhci, cfg, WdfExecutionLevelPassive, WdfRequestTypeDeviceControl,
+                                   &get_vhci_ctx(vhci)->ioctl_parallel);
         if (!NT_SUCCESS(st)) {
                 return st;
         }
