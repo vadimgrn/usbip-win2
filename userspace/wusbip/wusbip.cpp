@@ -770,10 +770,11 @@ void MainFrame::iconize_to_tray()
 void MainFrame::notify_device_state(_In_ const device_state &st)
 {
         if (st.state == state::plugged || st.state == state::connecting || st.state == state::connected) {
-                m_device_isolation[st.device.config.location] = {
-                        st.device.config.iso_mode,
-                        st.device.config.user
-                };
+                auto &entry = m_device_isolation[st.device.config.location];
+                entry.mode = st.device.config.iso_mode;
+                if (!st.device.config.user.empty()) {
+                        entry.user = st.device.config.user;
+                }
         }
 
         if (st.state == state::plugged && st.device.port > 0) {
@@ -1113,7 +1114,7 @@ void MainFrame::on_close_to_tray(wxCommandEvent &event)
 std::optional<std::string> MainFrame::find_cached_isolation_user(_In_ const device_location &loc) const
 {
         if (auto it = m_device_isolation.find(loc);
-            it != m_device_isolation.end() && it->second.mode == isolation::user) {
+            it != m_device_isolation.end() && it->second.mode == isolation::user && !it->second.user.empty()) {
                 return it->second.user;
         }
         return std::nullopt;
@@ -1687,7 +1688,7 @@ void MainFrame::on_isolation(wxCommandEvent &event)
 
                 auto server = tree.GetItemParent(dev);
                 auto dc = make_device_config(tree, server, dev);
-                m_device_isolation[dc.location] = { mode, {} };
+                m_device_isolation[dc.location].mode = mode;
         }
 }
 
@@ -1838,6 +1839,9 @@ void MainFrame::on_save_persistent(wxCommandEvent&)
 
         switch (auto err = commit_persistent_devices(vhci.get(), *persistent, caller_sid)) {
         case ERROR_SUCCESS:
+                for (const auto &d: *persistent) {
+                        m_device_isolation[d.location] = { d.iso_mode, d.user };
+                }
                 set_status_text(wxString::Format(_("%zu persistent device(s) saved"), persistent->size()),
                                 std::chrono::seconds(30));
                 break;
