@@ -598,6 +598,7 @@ PAGED void close_all_devices(_In_ WDFDEVICE vhci, _In_ bool abortive)
 {
         PAGED_CODE();
         auto &ctx = *get_vhci_ctx(vhci);
+        wdf::waitlock ude_lck(ctx.ude_lock);
 
         for (int port = 1; port <= ctx.devices_cnt; ++port) {
 
