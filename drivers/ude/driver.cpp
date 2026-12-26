@@ -18,6 +18,17 @@ namespace
 using namespace usbip;
 using namespace libdrv;
 
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED void cleanup(_In_ DRIVER_OBJECT *drvobj)
+{
+        PAGED_CODE();
+
+        wsk::shutdown();
+        delete_wsk_context_list();
+        WPP_CLEANUP(drvobj);
+}
+
 _Function_class_(EVT_WDF_OBJECT_CONTEXT_CLEANUP)
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -28,11 +39,7 @@ PAGED void driver_cleanup(_In_ WDFOBJECT Object)
         auto drv = static_cast<WDFDRIVER>(Object);
         Trace(TRACE_LEVEL_INFORMATION, "%04x", ptr04x(drv));
 
-        wsk::shutdown();
-        delete_wsk_context_list();
-
-        auto drvobj = WdfDriverWdmGetDriverObject(drv);
-        WPP_CLEANUP(drvobj);
+        cleanup(WdfDriverWdmGetDriverObject(drv));
 }
 
 _IRQL_requires_same_
@@ -82,16 +89,19 @@ CS_INIT EXTERN_C NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *DriverObject, _In_ UNI
 {
         ExInitializeDriverRuntime(0); // @see ExAllocatePool2
 
-        auto st = driver_create(DriverObject, RegistryPath);
-        if (!NT_SUCCESS(st)) {
-                return st;
-        }
-
         WPP_INIT_TRACING(DriverObject, RegistryPath);
         Trace(TRACE_LEVEL_INFORMATION, "RegistryPath '%!USTR!'", RegistryPath);
 
-        st = init();
+        auto st = init();
         if (!NT_SUCCESS(st)) {
+                WPP_CLEANUP(DriverObject);
+                return st;
+        }
+
+        st = driver_create(DriverObject, RegistryPath);
+        if (!NT_SUCCESS(st)) {
+                Trace(TRACE_LEVEL_CRITICAL, "WdfDriverCreate %!STATUS!", st);
+                cleanup(DriverObject);
                 return st;
         }
 
