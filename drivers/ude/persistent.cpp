@@ -47,10 +47,102 @@ struct attach_ctx
         ULONG location_hash; // hash(host,port,busid)
         LONG canceled; // use set_flag/get_flag
 
+        bool in_flight; // protected by reattach_req_lock
+        bool delete_pending; // protected by reattach_req_lock
+        ULONG cancel_refs; // protected by reattach_req_lock
+
         vhci::isolation_data iso; // isolation mode and owner of the device being (re)attached
         sid_blob caller_user_sid; // attaching user SID; iso.owner.sid is empty in isolation::session
 };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(attach_ctx, get_attach_ctx);
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void delete_attach_request(_In_ WDFREQUEST request)
+{
+        auto &r = *get_attach_ctx(request);
+        auto &vhci = *get_vhci_ctx(r.vhci);
+        bool do_delete{};
+
+        {
+                wdf::spinlock lck(vhci.reattach_req_lock);
+                NT_ASSERT(!r.in_flight);
+                NT_ASSERT(!r.delete_pending);
+
+                if (r.cancel_refs) {
+                        r.delete_pending = true;
+                } else {
+                        do_delete = true;
+                }
+        }
+
+        if (do_delete) {
+                WdfObjectDelete(request);
+        }
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void finish_cancel_ref(_In_ WDFREQUEST request)
+{
+        auto &r = *get_attach_ctx(request);
+        auto &vhci = *get_vhci_ctx(r.vhci);
+        bool do_delete{};
+
+        {
+                wdf::spinlock lck(vhci.reattach_req_lock);
+                NT_ASSERT(r.cancel_refs);
+
+                if (--r.cancel_refs == 0 && r.delete_pending) {
+                        do_delete = true;
+                }
+        }
+
+        if (do_delete) {
+                WdfObjectDelete(request);
+        }
+}
+
+class attach_request_ptr
+{
+public:
+        attach_request_ptr() = default;
+        explicit attach_request_ptr(_In_opt_ WDFREQUEST req) : m_req(req) {}
+        ~attach_request_ptr() { reset(); }
+
+        attach_request_ptr(const attach_request_ptr&) = delete;
+        attach_request_ptr& operator=(const attach_request_ptr&) = delete;
+
+        attach_request_ptr(attach_request_ptr&& other) : m_req(other.release()) {}
+        attach_request_ptr& operator=(attach_request_ptr&& other)
+        {
+                if (this != &other) {
+                        reset(other.release());
+                }
+                return *this;
+        }
+
+        constexpr explicit operator bool() const { return m_req; }
+        constexpr WDFREQUEST get() const { return m_req; }
+
+        WDFREQUEST release()
+        {
+                auto tmp = m_req;
+                m_req = WDF_NO_HANDLE;
+                return tmp;
+        }
+
+        void reset(_In_opt_ WDFREQUEST req = WDF_NO_HANDLE)
+        {
+                if (m_req) {
+                        delete_attach_request(m_req);
+                }
+                m_req = req;
+        }
+
+private:
+        WDFREQUEST m_req = WDF_NO_HANDLE;
+};
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
@@ -194,11 +286,14 @@ auto is_match(_In_ const attach_ctx &r, _In_ const stop_attach_options &opt)
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-auto reattach_req_remove(_Inout_ vhci_ctx &vhci, _In_ const stop_attach_options &opt, _Out_ bool &timer_stopped)
+auto reattach_req_remove(
+        _Inout_ vhci_ctx &vhci, _In_ const stop_attach_options &opt,
+        _Out_ bool &timer_stopped, _Out_ bool &cancel_sent)
 {
         wdf::ObjectRef ref;
         auto col = vhci.reattach_req;
         timer_stopped = false;
+        cancel_sent = false;
 
         wdf::spinlock lck(vhci.reattach_req_lock);
 
@@ -217,6 +312,11 @@ auto reattach_req_remove(_Inout_ vhci_ctx &vhci, _In_ const stop_attach_options 
 
                 set_flag(r.canceled);
                 timer_stopped = WdfTimerStop(r.timer, false);
+                NT_ASSERT(!(timer_stopped && r.in_flight));
+                cancel_sent = !timer_stopped && r.in_flight;
+                if (cancel_sent) {
+                        ++r.cancel_refs;
+                }
                 ref.reset(req);
                 WdfCollectionRemoveItem(col, i);
                 break;
@@ -505,10 +605,15 @@ _IRQL_requires_same_
 void on_plugin_hardware(
         _In_ WDFREQUEST request, _In_ WDFIOTARGET, _In_ WDF_REQUEST_COMPLETION_PARAMS*, _In_ WDFCONTEXT)
 {
-        object_delete ptr(request);
+        attach_request_ptr ptr(request);
 
         auto &req = *get_attach_ctx(request);
         auto &vhci = *get_vhci_ctx(req.vhci);
+
+        {
+                wdf::spinlock lck(vhci.reattach_req_lock);
+                req.in_flight = false;
+        }
 
         auto retry_cnt = req.retry_cnt++; // from zero
 
@@ -561,9 +666,9 @@ void on_plugin_hardware(
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 void send_plugin_hardware(
-        _In_ WDFIOTARGET target, _In_ WDFMEMORY inbuf, _In_ WDFMEMORY outbuf, _Inout_ object_delete &req)
+        _In_ WDFIOTARGET target, _In_ WDFMEMORY inbuf, _In_ WDFMEMORY outbuf, _Inout_ attach_request_ptr &req)
 {
-        auto request = req.get<WDFREQUEST>();
+        auto request = req.get();
         TraceDbg("req %04x", ptr04x(request));
 
         auto st = WdfIoTargetFormatRequestForIoctl(target, request, vhci::ioctl::PLUGIN_HARDWARE_ONCE,
@@ -576,21 +681,50 @@ void send_plugin_hardware(
 
         WdfRequestSetCompletionRoutine(request, on_plugin_hardware, WDF_NO_CONTEXT);
 
-        wdf::ObjectRef ref(request);
         auto &r = *get_attach_ctx(request);
         auto &vhci = *get_vhci_ctx(r.vhci);
+
+        {
+                wdf::spinlock lck(vhci.reattach_req_lock);
+                if (auto reason = cancel_reason(r, vhci)) {
+                        TraceDbg("req %04x, %s before send", ptr04x(request), reason);
+                        return;
+                }
+                NT_ASSERT(!r.in_flight);
+                r.in_flight = true;
+                ++r.cancel_refs; // keep request and context alive across WdfRequestSend
+        }
+
+        req.release();
 
         if (!WdfRequestSend(request, target, WDF_NO_SEND_OPTIONS)) {
                 auto err = WdfRequestGetStatus(request);
                 Trace(TRACE_LEVEL_ERROR, "WdfRequestSend %!STATUS!", err);
-        } else {
-                req.release();
-                if (auto reason = cancel_reason(r, vhci)) {
-                        auto delivered = WdfRequestCancelSentRequest(request);
-                        TraceDbg("req %04x, %s after send, cancel delivered %!BOOLEAN!",
-                                 ptr04x(request), reason, delivered);
+
+                {
+                        wdf::spinlock lck(vhci.reattach_req_lock);
+                        r.in_flight = false;
+                }
+                delete_attach_request(request);
+                finish_cancel_ref(request);
+                return;
+        }
+
+        bool cancel_now{};
+        {
+                wdf::spinlock lck(vhci.reattach_req_lock);
+                if (r.in_flight && cancel_reason(r, vhci)) {
+                        cancel_now = true;
                 }
         }
+
+        if (cancel_now) {
+                auto delivered = WdfRequestCancelSentRequest(request);
+                TraceDbg("req %04x, canceled after send, cancel delivered %!BOOLEAN!",
+                         ptr04x(request), delivered);
+        }
+
+        finish_cancel_ref(request);
 }
 
 /*
@@ -603,7 +737,7 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 void on_attach_timer(_In_ WDFTIMER timer)
 {
-        object_delete req(WdfTimerGetParentObject(timer));
+        attach_request_ptr req(static_cast<WDFREQUEST>(WdfTimerGetParentObject(timer)));
 
         auto &r = *get_attach_ctx(req.get());
         auto &vhci = *get_vhci_ctx(r.vhci);
@@ -683,7 +817,7 @@ PAGED auto create_attach_request(_In_ WDFDEVICE vhci, _In_ vhci_ctx &ctx, _In_ c
 
         auto req = create_request(ctx.target_self, attr);
         if (!req) {
-                return req;
+                return attach_request_ptr{};
         }
 
         Trace(TRACE_LEVEL_INFORMATION, "%04x, %!USTR!:%!USTR!/%!USTR!, hash %lx, session %lu",
@@ -710,7 +844,7 @@ PAGED auto create_attach_request(_In_ WDFDEVICE vhci, _In_ vhci_ctx &ctx, _In_ c
                 req.reset();
         }
 
-        return req;
+        return attach_request_ptr(req.release<WDFREQUEST>());
 }
 
 /*
@@ -912,23 +1046,27 @@ int usbip::stop_attach_attempts(_Inout_ vhci_ctx &vhci, _In_ const stop_attach_o
         auto owner = get_owner(opt);
         auto session_id = owner ? owner->session_id : session::invalid;
         int cnt = 0;
-        bool timer_stopped;
+        bool timer_stopped{};
+        bool cancel_sent{};
 
-        while (auto req = reattach_req_remove(vhci, opt, timer_stopped)) {
+        while (auto req = reattach_req_remove(vhci, opt, timer_stopped, cancel_sent)) {
 
                 ++cnt;
 
                 if (timer_stopped) {
                         TraceDbg("hash %lx, session %lu -> req %04x, timer stopped, deleting",
                                   opt.location_hash, session_id, ptr04x(req.get()));
-                        WdfObjectDelete(req.get());
-                        continue;
+                        delete_attach_request(req.get<WDFREQUEST>());
+                } else if (cancel_sent) {
+                        auto delivered = WdfRequestCancelSentRequest(req.get<WDFREQUEST>());
+
+                        TraceDbg("hash %lx, session %lu -> req %04x, cancel request was delivered %!BOOLEAN!",
+                                  opt.location_hash, session_id, ptr04x(req.get()), delivered);
+                        finish_cancel_ref(req.get<WDFREQUEST>());
+                } else {
+                        TraceDbg("hash %lx, session %lu -> req %04x, marked canceled for active callback",
+                                  opt.location_hash, session_id, ptr04x(req.get()));
                 }
-
-                auto delivered = WdfRequestCancelSentRequest(req.get<WDFREQUEST>());
-
-                TraceDbg("hash %lx, session %lu -> req %04x, cancel request was delivered %!BOOLEAN!",
-                          opt.location_hash, session_id, ptr04x(req.get()), delivered);
         }
 
         return cnt;
