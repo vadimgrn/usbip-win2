@@ -172,6 +172,8 @@ struct device_ctx
         // requests whose terminal state is ready are completed by request_completion_dpc
         LIST_ENTRY request_completions; // protected by requests_lock
         WDFDPC request_completion_dpc;
+        ULONG active_sent_requests; // protected by requests_lock
+        KEVENT sent_requests_drained; // signaled when active_sent_requests == 0
 
         // statistics
         LONG64 sent_requests; // were sent successfully
@@ -242,7 +244,7 @@ struct request_ctx
         LIST_ENTRY entry; // head is device_ctx::requests
         LIST_ENTRY completion_entry; // head is device_ctx::request_completions
 
-        UDECXUSBDEVICE device;
+        UDECXUSBDEVICE device; // owns one WdfObjectReference until popped for completion
         seqnum_t seqnum;
         ULONG timeout_ms; // URB_FUNCTION_CONTROL_TRANSFER_EX::Timeout in milliseconds, 0 = none
         ULONGLONG timeout_due; // KeQueryUnbiasedInterruptTime() deadline in 100ns units, 0 = none
@@ -252,6 +254,7 @@ struct request_ctx
         bool send_completion_pending;
         bool response_in_progress;
         bool terminal;
+        bool counted_in_sent;
 };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(request_ctx, get_request_ctx)
 

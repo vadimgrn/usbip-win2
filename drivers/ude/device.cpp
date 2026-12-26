@@ -77,6 +77,7 @@ void device_cleanup(_In_ WDFOBJECT object)
         NT_ASSERT(empty(&dev.pending_sends));
         NT_ASSERT(IsListEmpty(&dev.requests));
         NT_ASSERT(IsListEmpty(&dev.request_completions));
+        NT_ASSERT(!dev.active_sent_requests);
         NT_ASSERT(!dev.next_timeout);
         NT_ASSERT(get_flag(dev.unplugged));
         NT_ASSERT(!dev.port);
@@ -580,6 +581,7 @@ PAGED auto init_device(_In_ UDECXUSBDEVICE device, _Inout_ device_ctx &dev)
         InitializeListHead(&dev.endpoints);
         InitializeListHead(&dev.requests);
         InitializeListHead(&dev.request_completions);
+        KeInitializeEvent(&dev.sent_requests_drained, NotificationEvent, true);
         InitializeSListHead(&dev.pending_sends);
         ExInitializeRundownProtection(&dev.sends_rundown);
 
@@ -868,6 +870,7 @@ PAGED wdm::object_reference usbip::device::detach(
         ExWaitForRundownProtectionRelease(&dev.sends_rundown); // cannot send after that
         cancel_all_sent_requests(dev);
         stop_request_timeout_timer(dev);
+        flush_request_completions(dev);
 
         if (socket_closed) {
                 Trace(TRACE_LEVEL_INFORMATION, "dev %04x, connection closed", ptr04x(device));
