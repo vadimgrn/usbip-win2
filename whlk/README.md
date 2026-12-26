@@ -35,7 +35,7 @@ The following steps should be performed for each of these platforms (Windows 11 
   - Select "HLK Version 24H2 CompatPlaylist x64 ARM64.xml"
 - Prepare data for the **"Static Tools Logo Test"**:
   - Read the instructions in [codeql.txt](codeql.txt)
-  - When you are ready to test your drivers using the Windows Hardware Lab Kit, copy both driver verification logs (`drivers\ude\usbip2_ude.DVL.XML` and `drivers\vhci_filter\usbip2_vhci_flt.DVL.XML`) to the `%systemdrive%\DVL` directory on the test computer. Delete the contents of that directory on the test computer before copying the new driver verification logs.
+  - When you are ready to test your drivers using the Windows Hardware Lab Kit, copy all three driver verification logs (`drivers\ude\usbip2_ude.DVL.XML`, `drivers\ude_filter\usbip2_filter.DVL.XML`, and `drivers\vhci_filter\usbip2_vhci_flt.DVL.XML`) to the `%systemdrive%\DVL` directory on the test computer. Delete the contents of that directory on the test computer before copying the new driver verification logs.
   - See also [CodeQL and the Static Tools Logo Test](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/static-tools-and-codeql)
   - See also [How to Create a Driver Verification Log](https://learn.microsoft.com/en-us/windows-hardware/drivers/develop/creating-a-driver-verification-log)
 - Run all tests and [create a submission package](https://learn.microsoft.com/en-us/windows-hardware/test/hlk/getstarted/step-8-create-a-submission-package) for the tested platform
