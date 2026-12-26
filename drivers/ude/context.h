@@ -65,6 +65,7 @@ struct vhci_ctx
 
         LONG source_id_counter; // monotonic generator for non-zero device_attributes::source_id
         LONG removing; // use set_flag/get_flag
+        KEVENT removing_event; // signaled while removing is set
 };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(vhci_ctx, get_vhci_ctx)
 

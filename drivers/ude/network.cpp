@@ -12,13 +12,46 @@
 #include <usbip/proto_op.h>
 
 #include <libdrv/dbgcommon.h>
+#include <libdrv/timeout.h>
 #include <libdrv/usbd_helper.h>
 
 #include <libusbip/src/op_common.h>
 
+namespace
+{
+
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED NTSTATUS usbip::send(_In_ SOCKET *sock, _In_ memory pool, _In_ void *data, _In_ ULONG len)
+PAGED NTSTATUS make_wait_options(
+        _In_ const usbip::io_abort &abort,
+        _Out_ LARGE_INTEGER &rel_timeout,
+        _Out_ wsk::wait_options &opt)
+{
+        PAGED_CODE();
+        rel_timeout = {};
+        opt = {
+                .abort_events = abort.events,
+                .abort_cnt = abort.events_cnt,
+        };
+
+        if (abort.deadline) {
+                auto now = KeQueryUnbiasedInterruptTime();
+                if (now >= abort.deadline) {
+                        return STATUS_IO_TIMEOUT;
+                }
+                rel_timeout = wdm::make_timeout(static_cast<LONGLONG>(abort.deadline - now), wdm::period::relative);
+                opt.timeout = &rel_timeout;
+        }
+
+        return STATUS_SUCCESS;
+}
+
+} // namespace
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED NTSTATUS usbip::send(
+        _In_ SOCKET *sock, _In_ memory pool, _In_ void *data, _In_ ULONG len, _In_ const io_abort &abort)
 {
         PAGED_CODE();
         Mdl mdl(data, len);
@@ -28,13 +61,21 @@ PAGED NTSTATUS usbip::send(_In_ SOCKET *sock, _In_ memory pool, _In_ void *data,
                 return st;
         }
 
+        LARGE_INTEGER rel_timeout;
+        wsk::wait_options opt;
+        st = make_wait_options(abort, rel_timeout, opt);
+        if (!NT_SUCCESS(st)) {
+                return st;
+        }
+
         WSK_BUF buf{ .Mdl = mdl.get(), .Length = len };
-        return send(sock, &buf, WSK_FLAG_NODELAY);
+        return send(sock, &buf, WSK_FLAG_NODELAY, opt);
 }
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED NTSTATUS usbip::recv(_In_ SOCKET *sock, _In_ memory pool, _Inout_ void *data, _In_ ULONG len)
+PAGED NTSTATUS usbip::recv(
+        _In_ SOCKET *sock, _In_ memory pool, _Inout_ void *data, _In_ ULONG len, _In_ const io_abort &abort)
 {
         PAGED_CODE();
         Mdl mdl(data, len);
@@ -44,18 +85,26 @@ PAGED NTSTATUS usbip::recv(_In_ SOCKET *sock, _In_ memory pool, _Inout_ void *da
                 return st;
         }
 
+        LARGE_INTEGER rel_timeout;
+        wsk::wait_options opt;
+        st = make_wait_options(abort, rel_timeout, opt);
+        if (!NT_SUCCESS(st)) {
+                return st;
+        }
+
         WSK_BUF buf{ .Mdl = mdl.get(), .Length = len };
-        return receive(sock, &buf);
+        return receive(sock, &buf, 0, nullptr, opt);
 }
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED USBIP_STATUS usbip::recv_op_common(_In_ SOCKET *sock, _In_ UINT16 expected_code)
+PAGED USBIP_STATUS usbip::recv_op_common(
+        _In_ SOCKET *sock, _In_ UINT16 expected_code, _In_ const io_abort &abort)
 {
         PAGED_CODE();
 
         op_common r{};
-        auto st = recv(sock, memory::stack, &r, sizeof(r));
+        auto st = recv(sock, memory::stack, &r, sizeof(r), abort);
         if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "Receive %!STATUS!", st);
                 return st;

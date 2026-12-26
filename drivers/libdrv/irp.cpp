@@ -105,20 +105,55 @@ _IRQL_requires_max_(APC_LEVEL)
 PAGED NTSTATUS libdrv::sync_irp::wait_for_completion(_Inout_ NTSTATUS &status)
 {
         PAGED_CODE();
+        return wait_for_completion(status, 0, nullptr, nullptr);
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(APC_LEVEL)
+PAGED NTSTATUS libdrv::sync_irp::wait_for_completion(
+        _Inout_ NTSTATUS &status,
+        _In_ ULONG abort_cnt,
+        _In_reads_opt_(abort_cnt) KEVENT* const *abort_events,
+        _In_opt_ LARGE_INTEGER *timeout)
+{
+        PAGED_CODE();
 
         if (!*this) {
                 return status = STATUS_INVALID_DEVICE_STATE;
         }
 
-        if (status == STATUS_PENDING) {
-                auto st = KeWaitForSingleObject(&m_event, Executive, KernelMode, false, nullptr);
-                if (st != STATUS_SUCCESS) {
-                        NT_ASSERT(!"sync_irp: KeWaitForSingleObject");
-                        return status = st;
-                }
-                status = m_irp->IoStatus.Status;
+        if (status != STATUS_PENDING) {
+                return status;
         }
 
+        PVOID objects[3] { &m_event };
+        ULONG count = 1;
+
+        NT_ASSERT(abort_cnt <= ARRAYSIZE(objects) - 1);
+        for (ULONG i = 0; i < abort_cnt && count < ARRAYSIZE(objects); ++i) {
+                if (abort_events && abort_events[i]) {
+                        objects[count++] = abort_events[i];
+                }
+        }
+
+        NTSTATUS st;
+        if (count == 1 && !timeout) {
+                st = KeWaitForSingleObject(&m_event, Executive, KernelMode, false, nullptr);
+        } else {
+                st = KeWaitForMultipleObjects(count, objects, WaitAny, Executive, KernelMode, false, timeout, nullptr);
+        }
+
+        if (st == STATUS_WAIT_0) {
+                status = m_irp->IoStatus.Status;
+                return status;
+        }
+
+        // Cancel and wait unconditionally for m_event so callers' stack MDLs remain valid until completion.
+        IoCancelIrp(m_irp);
+        NT_VERIFY(KeWaitForSingleObject(&m_event, Executive, KernelMode, false, nullptr) == STATUS_SUCCESS);
+
+        status = st == STATUS_TIMEOUT ? STATUS_IO_TIMEOUT :
+                 (st >= STATUS_WAIT_1 && st < static_cast<NTSTATUS>(STATUS_WAIT_0 + count)) ? STATUS_CANCELLED : st;
         return status;
 }
 

@@ -104,6 +104,14 @@ public:
         PAGED NTSTATUS wait_for_completion(_Inout_ NTSTATUS &status);
 
         _IRQL_requires_same_
+        _IRQL_requires_max_(APC_LEVEL)
+        PAGED NTSTATUS wait_for_completion(
+                _Inout_ NTSTATUS &status,
+                _In_ ULONG abort_cnt,
+                _In_reads_opt_(abort_cnt) KEVENT* const *abort_events,
+                _In_opt_ LARGE_INTEGER *timeout = nullptr);
+
+        _IRQL_requires_same_
         _IRQL_requires_max_(DISPATCH_LEVEL)
         void reset();
 
