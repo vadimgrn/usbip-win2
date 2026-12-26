@@ -788,11 +788,7 @@ PAGED NTSTATUS usbip::pnp(_In_ DEVICE_OBJECT *devobj, _In_ IRP *irp)
                 set_removing(fltr, false);
                 auto st = ForwardIrpSynchronously(fltr, irp);
                 if (NT_SUCCESS(st)) {
-                        if (fltr.is_hub()) {
-                                register_hub_filter(fltr, true);
-                        } else {
-                                st = apply_isolation(fltr);
-                        }
+                        st = fltr.is_hub() ? register_hub_filter(fltr, true) : apply_isolation(fltr);
                 }
                 return CompleteRequest(irp, st);
         }
