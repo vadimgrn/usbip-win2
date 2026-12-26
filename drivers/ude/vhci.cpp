@@ -629,7 +629,7 @@ PAGED void vhci_shutdown(_In_ WDFDEVICE control_device)
         stop_attach_attempts(ctx);
 
         auto def_queue = WdfDeviceGetDefaultQueue(vhci);
-        WdfIoQueuePurgeSynchronously(def_queue);
+        WdfIoQueuePurge(def_queue, WDF_NO_EVENT_CALLBACK, WDF_NO_CONTEXT);
 
         close_all_devices(vhci, true);
 }
@@ -1175,6 +1175,10 @@ NTSTATUS usbip::vhci::claim_roothub_port(_In_ UDECXUSBDEVICE device, _Out_ int &
         auto [begin, end] = get_port_range(vhci, dev.speed());
 
         wdf::spinlock lck(vhci.devices_lock); // function must be resident, do not use PAGED
+
+        if (get_flag(vhci.removing)) {
+                return STATUS_CANCELLED;
+        }
 
         if (auto &caller = dev.attributes().caller; !caller.is_admin) {
                 if (!libdrv::is_valid(caller.user_sid)) {
