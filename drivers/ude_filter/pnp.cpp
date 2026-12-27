@@ -517,6 +517,20 @@ PAGED auto harden_device_dacl(
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
+PAGED bool is_usbccgp_driver(_In_opt_ const DRIVER_OBJECT *driver)
+{
+        PAGED_CODE();
+
+        if (!(driver && has_text(driver->DriverName))) {
+                return false;
+        }
+
+        DECLARE_CONST_UNICODE_STRING(name, L"\\Driver\\usbccgp");
+        return RtlEqualUnicodeString(&driver->DriverName, &name, true);
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
 PAGED auto init_isolation_data(
         _Inout_ filter_ext &fltr, _Out_ ULONG &port, _Out_ vhci::isolation_data &iso, _Out_ UINT64 &device_id)
 {
@@ -529,6 +543,15 @@ PAGED auto init_isolation_data(
 
         if (fltr.is_function()) {
                 get_device_isolation(*fltr.parent, port, iso);
+                if (port && (iso.mode == vhci::isolation::session || iso.mode == vhci::isolation::user) &&
+                    is_usbccgp_driver(fltr.pdo->DriverObject)) {
+                        auto hub = fltr.parent;
+                        while (!hub->is_hub()) {
+                                hub = hub->parent;
+                        }
+                        vhci::isolation_data dummy;
+                        query_port_isolation(*hub, static_cast<int>(port), fltr.pdo, dummy);
+                }
                 return STATUS_SUCCESS;
         }
 

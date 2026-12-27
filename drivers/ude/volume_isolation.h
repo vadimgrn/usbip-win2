@@ -26,7 +26,7 @@ PAGED NTSTATUS init_device_isolation(_In_ UDECXUSBDEVICE device);
  */
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED void save_pdo_properties(_Inout_ device_ctx &dev, _In_opt_ DEVICE_OBJECT *pdo);
+PAGED bool save_pdo_properties(_Inout_ device_ctx &dev, _In_opt_ DEVICE_OBJECT *pdo);
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)

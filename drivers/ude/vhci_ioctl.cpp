@@ -1583,8 +1583,9 @@ PAGED auto get_port_isolation(_In_ WDFQUEUE queue, _In_ WDFREQUEST request)
         auto &attr = dev.attributes();
 
         if (pdo && dev.is_isolated()) {
-                save_pdo_properties(dev, pdo);
-                set_filter_verified(dev);
+                if (save_pdo_properties(dev, pdo)) {
+                        set_filter_verified(dev);
+                }
         }
 
         out->size = sizeof(*out);

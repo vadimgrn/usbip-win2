@@ -37,6 +37,7 @@ struct device_isolation_ctx
 
         FAST_MUTEX pdo_props_lock;
         DEVICE_OBJECT *usb_pdo; // referenced USB PDO, protected by pdo_props_lock
+        LIST_ENTRY child_pdos; // child_pdo_entry list for \Driver\usbccgp MI_xx PDOs, protected by pdo_props_lock
         wchar_t pdo_instance_id[max_device_id_len]; // DEVPKEY_Device_InstanceId of USB PDO
 
         LONG filter_verified; // ude_filter verified port & PDO via INTERNAL_GET_PORT_ISOLATION
@@ -68,6 +69,110 @@ struct volume_workitem_ctx
 };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(volume_workitem_ctx, get_volume_workitem_ctx)
 
+struct child_pdo_entry
+{
+        LIST_ENTRY entry;
+        DEVICE_OBJECT *pdo; // referenced
+};
+
+struct pdo_props_snapshot
+{
+        enum { max_child_pdos = 32 };
+
+        wchar_t expected_buf[max_device_id_len]{};
+        UNICODE_STRING expected_id{};
+        wdm::object_reference usb_pdo;
+        wdm::object_reference child_pdos[max_child_pdos];
+        ULONG child_pdo_cnt{};
+};
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void splice_list(_Inout_ LIST_ENTRY &src, _Out_ LIST_ENTRY &dst)
+{
+        InitializeListHead(&dst);
+        if (!IsListEmpty(&src)) {
+                dst.Flink = src.Flink;
+                dst.Blink = src.Blink;
+                dst.Flink->Blink = &dst;
+                dst.Blink->Flink = &dst;
+                InitializeListHead(&src);
+        }
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void free_child_pdos(_Inout_ LIST_ENTRY &head)
+{
+        while (!IsListEmpty(&head)) {
+                auto entry = RemoveHeadList(&head);
+                auto item = CONTAINING_RECORD(entry, child_pdo_entry, entry);
+                if (item->pdo) {
+                        ObDereferenceObjectDeferDelete(item->pdo);
+                }
+                unique_ptr{item};
+        }
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED bool is_usbccgp_pdo(_In_ DEVICE_OBJECT *pdo)
+{
+        PAGED_CODE();
+
+        auto driver = pdo->DriverObject;
+        if (!(driver && has_text(driver->DriverName))) {
+                return false;
+        }
+
+        DECLARE_CONST_UNICODE_STRING(name, L"\\Driver\\usbccgp");
+        return RtlEqualUnicodeString(&driver->DriverName, &name, true);
+}
+
+/*
+ * Opens a storage device interface or NT device link and resolves the underlying
+ * storage stack base PDO (and optionally topmost attached device object) from
+ * file_obj->DeviceObject rather than IoGetDeviceObjectPointer's related device
+ * object, which traverses Vpb->DeviceObject onto mounted filesystem VDOs
+ * (e.g., CDFS/UDFS/RAW on CD-ROM or superfloppy disks).
+ */
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED NTSTATUS open_storage_stack(
+        _In_ const UNICODE_STRING &link,
+        _Out_ wdm::object_reference &file_ref,
+        _Out_ wdm::object_reference &base_pdo,
+        _Out_opt_ wdm::object_reference *top_dev = nullptr)
+{
+        PAGED_CODE();
+        file_ref.reset();
+        base_pdo.reset();
+        if (top_dev) {
+                top_dev->reset();
+        }
+
+        FILE_OBJECT *file_obj{};
+        DEVICE_OBJECT *related_dev{};
+        auto st = IoGetDeviceObjectPointer(
+                        const_cast<UNICODE_STRING*>(&link), FILE_READ_ATTRIBUTES, &file_obj, &related_dev);
+        if (!NT_SUCCESS(st)) {
+                return st;
+        }
+        file_ref.reset(file_obj, false);
+
+        if (!file_obj->DeviceObject) {
+                file_ref.reset();
+                return STATUS_NO_SUCH_DEVICE;
+        }
+
+        base_pdo.reset(IoGetDeviceAttachmentBaseRef(file_obj->DeviceObject), false);
+        if (top_dev) {
+                top_dev->reset(IoGetAttachedDeviceReference(file_obj->DeviceObject), false);
+        }
+
+        return STATUS_SUCCESS;
+}
+
 /*
  * Not PAGED: EvtDestroyCallback on a UDECXUSBDEVICE can be invoked at DISPATCH_LEVEL.
  */
@@ -85,6 +190,8 @@ void destroy_device_isolation(_In_ WDFOBJECT object)
                 ObDereferenceObjectDeferDelete(pdo);
                 pdo = nullptr;
         }
+
+        free_child_pdos(iso->child_pdos);
 }
 
 _IRQL_requires_same_
@@ -359,37 +466,41 @@ PAGED bool wait_stop_or_timeout(_Inout_ vhci_volume_ctx &vol, _In_ LONG msec)
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED void copy_pdo_props(
-        _Inout_ device_isolation_ctx &iso,
-        _Out_writes_(max_device_id_len) wchar_t (&expected_buf)[max_device_id_len],
-        _Out_ wdm::object_reference &usb_pdo,
-        _Out_ UNICODE_STRING &expected_id)
+PAGED void copy_pdo_props(_Inout_ device_isolation_ctx &iso, _Out_ pdo_props_snapshot &snap)
 {
         PAGED_CODE();
 
-        expected_id = {};
-        usb_pdo.reset();
+        snap = {};
 
         {
                 wdm::fast_mutex lck(iso.pdo_props_lock);
-                RtlCopyMemory(expected_buf, iso.pdo_instance_id, sizeof(expected_buf));
+                RtlCopyMemory(snap.expected_buf, iso.pdo_instance_id, sizeof(snap.expected_buf));
                 if (iso.usb_pdo) {
-                        usb_pdo.reset(iso.usb_pdo);
+                        snap.usb_pdo.reset(iso.usb_pdo);
+                }
+
+                for (auto e = iso.child_pdos.Flink;
+                     e != &iso.child_pdos && snap.child_pdo_cnt < pdo_props_snapshot::max_child_pdos;
+                     e = e->Flink) {
+                        auto item = CONTAINING_RECORD(e, child_pdo_entry, entry);
+                        if (item->pdo) {
+                                snap.child_pdos[snap.child_pdo_cnt++].reset(item->pdo);
+                        }
                 }
         }
 
-        expected_buf[max_device_id_len - 1] = L'\0';
-        if (*expected_buf) {
-                if (!NT_SUCCESS(RtlUnicodeStringInit(&expected_id, expected_buf))) {
-                        expected_id = {};
+        snap.expected_buf[max_device_id_len - 1] = L'\0';
+        if (*snap.expected_buf) {
+                auto st = RtlUnicodeStringInit(&snap.expected_id, snap.expected_buf);
+                if (!NT_SUCCESS(st)) {
+                        snap.expected_id = {};
                 }
         }
 }
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED auto is_disk_pdo_on_device(
-        _In_ DEVICE_OBJECT *disk_pdo, _In_ const UNICODE_STRING &expected_id, _In_opt_ DEVICE_OBJECT *usb_pdo)
+PAGED auto is_disk_pdo_on_device(_In_ DEVICE_OBJECT *disk_pdo, _In_ const pdo_props_snapshot &snap)
 {
         PAGED_CODE();
 
@@ -406,15 +517,12 @@ PAGED auto is_disk_pdo_on_device(
                 return false;
         }
 
-        if (has_text(expected_id) && RtlEqualUnicodeString(&parent, &expected_id, true)) {
+        if (has_text(snap.expected_id) && RtlEqualUnicodeString(&parent, &snap.expected_id, true)) {
                 return true;
         }
 
-        if (!usb_pdo) {
-                return false;
-        }
-
-        if (!has_text(expected_id)) {
+        auto usb_pdo = snap.usb_pdo.get<DEVICE_OBJECT>();
+        if (usb_pdo && !has_text(snap.expected_id)) {
                 wchar_t usb_id_buf[max_device_id_len]{};
                 st = IoGetDevicePropertyData(usb_pdo, &DEVPKEY_Device_InstanceId, LOCALE_NEUTRAL, 0,
                                 sizeof(usb_id_buf) - sizeof(*usb_id_buf), usb_id_buf, &req_sz, &prop_type);
@@ -426,12 +534,17 @@ PAGED auto is_disk_pdo_on_device(
                 }
         }
 
-        DECLARE_CONST_UNICODE_STRING(usb_prefix, L"USB\\");
-        if (!RtlPrefixUnicodeString(&usb_prefix, &parent, true)) {
-                return false;
+        if (usb_pdo && is_usb_pdo_child(usb_pdo, parent)) {
+                return true;
         }
 
-        return is_usb_pdo_child(usb_pdo, parent);
+        for (ULONG i = 0; i < snap.child_pdo_cnt; ++i) {
+                if (is_usb_pdo_child(snap.child_pdos[i].get<DEVICE_OBJECT>(), parent)) {
+                        return true;
+                }
+        }
+
+        return false;
 }
 
 _IRQL_requires_same_
@@ -459,8 +572,7 @@ _IRQL_requires_(PASSIVE_LEVEL)
 PAGED auto match_disk_link(
         _In_ const UNICODE_STRING &link,
         _In_ ULONG disk_number,
-        _In_ const UNICODE_STRING &expected_id,
-        _In_opt_ DEVICE_OBJECT *usb_pdo,
+        _In_ const pdo_props_snapshot &snap,
         _Out_ bool &on_device,
         _Out_ bool &had_error)
 {
@@ -468,18 +580,18 @@ PAGED auto match_disk_link(
         on_device = false;
         had_error = false;
 
-        FILE_OBJECT *file_obj;
-        DEVICE_OBJECT *dev_obj;
+        wdm::object_reference file_ref;
+        wdm::object_reference disk_pdo;
+        wdm::object_reference top_dev;
 
-        auto st = IoGetDeviceObjectPointer(const_cast<UNICODE_STRING*>(&link), FILE_READ_ATTRIBUTES, &file_obj, &dev_obj);
+        auto st = open_storage_stack(link, file_ref, disk_pdo, &top_dev);
         if (!NT_SUCCESS(st)) {
                 had_error = !is_missing_device_status(st);
                 return false;
         }
-        wdm::object_reference del(file_obj, false);
 
         ULONG num;
-        st = get_storage_device_number(dev_obj, num);
+        st = get_storage_device_number(top_dev.get<DEVICE_OBJECT>(), num);
         if (!NT_SUCCESS(st)) {
                 had_error = !is_missing_device_status(st);
                 return false;
@@ -488,8 +600,7 @@ PAGED auto match_disk_link(
                 return false;
         }
 
-        wdm::object_reference disk_pdo(IoGetDeviceAttachmentBaseRef(dev_obj), false);
-        on_device = is_disk_pdo_on_device(disk_pdo.get<DEVICE_OBJECT>(), expected_id, usb_pdo);
+        on_device = is_disk_pdo_on_device(disk_pdo.get<DEVICE_OBJECT>(), snap);
         return true;
 }
 
@@ -500,15 +611,13 @@ PAGED NTSTATUS harden_disk_dacl(
 {
         PAGED_CODE();
 
-        FILE_OBJECT *file_obj;
-        DEVICE_OBJECT *dev_obj;
-        auto st = IoGetDeviceObjectPointer(const_cast<UNICODE_STRING*>(&link), FILE_READ_ATTRIBUTES, &file_obj, &dev_obj);
+        wdm::object_reference file_ref;
+        wdm::object_reference base;
+        auto st = open_storage_stack(link, file_ref, base);
         if (!NT_SUCCESS(st)) {
-                Trace(TRACE_LEVEL_WARNING, "IoGetDeviceObjectPointer(disk '%!USTR!') %!STATUS!", &link, st);
+                Trace(TRACE_LEVEL_WARNING, "open_storage_stack(disk '%!USTR!') %!STATUS!", &link, st);
                 return st;
         }
-        wdm::object_reference del(file_obj, false);
-        wdm::object_reference base(IoGetDeviceAttachmentBaseRef(dev_obj), false);
 
         st = libdrv::set_volume_dacl(base.get<DEVICE_OBJECT>(), user_sid, logon_sid);
         if (!NT_SUCCESS(st)) {
@@ -522,8 +631,7 @@ _IRQL_requires_(PASSIVE_LEVEL)
 PAGED bool find_disk_link(
         _In_ const device_interfaces_ptr &list,
         _In_ ULONG disk_number,
-        _In_ const UNICODE_STRING &expected_id,
-        _In_opt_ DEVICE_OBJECT *usb_pdo,
+        _In_ const pdo_props_snapshot &snap,
         _Out_ UNICODE_STRING &matched_link,
         _Out_ bool &had_error)
 {
@@ -543,7 +651,7 @@ PAGED bool find_disk_link(
 
                 bool on_device{};
                 bool link_err{};
-                if (match_disk_link(link, disk_number, expected_id, usb_pdo, on_device, link_err)) {
+                if (match_disk_link(link, disk_number, snap, on_device, link_err)) {
                         had_error = false;
                         if (on_device) {
                                 matched_link = link;
@@ -575,12 +683,10 @@ PAGED volume_match check_and_harden_extents(
         harden_st = STATUS_SUCCESS;
         transient_error = false;
 
-        wchar_t expected_buf[max_device_id_len]{};
-        wdm::object_reference usb_pdo;
-        UNICODE_STRING expected_id;
-        copy_pdo_props(iso, expected_buf, usb_pdo, expected_id);
+        pdo_props_snapshot snap;
+        copy_pdo_props(iso, snap);
 
-        if (!(has_text(expected_id) || usb_pdo)) {
+        if (!(has_text(snap.expected_id) || snap.usb_pdo || snap.child_pdo_cnt)) {
                 return volume_match::none;
         }
 
@@ -597,7 +703,7 @@ PAGED volume_match check_and_harden_extents(
         for (ULONG i = 0; i < extents.NumberOfDiskExtents; ++i) {
                 UNICODE_STRING dummy;
                 bool err{};
-                if (find_disk_link(list, extents.Extents[i].DiskNumber, expected_id, usb_pdo.get<DEVICE_OBJECT>(), dummy, err)) {
+                if (find_disk_link(list, extents.Extents[i].DiskNumber, snap, dummy, err)) {
                         ++matched;
                 }
                 had_error |= err;
@@ -611,7 +717,7 @@ PAGED volume_match check_and_harden_extents(
         for (ULONG i = 0; i < extents.NumberOfDiskExtents; ++i) {
                 UNICODE_STRING link;
                 bool err{};
-                if (find_disk_link(list, extents.Extents[i].DiskNumber, expected_id, usb_pdo.get<DEVICE_OBJECT>(), link, err)) {
+                if (find_disk_link(list, extents.Extents[i].DiskNumber, snap, link, err)) {
                         auto dst_st = harden_disk_dacl(link, user_sid, logon_sid);
                         if (!NT_SUCCESS(dst_st) && NT_SUCCESS(harden_st)) {
                                 harden_st = dst_st;
@@ -959,18 +1065,18 @@ PAGED NTSTATUS find_device_by_pdo_link(
                 *storage_dev_num = MAXULONG;
         }
 
-        FILE_OBJECT *file_obj;
-        DEVICE_OBJECT *dev_obj;
-        auto st = IoGetDeviceObjectPointer(const_cast<UNICODE_STRING*>(&link), FILE_READ_ATTRIBUTES, &file_obj, &dev_obj);
+        wdm::object_reference file_ref;
+        wdm::object_reference child_pdo;
+        wdm::object_reference top_dev;
+
+        auto st = open_storage_stack(link, file_ref, child_pdo, storage_dev_num ? &top_dev : nullptr);
         if (!NT_SUCCESS(st)) {
                 return st;
         }
-        wdm::object_reference del(file_obj, false);
-        wdm::object_reference child_pdo(IoGetDeviceAttachmentBaseRef(dev_obj), false);
 
         if (storage_dev_num) {
                 ULONG num{};
-                if (NT_SUCCESS(get_storage_device_number(dev_obj, num))) {
+                if (NT_SUCCESS(get_storage_device_number(top_dev.get<DEVICE_OBJECT>(), num))) {
                         *storage_dev_num = num;
                 }
         }
@@ -996,12 +1102,10 @@ PAGED NTSTATUS find_device_by_pdo_link(
                         continue;
                 }
 
-                wchar_t expected_buf[max_device_id_len]{};
-                wdm::object_reference usb_pdo;
-                UNICODE_STRING expected_id;
-                copy_pdo_props(*dev.iso, expected_buf, usb_pdo, expected_id);
+                pdo_props_snapshot snap;
+                copy_pdo_props(*dev.iso, snap);
 
-                if (is_disk_pdo_on_device(child_pdo.get<DEVICE_OBJECT>(), expected_id, usb_pdo.get<DEVICE_OBJECT>())) {
+                if (is_disk_pdo_on_device(child_pdo.get<DEVICE_OBJECT>(), snap)) {
                         matched_dev = static_cast<wdf::ObjectRef&&>(device);
                         return STATUS_SUCCESS;
                 }
@@ -1348,20 +1452,53 @@ PAGED NTSTATUS usbip::session::init_device_isolation(_In_ UDECXUSBDEVICE device)
         }
 
         ExInitializeFastMutex(&iso->pdo_props_lock);
+        InitializeListHead(&iso->child_pdos);
         dev.iso = iso;
         return STATUS_SUCCESS;
 }
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED void usbip::session::save_pdo_properties(
+PAGED bool usbip::session::save_pdo_properties(
         _Inout_ device_ctx &dev, _In_opt_ DEVICE_OBJECT *pdo)
 {
         PAGED_CODE();
 
         auto iso = dev.iso;
         if (!iso) {
-                return;
+                return false;
+        }
+
+        if (pdo && is_usbccgp_pdo(pdo)) {
+                unique_ptr mem(NonPagedPoolNx, sizeof(child_pdo_entry));
+                if (!mem) {
+                        Trace(TRACE_LEVEL_WARNING, "Cannot allocate child_pdo_entry for port %d", dev.port);
+                        return false;
+                }
+
+                bool added{};
+                {
+                        wdm::fast_mutex lck(iso->pdo_props_lock);
+                        bool exists{};
+                        for (auto e = iso->child_pdos.Flink; e != &iso->child_pdos; e = e->Flink) {
+                                if (CONTAINING_RECORD(e, child_pdo_entry, entry)->pdo == pdo) {
+                                        exists = true;
+                                        break;
+                                }
+                        }
+
+                        if (!exists) {
+                                auto item = mem.release<child_pdo_entry>();
+                                ObReferenceObject(pdo);
+                                item->pdo = pdo;
+                                InsertTailList(&iso->child_pdos, &item->entry);
+                                added = true;
+                        }
+                }
+
+                TraceDbg("port %d %s usbccgp child PDO %04x",
+                         dev.port, added ? "recorded" : "already tracked", ptr04x(pdo));
+                return false;
         }
 
         wchar_t inst_buf[max_device_id_len]{};
@@ -1382,16 +1519,21 @@ PAGED void usbip::session::save_pdo_properties(
         }
 
         DEVICE_OBJECT *old_pdo;
+        LIST_ENTRY old_children;
         {
                 wdm::fast_mutex lck(iso->pdo_props_lock);
                 RtlCopyMemory(iso->pdo_instance_id, inst_buf, sizeof(iso->pdo_instance_id));
                 old_pdo = iso->usb_pdo;
                 iso->usb_pdo = pdo;
+                splice_list(iso->child_pdos, old_children);
         }
 
         if (old_pdo) {
                 ObDereferenceObjectDeferDelete(old_pdo);
         }
+        free_child_pdos(old_children);
+
+        return pdo != nullptr;
 }
 
 _IRQL_requires_same_
@@ -1406,16 +1548,19 @@ PAGED void usbip::session::clear_pdo_properties(_Inout_ device_ctx &dev)
         }
 
         DEVICE_OBJECT *old_pdo;
+        LIST_ENTRY old_children;
         {
                 wdm::fast_mutex lck(iso->pdo_props_lock);
                 *iso->pdo_instance_id = L'\0';
                 old_pdo = iso->usb_pdo;
                 iso->usb_pdo = nullptr;
+                splice_list(iso->child_pdos, old_children);
         }
 
         if (old_pdo) {
                 ObDereferenceObjectDeferDelete(old_pdo);
         }
+        free_child_pdos(old_children);
 }
 
 _IRQL_requires_same_
@@ -1476,23 +1621,18 @@ PAGED NTSTATUS usbip::session::isolate_device_volume(
         }
 
         if (is_cdrom) {
-                FILE_OBJECT *file_obj;
-                DEVICE_OBJECT *dev_obj;
-                st = IoGetDeviceObjectPointer(const_cast<UNICODE_STRING*>(&nt_device), FILE_READ_ATTRIBUTES,
-                                              &file_obj, &dev_obj);
+                wdm::object_reference file_ref;
+                wdm::object_reference base_pdo;
+                st = open_storage_stack(nt_device, file_ref, base_pdo);
                 if (!NT_SUCCESS(st)) {
-                        Trace(TRACE_LEVEL_ERROR, "IoGetDeviceObjectPointer('%!USTR!') %!STATUS!", &nt_device, st);
+                        Trace(TRACE_LEVEL_ERROR, "open_storage_stack('%!USTR!') %!STATUS!", &nt_device, st);
                         return st;
                 }
-                wdm::object_reference fref(file_obj, false);
-                wdm::object_reference base_pdo(IoGetDeviceAttachmentBaseRef(dev_obj), false);
 
-                wchar_t expected_buf[max_device_id_len]{};
-                wdm::object_reference usb_pdo;
-                UNICODE_STRING expected_id;
-                copy_pdo_props(*iso, expected_buf, usb_pdo, expected_id);
+                pdo_props_snapshot snap;
+                copy_pdo_props(*iso, snap);
 
-                if (!is_disk_pdo_on_device(base_pdo.get<DEVICE_OBJECT>(), expected_id, usb_pdo.get<DEVICE_OBJECT>())) {
+                if (!is_disk_pdo_on_device(base_pdo.get<DEVICE_OBJECT>(), snap)) {
                         Trace(TRACE_LEVEL_ERROR, "CD-ROM '%!USTR!' does not belong to port %d", &nt_device, dev.port);
                         return STATUS_ACCESS_DENIED;
                 }
