@@ -398,12 +398,17 @@ PAGED auto connected(
 
         KeInitializeEvent(&ctx.abort_event, NotificationEvent, false);
 
+        if (!set_pending_attach_abort_event(ctx.vhci, ext, &ctx.abort_event)) {
+                return STATUS_CANCELLED;
+        }
+
         auto cctx = get_import_cancel_ctx(request);
         if (!cctx) {
                 WDF_OBJECT_ATTRIBUTES attr;
                 WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, import_cancel_ctx);
                 st = WdfObjectAllocateContext(request, &attr, reinterpret_cast<PVOID*>(&cctx));
                 if (!NT_SUCCESS(st)) {
+                        set_pending_attach_abort_event(ctx.vhci, ext, nullptr);
                         Trace(TRACE_LEVEL_ERROR, "WdfObjectAllocateContext(import_cancel_ctx) %!STATUS!", st);
                         return st;
                 }
@@ -414,6 +419,7 @@ PAGED auto connected(
         st = WdfRequestMarkCancelableEx(request, cancel_import_handshake);
         if (!NT_SUCCESS(st)) {
                 WdfObjectDereference(wi);
+                set_pending_attach_abort_event(ctx.vhci, ext, nullptr);
                 return st;
         }
 
@@ -426,6 +432,7 @@ PAGED auto connected(
         };
 
         st = import_remote_device(ext, abort);
+        set_pending_attach_abort_event(ctx.vhci, ext, nullptr);
 
         auto unmark_st = WdfRequestUnmarkCancelable(request);
         if (unmark_st == STATUS_CANCELLED) {
@@ -434,7 +441,7 @@ PAGED auto connected(
         } else {
                 NT_ASSERT(NT_SUCCESS(unmark_st));
                 WdfObjectDereference(wi);
-                if (NT_SUCCESS(st) && get_flag(get_vhci_ctx(ctx.vhci)->removing)) {
+                if (NT_SUCCESS(st) && (get_flag(get_vhci_ctx(ctx.vhci)->removing) || get_flag(ext.session_aborted))) {
                         st = STATUS_CANCELLED;
                 }
         }
@@ -444,6 +451,14 @@ PAGED auto connected(
         }
 
         waitlock ude_lck(get_vhci_ctx(ctx.vhci)->ude_lock);
+        unregister_pending_attach(ctx.vhci, ext);
+
+        if (get_flag(get_vhci_ctx(ctx.vhci)->removing) ||
+            WdfRequestIsCanceled(request) ||
+            get_flag(ext.session_aborted)) {
+                TraceDbg("req %04x, canceled before device create", ptr04x(request));
+                return STATUS_CANCELLED;
+        }
 
         if (ext.attr.config.iso.mode != vhci::isolation::none && !is_filter_attached(ctx.vhci)) {
                 Trace(TRACE_LEVEL_ERROR, "usbip2_filter is not attached to root hub; refusing isolated plug-in");
@@ -701,7 +716,12 @@ PAGED void NTAPI complete(_In_ WDFWORKITEM wi)
         auto vhci_dev = ctx.vhci;
         auto one_attempt = ctx.one_attempt;
 
+        unregister_pending_attach(vhci_dev, ext);
         del.reset(); // run workitem_cleanup (close_socket, free addrinfo) before retry or completion
+
+        if (!NT_SUCCESS(st) && (WdfRequestIsCanceled(request) || get_flag(ext.session_aborted))) {
+                st = STATUS_CANCELLED;
+        }
 
         if (!one_attempt) {
                 update_attach_attempts(vhci_dev, vhci, ext.attr, st);
@@ -734,6 +754,7 @@ PAGED void workitem_cleanup(_In_ WDFOBJECT object)
                 auto &ext = get_device_ctx_ext(mem); // or ctx.ext()
                 auto abortive = get_flag(get_vhci_ctx(ctx.vhci)->removing);
 
+                unregister_pending_attach(ctx.vhci, ext);
                 close_socket(ext.sock, abortive);
                 if (ctx.connecting_emitted) {
                         device_state_changed(ctx.vhci, ext.attr, 0, vhci::state::disconnected);
@@ -888,6 +909,8 @@ PAGED auto plugin_hardware(
         if (!NT_SUCCESS(st)) {
                 return st;
         }
+
+        register_pending_attach(vhci, ext);
 
         ctx.connecting_emitted = true;
         device_state_changed(vhci, ext.attr, 0, vhci::state::connecting);

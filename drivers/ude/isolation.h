@@ -9,6 +9,7 @@
 namespace usbip
 {
         struct device_ctx;
+        struct device_ctx_ext;
         struct fileobject_ctx;
         struct device_attributes;
 }
@@ -71,6 +72,23 @@ PAGED void start_isolated_persistent_devices(_In_ WDFDEVICE vhci);
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED void on_filter_state_changed(_In_ WDFDEVICE vhci, _In_ bool attached);
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void register_pending_attach(_In_ WDFDEVICE vhci, _Inout_ device_ctx_ext &ext);
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void unregister_pending_attach(_In_ WDFDEVICE vhci, _Inout_ device_ctx_ext &ext);
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+bool set_pending_attach_abort_event(
+        _In_ WDFDEVICE vhci, _Inout_ device_ctx_ext &ext, _In_opt_ KEVENT *event);
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+int abort_pending_attaches(_In_ WDFDEVICE vhci, _In_ ULONG session_id);
 
 /*
  * Resolves caller ownership and privilege.

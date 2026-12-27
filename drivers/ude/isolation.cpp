@@ -24,6 +24,9 @@ struct vhci_session_ctx
         void *session_notification; // IoRegisterContainerNotification(IoSessionStateNotification)
         LONG filter_attached; // set when ude_filter attaches to ROOT_HUB30
         LONG isolated_persistent_started; // set once isolated boot-time persistent attaches are launched
+
+        WDFSPINLOCK lock;
+        LIST_ENTRY pending_attaches; // device_ctx_ext::attach_entry for in-flight isolation::session attaches
 };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(vhci_session_ctx, get_vhci_session_ctx)
 
@@ -152,10 +155,12 @@ PAGED NTSTATUS NTAPI session_notification_cb(
                 return STATUS_SUCCESS;
         }
 
+        auto aborted = session::abort_pending_attaches(vhci_dev, owner.session_id);
         auto stopped = stop_attach_attempts(vhci, { .scope = cancel_scope::session_logoff, .owner = &owner });
 
-        Trace(TRACE_LEVEL_INFORMATION, "session %lu, event %lu, stopped %d attach attempt(s)",
-                                        owner.session_id, event, stopped);
+        Trace(TRACE_LEVEL_INFORMATION,
+              "session %lu, event %lu, aborted %d pending and stopped %d attach attempt(s)",
+              owner.session_id, event, aborted, stopped);
 
         async_detach_and_delete_all(vhci_dev, { .owner = &owner, .session_logoff = true });
         return STATUS_SUCCESS;
@@ -432,6 +437,18 @@ PAGED NTSTATUS usbip::session::register_session_notification(_In_ WDFDEVICE vhci
                 return st;
         }
 
+        InitializeListHead(&ctx->pending_attaches);
+
+        WDF_OBJECT_ATTRIBUTES lock_attr;
+        WDF_OBJECT_ATTRIBUTES_INIT(&lock_attr);
+        lock_attr.ParentObject = vhci;
+
+        st = WdfSpinLockCreate(&lock_attr, &ctx->lock);
+        if (!NT_SUCCESS(st)) {
+                Trace(TRACE_LEVEL_ERROR, "WdfSpinLockCreate %!STATUS!", st);
+                return st;
+        }
+
         IO_SESSION_STATE_NOTIFICATION note {
                 .Size = sizeof(note),
                 .IoObject = WdfDeviceWdmGetDeviceObject(vhci),
@@ -486,6 +503,88 @@ PAGED void usbip::session::start_isolated_persistent_devices(_In_ WDFDEVICE vhci
         if (ctx && get_flag(ctx->filter_attached) && !set_flag(ctx->isolated_persistent_started)) {
                 plugin_persistent_devices(vhci, persistent_filter::isolated_only);
         }
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void usbip::session::register_pending_attach(_In_ WDFDEVICE vhci, _Inout_ device_ctx_ext &ext)
+{
+        if (ext.attr.config.iso.mode != vhci::isolation::session) {
+                return;
+        }
+
+        auto ctx = get_vhci_session_ctx(vhci);
+        if (!(ctx && ctx->lock)) {
+                return;
+        }
+
+        wdf::spinlock lck(ctx->lock);
+        if (IsListEmpty(&ext.attach_entry)) {
+                InsertTailList(&ctx->pending_attaches, &ext.attach_entry);
+        }
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void usbip::session::unregister_pending_attach(_In_ WDFDEVICE vhci, _Inout_ device_ctx_ext &ext)
+{
+        auto ctx = get_vhci_session_ctx(vhci);
+        if (!(ctx && ctx->lock)) {
+                return;
+        }
+
+        wdf::spinlock lck(ctx->lock);
+        ext.abort_event = nullptr;
+        if (!IsListEmpty(&ext.attach_entry)) {
+                RemoveEntryList(&ext.attach_entry);
+                InitializeListHead(&ext.attach_entry);
+        }
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+bool usbip::session::set_pending_attach_abort_event(
+        _In_ WDFDEVICE vhci, _Inout_ device_ctx_ext &ext, _In_opt_ KEVENT *event)
+{
+        auto ctx = get_vhci_session_ctx(vhci);
+        if (!(ctx && ctx->lock)) {
+                return !get_flag(ext.session_aborted);
+        }
+
+        wdf::spinlock lck(ctx->lock);
+        if (event && get_flag(ext.session_aborted)) {
+                return false;
+        }
+
+        ext.abort_event = event;
+        return !get_flag(ext.session_aborted);
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+int usbip::session::abort_pending_attaches(_In_ WDFDEVICE vhci, _In_ ULONG session_id)
+{
+        auto ctx = get_vhci_session_ctx(vhci);
+        if (!(ctx && ctx->lock)) {
+                return 0;
+        }
+
+        int cnt = 0;
+        wdf::spinlock lck(ctx->lock);
+
+        for (auto e = ctx->pending_attaches.Flink; e != &ctx->pending_attaches; e = e->Flink) {
+                auto &ext = *CONTAINING_RECORD(e, device_ctx_ext, attach_entry);
+                auto &iso = ext.attr.config.iso;
+                if (iso.mode == vhci::isolation::session && iso.owner.session_id == session_id) {
+                        set_flag(ext.session_aborted);
+                        if (ext.abort_event) {
+                                KeSetEvent(ext.abort_event, IO_NO_INCREMENT, false);
+                        }
+                        ++cnt;
+                }
+        }
+
+        return cnt;
 }
 
 _IRQL_requires_same_

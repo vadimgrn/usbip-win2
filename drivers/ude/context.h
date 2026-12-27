@@ -125,6 +125,10 @@ struct device_ctx_ext
         device_ctx *ctx;
         wsk::SOCKET *sock;
         device_attributes attr;
+
+        LIST_ENTRY attach_entry; // in-flight isolation::session attach list
+        KEVENT *abort_event; // optional OP_REP_IMPORT abort event, protected by session lock
+        LONG session_aborted; // set on session logoff/termination, use set_flag/get_flag
 };
 
 /*

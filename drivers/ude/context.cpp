@@ -69,6 +69,9 @@ void destroy_device_ctx_ext(_In_ WDFOBJECT object)
         Trace(TRACE_LEVEL_INFORMATION, "%!USTR!:%!USTR!/%!USTR!",
                                         &ext.attr.node_name, &ext.attr.service_name, &ext.attr.busid);
 
+        NT_ASSERT(IsListEmpty(&ext.attach_entry));
+        NT_ASSERT(!ext.abort_event);
+
         free(ext.sock);
         free(ext.attr);
 }
@@ -92,6 +95,7 @@ PAGED auto alloc_device_ctx_ext(_Out_ WDFMEMORY &result, _In_ WDFOBJECT parent)
                 result = WDF_NO_HANDLE;
         } else {
                 *ext = {};
+                InitializeListHead(&ext->attach_entry);
         }
 
         return st;
