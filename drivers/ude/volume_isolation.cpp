@@ -59,8 +59,28 @@ struct vhci_volume_ctx
         void *cdrom_notification;  // IoRegisterPlugPlayNotification(GUID_DEVINTERFACE_CDROM)
         EX_RUNDOWN_REF rundown;
         KEVENT stop_event;
+
+        KEVENT sweep_lock; // embedded SynchronizationEvent so cleanup works after KMDF disposes children
+        LIST_ENTRY sweep_list; // pending_letter_sweep list, protected by sweep_lock
+        WDFTIMER sweep_timer;
 };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(vhci_volume_ctx, get_vhci_volume_ctx)
+
+struct sweep_timer_ctx
+{
+        vhci_volume_ctx *vol;
+};
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(sweep_timer_ctx, get_sweep_timer_ctx)
+
+struct pending_letter_sweep
+{
+        LIST_ENTRY entry;
+        UDECXUSBDEVICE device; // owns one WdfObjectReference
+        ULONGLONG deadline;    // KeQueryUnbiasedInterruptTime() deadline in 100ns units
+        LONG vol_id;
+        USHORT attempts;
+        WCHAR nt_buf[MAX_PATH];
+};
 
 struct volume_workitem_ctx
 {
@@ -879,12 +899,168 @@ PAGED wdf::ObjectRef find_volume_device(
                 transient_error |= port_transient;
 
                 if (res != volume_match::none) {
+                        add_storage_flags(dev.attributes().hw.storage_flags,
+                                          vhci::imported_device_hardware::flag_maybe_storage);
                         match_kind = res;
                         return device;
                 }
         }
 
         return {};
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED void free_letter_sweeps(_Inout_ LIST_ENTRY &head)
+{
+        PAGED_CODE();
+
+        while (!IsListEmpty(&head)) {
+                auto entry = RemoveHeadList(&head);
+                auto item = CONTAINING_RECORD(entry, pending_letter_sweep, entry);
+                WdfObjectDereference(item->device);
+                unique_ptr{item};
+        }
+}
+
+class event_lock
+{
+public:
+        _IRQL_requires_same_
+        _IRQL_requires_(PASSIVE_LEVEL)
+        [[nodiscard]] explicit event_lock(_Inout_ KEVENT &event) : m_event(event)
+        {
+                auto st = KeWaitForSingleObject(&m_event, Executive, KernelMode, false, nullptr);
+                NT_VERIFY(st == STATUS_SUCCESS);
+        }
+
+        _IRQL_requires_same_
+        _IRQL_requires_max_(DISPATCH_LEVEL)
+        ~event_lock()
+        {
+                KeSetEvent(&m_event, IO_NO_INCREMENT, false);
+        }
+
+        event_lock(_In_ const event_lock&) = delete;
+        event_lock& operator =(_In_ const event_lock&) = delete;
+
+private:
+        KEVENT &m_event;
+};
+
+_Function_class_(EVT_WDF_OBJECT_CONTEXT_CLEANUP)
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void cleanup_letter_sweep_timer(_In_ WDFOBJECT timer)
+{
+        if (auto tc = get_sweep_timer_ctx(timer); tc && tc->vol) {
+                InterlockedCompareExchangePointer(
+                        reinterpret_cast<void* volatile*>(&tc->vol->sweep_timer), nullptr, timer);
+        }
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED void drain_letter_sweeps(_Inout_ vhci_volume_ctx &vol)
+{
+        PAGED_CODE();
+
+        LIST_ENTRY doomed;
+        {
+                event_lock lck(vol.sweep_lock);
+                splice_list(vol.sweep_list, doomed);
+        }
+
+        free_letter_sweeps(doomed);
+}
+
+_Function_class_(EVT_WDF_TIMER)
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED void NTAPI on_letter_sweep_timer(_In_ WDFTIMER timer)
+{
+        PAGED_CODE();
+
+        auto vhci_dev = static_cast<WDFDEVICE>(WdfTimerGetParentObject(timer));
+        auto &vhci = *get_vhci_ctx(vhci_dev);
+        auto &vol = *get_vhci_volume_ctx(vhci_dev);
+
+        rundown_guard guard(vol.rundown);
+        if (!guard || get_flag(vhci.removing) || KeReadStateEvent(&vol.stop_event)) {
+                drain_letter_sweeps(vol);
+                return;
+        }
+
+        LIST_ENTRY doomed;
+        InitializeListHead(&doomed);
+
+        auto now = KeQueryUnbiasedInterruptTime();
+        ULONG next_delay_ms = 250;
+        bool has_remaining{};
+
+        {
+                event_lock lck(vol.sweep_lock);
+
+                for (auto e = vol.sweep_list.Flink; e != &vol.sweep_list; ) {
+                        auto next = e->Flink;
+                        auto item = CONTAINING_RECORD(e, pending_letter_sweep, entry);
+                        auto &dev = *get_device_ctx(item->device);
+
+                        bool done{};
+
+                        if (get_flag(dev.unplugged) || !dev.iso ||
+                            (item->vol_id && lookup_volume_letter(*dev.iso, item->vol_id))) {
+                                done = true;
+                        } else {
+                                UNICODE_STRING nt_device;
+                                auto st = RtlUnicodeStringInit(&nt_device, item->nt_buf);
+                                if (!(NT_SUCCESS(st) && has_text(nt_device))) {
+                                        done = true;
+                                } else {
+                                        wchar_t letter;
+                                        st = libdrv::remove_global_drive_letter(nt_device, letter);
+                                        if (NT_SUCCESS(st)) {
+                                                if (item->vol_id) {
+                                                        save_volume_letter(*dev.iso, item->vol_id, letter);
+                                                }
+                                                Trace(TRACE_LEVEL_INFORMATION,
+                                                      "PnP removed global drive '%wc:' for port %d ('%!USTR!')",
+                                                      letter, dev.port, &nt_device);
+                                                done = true;
+                                        } else if (now >= item->deadline) {
+                                                done = true;
+                                        } else {
+                                                ++item->attempts;
+                                                auto delay = item->attempts < 20 ? 50UL : 250UL;
+                                                next_delay_ms = min(next_delay_ms, delay);
+                                                has_remaining = true;
+                                        }
+                                }
+                        }
+
+                        if (done) {
+                                RemoveEntryList(&item->entry);
+                                InsertTailList(&doomed, &item->entry);
+                        }
+
+                        e = next;
+                }
+
+                auto sweep_timer = static_cast<WDFTIMER>(InterlockedCompareExchangePointer(
+                        reinterpret_cast<void* volatile*>(&vol.sweep_timer), nullptr, nullptr));
+
+                if (has_remaining && sweep_timer && !get_flag(vhci.removing) && !KeReadStateEvent(&vol.stop_event)) {
+                        WdfTimerStart(sweep_timer, WDF_REL_TIMEOUT_IN_MS(next_delay_ms));
+                } else if (!IsListEmpty(&vol.sweep_list)) {
+                        LIST_ENTRY rest;
+                        splice_list(vol.sweep_list, rest);
+                        while (!IsListEmpty(&rest)) {
+                                InsertTailList(&doomed, RemoveHeadList(&rest));
+                        }
+                }
+        }
+
+        free_letter_sweeps(doomed);
 }
 
 _IRQL_requires_same_
@@ -897,32 +1073,78 @@ PAGED void remove_nt_device_global_drive_letter(
         NT_ASSERT(dev.iso);
         auto &iso = *dev.iso;
 
-        // Poll up to 10s: fast 50ms for first 1s (MountMgr typical), then 250ms for 9s (slow boot/WAN).
-        for (int attempt = 0; attempt < 56; ++attempt) {
+        if (get_flag(vhci.removing) || get_flag(dev.unplugged) || KeReadStateEvent(&vol.stop_event)) {
+                return;
+        }
 
-                if (get_flag(vhci.removing) || get_flag(dev.unplugged)) {
-                        break;
+        if (vol_id && lookup_volume_letter(iso, vol_id)) {
+                return;
+        }
+
+        wchar_t letter;
+        auto st = libdrv::remove_global_drive_letter(nt_device, letter);
+        if (NT_SUCCESS(st)) {
+                if (vol_id) {
+                        save_volume_letter(iso, vol_id, letter);
                 }
+                Trace(TRACE_LEVEL_INFORMATION, "PnP removed global drive '%wc:' for port %d ('%!USTR!')",
+                                                letter, dev.port, &nt_device);
+                return;
+        }
 
-                if (vol_id && lookup_volume_letter(iso, vol_id)) {
-                        break;
-                }
+        auto hdev = get_handle(&dev);
+        auto deadline = KeQueryUnbiasedInterruptTime() + 10ULL * wdm::second;
 
-                wchar_t letter;
-                auto st = libdrv::remove_global_drive_letter(nt_device, letter);
-                if (NT_SUCCESS(st)) {
-                        if (vol_id) {
-                                save_volume_letter(iso, vol_id, letter);
-                        }
-                        Trace(TRACE_LEVEL_INFORMATION, "PnP removed global drive '%wc:' for port %d ('%!USTR!')",
-                                                        letter, dev.port, &nt_device);
-                        break;
-                }
+        unique_ptr mem(NonPagedPoolNx, sizeof(pending_letter_sweep));
+        if (!mem) {
+                Trace(TRACE_LEVEL_WARNING, "Cannot allocate pending_letter_sweep for port %d", dev.port);
+                return;
+        }
 
-                if (wait_stop_or_timeout(vol, attempt < 20 ? 50 : 250)) {
+        auto candidate = mem.get<pending_letter_sweep>();
+        *candidate = {};
+        candidate->deadline = deadline;
+        candidate->vol_id = vol_id;
+
+        st = RtlStringCbCopyNW(candidate->nt_buf, sizeof(candidate->nt_buf),
+                               nt_device.Buffer, nt_device.Length);
+        if (!NT_SUCCESS(st)) {
+                Trace(TRACE_LEVEL_WARNING, "RtlStringCbCopyNW('%!USTR!') %!STATUS!", &nt_device, st);
+                return;
+        }
+
+        event_lock lck(vol.sweep_lock);
+
+        auto sweep_timer = static_cast<WDFTIMER>(InterlockedCompareExchangePointer(
+                reinterpret_cast<void* volatile*>(&vol.sweep_timer), nullptr, nullptr));
+
+        if (!sweep_timer || get_flag(vhci.removing) || get_flag(dev.unplugged) || KeReadStateEvent(&vol.stop_event)) {
+                return;
+        }
+
+        bool found{};
+        for (auto e = vol.sweep_list.Flink; e != &vol.sweep_list; e = e->Flink) {
+                auto item = CONTAINING_RECORD(e, pending_letter_sweep, entry);
+                UNICODE_STRING existing;
+                if (item->device == hdev &&
+                    NT_SUCCESS(RtlUnicodeStringInit(&existing, item->nt_buf)) &&
+                    RtlEqualUnicodeString(&existing, &nt_device, true)) {
+                        item->deadline = deadline;
+                        item->attempts = 0;
+                        item->vol_id = vol_id;
+                        found = true;
                         break;
                 }
         }
+
+        if (!found) {
+                auto item = mem.release<pending_letter_sweep>();
+                WdfObjectReference(hdev);
+                item->device = hdev;
+                InsertTailList(&vol.sweep_list, &item->entry);
+        }
+
+        WdfTimerStart(sweep_timer, WDF_REL_TIMEOUT_IN_MS(50));
 }
 
 _IRQL_requires_same_
@@ -1106,6 +1328,8 @@ PAGED NTSTATUS find_device_by_pdo_link(
                 copy_pdo_props(*dev.iso, snap);
 
                 if (is_disk_pdo_on_device(child_pdo.get<DEVICE_OBJECT>(), snap)) {
+                        add_storage_flags(dev.attributes().hw.storage_flags,
+                                          vhci::imported_device_hardware::flag_maybe_storage);
                         matched_dev = static_cast<wdf::ObjectRef&&>(device);
                         return STATUS_SUCCESS;
                 }
@@ -1637,6 +1861,9 @@ PAGED NTSTATUS usbip::session::isolate_device_volume(
                         return STATUS_ACCESS_DENIED;
                 }
 
+                add_storage_flags(dev.attributes().hw.storage_flags,
+                                  vhci::imported_device_hardware::flag_maybe_storage);
+
                 remove_or_lookup_drive_letter(*iso, vol_id, nt_device, drive_letter);
 
                 st = libdrv::set_volume_dacl(base_pdo.get<DEVICE_OBJECT>(), user_sid, logon_sid);
@@ -1673,6 +1900,9 @@ PAGED NTSTATUS usbip::session::isolate_device_volume(
                 return harden_st;
         }
 
+        add_storage_flags(dev.attributes().hw.storage_flags,
+                          vhci::imported_device_hardware::flag_maybe_storage);
+
         remove_or_lookup_drive_letter(*iso, vol_id, nt_device, drive_letter);
 
         st = harden_handle_device_dacl(h.get(), user_sid, logon_sid);
@@ -1700,6 +1930,26 @@ PAGED NTSTATUS usbip::session::register_volume_notification(_In_ WDFDEVICE vhci)
 
         ExInitializeRundownProtection(&ctx->rundown);
         KeInitializeEvent(&ctx->stop_event, NotificationEvent, false);
+        KeInitializeEvent(&ctx->sweep_lock, SynchronizationEvent, true);
+        InitializeListHead(&ctx->sweep_list);
+
+        WDF_TIMER_CONFIG tcfg;
+        WDF_TIMER_CONFIG_INIT(&tcfg, on_letter_sweep_timer);
+        tcfg.TolerableDelay = TolerableDelayUnlimited;
+        tcfg.AutomaticSerialization = false;
+
+        WDF_OBJECT_ATTRIBUTES tattr;
+        WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&tattr, sweep_timer_ctx);
+        tattr.ParentObject = vhci;
+        tattr.ExecutionLevel = WdfExecutionLevelPassive;
+        tattr.EvtCleanupCallback = cleanup_letter_sweep_timer;
+
+        st = WdfTimerCreate(&tcfg, &tattr, &ctx->sweep_timer);
+        if (!NT_SUCCESS(st)) {
+                Trace(TRACE_LEVEL_ERROR, "WdfTimerCreate(sweep_timer) %!STATUS!", st);
+                return st;
+        }
+        get_sweep_timer_ctx(ctx->sweep_timer)->vol = ctx;
 
         auto drv = WdfDeviceGetDriver(vhci);
         auto drvobj = WdfDriverWdmGetDriverObject(drv);
@@ -1737,6 +1987,13 @@ PAGED void usbip::session::stop_volume_notification(_In_ WDFDEVICE vhci)
 
         if (auto ctx = get_vhci_volume_ctx(vhci)) {
                 KeSetEvent(&ctx->stop_event, IO_NO_INCREMENT, false);
+                if (rundown_guard guard(ctx->rundown); guard) {
+                        if (auto timer = static_cast<WDFTIMER>(InterlockedCompareExchangePointer(
+                                        reinterpret_cast<void* volatile*>(&ctx->sweep_timer), nullptr, nullptr))) {
+                                WdfTimerStop(timer, true);
+                        }
+                }
+                drain_letter_sweeps(*ctx);
         }
 }
 
@@ -1782,4 +2039,12 @@ PAGED void usbip::session::unregister_volume_notification(_In_ WDFDEVICE vhci)
         if (any) {
                 ExWaitForRundownProtectionRelease(&ctx->rundown);
         }
+
+        if (auto timer = static_cast<WDFTIMER>(InterlockedExchangePointer(
+                        reinterpret_cast<void* volatile*>(&ctx->sweep_timer), nullptr))) {
+                WdfTimerStop(timer, true);
+                WdfObjectDelete(timer);
+        }
+
+        drain_letter_sweeps(*ctx);
 }

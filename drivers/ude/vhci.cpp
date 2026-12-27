@@ -690,7 +690,7 @@ PAGED void vhci_self_managed_io_cleanup(_In_ WDFDEVICE vhci)
         set_flag(ctx.removing);
         KeSetEvent(&ctx.removing_event, IO_NO_INCREMENT, false);
 
-        session::stop_volume_notification(vhci);
+        session::unregister_volume_notification(vhci);
         stop_attach_attempts(ctx);
 
         close_all_devices(vhci, false);
@@ -1309,8 +1309,7 @@ bool usbip::vhci::has_isolated_storage_device(_In_ WDFDEVICE vhci)
                 if (auto device = ctx.devices[i]) {
                         auto &dev = *get_device_ctx(device);
 
-                        if (!get_flag(dev.unplugged) && dev.is_isolated() &&
-                            !dev.attributes().hw.is_non_storage()) {
+                        if (!get_flag(dev.unplugged) && dev.is_isolated()) {
                                 return true;
                         }
                 }
@@ -1330,8 +1329,7 @@ void usbip::vhci::detach_isolated_storage_devices(_In_ WDFDEVICE vhci)
                 if (auto device = get_device(vhci, port)) {
                         auto &dev = *get_device_ctx(device.get());
 
-                        if (!get_flag(dev.unplugged) && dev.is_isolated() &&
-                            !dev.attributes().hw.is_non_storage()) {
+                        if (!get_flag(dev.unplugged) && dev.is_isolated()) {
                                 device::async_detach_and_delete(device.get<UDECXUSBDEVICE>(), false);
                         }
                 }

@@ -332,6 +332,13 @@ void free(_Inout_ device_attributes &r);
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
+inline void add_storage_flags(_Inout_ UCHAR &storage_flags, _In_ UCHAR flags)
+{
+        _InterlockedOr8(reinterpret_cast<volatile char*>(&storage_flags), static_cast<char>(flags));
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
 inline bool set_flag(_Inout_ LONG &target)
 {
         return InterlockedExchange(&target, true);

@@ -527,13 +527,6 @@ constexpr auto is_maybe_storage_class(_In_ UCHAR cls)
                cls == USB_DEVICE_CLASS_VENDOR_SPECIFIC;
 }
 
-_IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
-inline void add_storage_flags(_Inout_ UCHAR &storage_flags, _In_ UCHAR flags)
-{
-        _InterlockedOr8(reinterpret_cast<volatile char*>(&storage_flags), static_cast<char>(flags));
-}
-
 /*
  * Inspects every interface descriptor in a full configuration descriptor and
  * latches flag_config_seen (plus flag_maybe_storage if any interface
@@ -572,7 +565,7 @@ void update_storage_flags(_Inout_ UCHAR &storage_flags, _In_ const USB_CONFIGURA
                         }
                         has_iface = true;
                         auto iface = reinterpret_cast<const USB_INTERFACE_DESCRIPTOR*>(cur);
-                        if (is_maybe_storage_class(iface->bInterfaceClass)) {
+                        if (!iface->bInterfaceClass || is_maybe_storage_class(iface->bInterfaceClass)) {
                                 flags |= vhci::imported_device_hardware::flag_maybe_storage;
                         }
                 }
@@ -593,7 +586,7 @@ void post_process(_Inout_ device_ctx &dev, _Inout_ USB_DEVICE_DESCRIPTOR &d)
         dev.bcdUSB = d.bcdUSB; // see patch_ls_fs_config
         auto &attr = dev.attributes();
 
-        if (is_maybe_storage_class(d.bDeviceClass)) {
+        if (d.bNumConfigurations != 1 || is_maybe_storage_class(d.bDeviceClass)) {
                 add_storage_flags(attr.hw.storage_flags, vhci::imported_device_hardware::flag_maybe_storage);
         }
 
