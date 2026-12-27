@@ -13,6 +13,7 @@
 #include "isolation.h"
 #include "volume_isolation.h"
 
+#include <libdrv/irp.h>
 #include <libdrv/wdm_cpp.h>
 #include <libdrv/utils.h>
 #include <libdrv/security.h>
@@ -380,6 +381,7 @@ PAGED auto init_context(_In_ WDFDEVICE vhci)
         }
 
         InitializeListHead(&ctx.fileobjects);
+        InitializeListHead(&ctx.pending_attaches);
         KeInitializeEvent(&ctx.removing_event, NotificationEvent, false);
 
         WDF_OBJECT_ATTRIBUTES attr;
@@ -555,6 +557,7 @@ PAGED NTSTATUS vhci_query_remove(_In_ WDFDEVICE vhci)
         KeSetEvent(&ctx.removing_event, IO_NO_INCREMENT, false);
 
         session::stop_volume_notification(vhci);
+        vhci::abort_pending_attaches(vhci);
         stop_attach_attempts(ctx);
 
         async_detach_and_delete_all(vhci);
@@ -632,6 +635,7 @@ PAGED void vhci_shutdown(_In_ WDFDEVICE control_device)
         KeSetEvent(&ctx.removing_event, IO_NO_INCREMENT, false);
 
         session::stop_volume_notification(vhci);
+        vhci::abort_pending_attaches(vhci);
         stop_attach_attempts(ctx);
 
         auto def_queue = WdfDeviceGetDefaultQueue(vhci);
@@ -691,6 +695,7 @@ PAGED void vhci_self_managed_io_cleanup(_In_ WDFDEVICE vhci)
         KeSetEvent(&ctx.removing_event, IO_NO_INCREMENT, false);
 
         session::unregister_volume_notification(vhci);
+        vhci::abort_pending_attaches(vhci);
         stop_attach_attempts(ctx);
 
         close_all_devices(vhci, false);
@@ -1163,6 +1168,94 @@ int count_user_devices_locked(_In_ const vhci_ctx &vhci, _In_ const sid_blob &us
         return cnt;
 }
 
+/*
+ * devices_lock must be held.
+ */
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+int count_user_pending_attaches_locked(_In_ const vhci_ctx &vhci, _In_ const sid_blob &user_sid)
+{
+        int cnt = 0;
+
+        for (auto e = vhci.pending_attaches.Flink; e != &vhci.pending_attaches; e = e->Flink) {
+                auto &ext = *CONTAINING_RECORD(e, device_ctx_ext, attach_entry);
+                if (!get_flag(ext.aborted) && ext.attr.caller.user_sid == user_sid) {
+                        ++cnt;
+                }
+        }
+
+        return cnt;
+}
+
+/*
+ * devices_lock must be held.
+ */
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void unregister_pending_attach_locked(_Inout_ vhci_ctx &ctx, _Inout_ device_ctx_ext &ext)
+{
+        if (!IsListEmpty(&ext.attach_entry)) {
+                RemoveEntryList(&ext.attach_entry);
+                InitializeListHead(&ext.attach_entry);
+                NT_ASSERT(ctx.pending_attaches_cnt > 0);
+                --ctx.pending_attaches_cnt;
+        }
+}
+
+struct pending_irp_cancel
+{
+        WDFMEMORY ext_mem;
+        IRP *irp;
+};
+
+/*
+ * devices_lock must be held.
+ */
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+pending_irp_cancel mark_attach_aborted_locked(_Inout_ device_ctx_ext &ext)
+{
+        set_flag(ext.aborted);
+        KeSetEvent(&ext.abort_event, IO_NO_INCREMENT, false);
+
+        if (ext.wsk_irp && !ext.irp_canceled) {
+                ext.irp_canceled = true;
+                ++ext.wsk_irp_refs;
+                WdfObjectReference(ext.self);
+                return { .ext_mem = ext.self, .irp = ext.wsk_irp };
+        }
+
+        return {};
+}
+
+/*
+ * Must be called with devices_lock NOT held.
+ */
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void execute_irp_cancel(_Inout_ vhci_ctx &ctx, _In_ const pending_irp_cancel &item)
+{
+        if (!item.irp) {
+                return;
+        }
+
+        IoCancelIrp(item.irp);
+
+        bool free_irp{};
+        {
+                wdf::spinlock lck(ctx.devices_lock);
+                auto &ext = get_device_ctx_ext(item.ext_mem);
+                NT_ASSERT(ext.wsk_irp_refs);
+                free_irp = --ext.wsk_irp_refs == 0;
+        }
+
+        if (free_irp) {
+                IoFreeIrp(item.irp);
+        }
+
+        WdfObjectDereference(item.ext_mem);
+}
+
 } // namespace
 
 
@@ -1200,6 +1293,7 @@ NTSTATUS usbip::vhci::claim_roothub_port(_In_ UDECXUSBDEVICE device, _Out_ int &
                 NT_ASSERT(i < vhci.devices_cnt);
 
                 if (auto &handle = vhci.devices[i]; !handle) {
+                        unregister_pending_attach_locked(vhci, dev.ext());
                         WdfObjectReference(handle = device);
 
                         port = i + 1;
@@ -1209,7 +1303,7 @@ NTSTATUS usbip::vhci::claim_roothub_port(_In_ UDECXUSBDEVICE device, _Out_ int &
                 }
         }
 
-        return USBIP_ERROR_PORTFULL;
+        return as_ntstatus(USBIP_ERROR_PORTFULL);
 }
 
 _IRQL_requires_same_
@@ -1256,7 +1350,7 @@ bool usbip::vhci::has_device(_In_ WDFDEVICE vhci, _In_ ULONG location_hash)
                 if (auto device = ctx.devices[i]) {
                         auto dev = get_device_ctx(device);
 
-                        if (dev->attributes().location_hash == location_hash) {
+                        if (!get_flag(dev->unplugged) && dev->attributes().location_hash == location_hash) {
                                 return true;
                         }
                 }
@@ -1266,17 +1360,188 @@ bool usbip::vhci::has_device(_In_ WDFDEVICE vhci, _In_ ULONG location_hash)
 }
 
 _IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
-int usbip::vhci::count_user_devices(_In_ WDFDEVICE vhci, _In_ const sid_blob &user_sid)
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED bool usbip::vhci::has_device(_In_ WDFDEVICE vhci, _In_ const device_attributes &attr)
 {
-        if (!libdrv::is_valid(user_sid)) {
-                return 0;
+        PAGED_CODE();
+        NT_ASSERT(attr.location_hash);
+
+        auto &ctx = *get_vhci_ctx(vhci);
+
+        for (int port = 1; port <= ctx.devices_cnt; ++port) {
+
+                auto device = get_device(vhci, port);
+                if (!device) {
+                        continue;
+                }
+
+                auto &dev = *get_device_ctx(device.get());
+                if (get_flag(dev.unplugged)) {
+                        continue;
+                }
+
+                auto &cur = dev.attributes();
+                if (cur.location_hash == attr.location_hash &&
+                    RtlEqualUnicodeString(&cur.node_name, &attr.node_name, true) &&
+                    RtlEqualUnicodeString(&cur.service_name, &attr.service_name, true) &&
+                    RtlEqualUnicodeString(&cur.busid, &attr.busid, true)) {
+                        return true;
+                }
         }
 
+        return false;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+NTSTATUS usbip::vhci::register_pending_attach(_In_ WDFDEVICE vhci, _Inout_ device_ctx_ext &ext)
+{
         auto &ctx = *get_vhci_ctx(vhci);
         wdf::spinlock lck(ctx.devices_lock);
 
-        return count_user_devices_locked(ctx, user_sid);
+        if (get_flag(ctx.removing)) {
+                return STATUS_CANCELLED;
+        }
+
+        if (auto &caller = ext.attr.caller; !caller.is_admin) {
+                if (!libdrv::is_valid(caller.user_sid)) {
+                        return STATUS_ACCESS_DENIED;
+                }
+                if (count_user_devices_locked(ctx, caller.user_sid) +
+                    count_user_pending_attaches_locked(ctx, caller.user_sid) >= ctx.max_user_ports) {
+                        return STATUS_QUOTA_EXCEEDED;
+                }
+        }
+
+        if (ctx.pending_attaches_cnt >= 2*ctx.devices_cnt) {
+                return as_ntstatus(USBIP_ERROR_PORTFULL);
+        }
+
+        NT_ASSERT(IsListEmpty(&ext.attach_entry));
+        InsertTailList(&ctx.pending_attaches, &ext.attach_entry);
+        ++ctx.pending_attaches_cnt;
+
+        return STATUS_SUCCESS;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void usbip::vhci::unregister_pending_attach(_In_ WDFDEVICE vhci, _Inout_ device_ctx_ext &ext)
+{
+        auto &ctx = *get_vhci_ctx(vhci);
+        wdf::spinlock lck(ctx.devices_lock);
+        unregister_pending_attach_locked(ctx, ext);
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+NTSTATUS usbip::vhci::arm_wsk_irp(
+        _In_ WDFDEVICE vhci, _Inout_ device_ctx_ext &ext, _Inout_ libdrv::irp_ptr &irp)
+{
+        auto &ctx = *get_vhci_ctx(vhci);
+        wdf::spinlock lck(ctx.devices_lock);
+
+        if (get_flag(ctx.removing) || get_flag(ext.aborted)) {
+                return STATUS_CANCELLED;
+        }
+
+        NT_ASSERT(!ext.wsk_irp);
+        NT_ASSERT(!ext.wsk_irp_refs);
+
+        ext.wsk_irp = irp.release();
+        ext.wsk_irp_refs = 1;
+        ext.irp_canceled = false;
+
+        return STATUS_SUCCESS;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+NTSTATUS usbip::vhci::consume_wsk_irp(_In_ WDFDEVICE vhci, _Inout_ device_ctx_ext &ext)
+{
+        auto &ctx = *get_vhci_ctx(vhci);
+        IRP *irp{};
+        NTSTATUS st;
+        bool free_irp{};
+
+        {
+                wdf::spinlock lck(ctx.devices_lock);
+                NT_ASSERT(ext.wsk_irp);
+                NT_ASSERT(ext.wsk_irp_refs);
+
+                irp = ext.wsk_irp;
+                st = irp->IoStatus.Status;
+
+                ext.wsk_irp = nullptr;
+                ext.irp_canceled = false;
+                free_irp = --ext.wsk_irp_refs == 0;
+        }
+
+        if (free_irp) {
+                IoFreeIrp(irp);
+        }
+
+        return st;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void usbip::vhci::abort_pending_attach(_In_ WDFDEVICE vhci, _Inout_ device_ctx_ext &ext)
+{
+        auto &ctx = *get_vhci_ctx(vhci);
+        pending_irp_cancel item;
+
+        {
+                wdf::spinlock lck(ctx.devices_lock);
+                item = mark_attach_aborted_locked(ext);
+        }
+
+        execute_irp_cancel(ctx, item);
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+int usbip::vhci::abort_pending_attaches(_In_ WDFDEVICE vhci, _In_ ULONG session_id)
+{
+        auto &ctx = *get_vhci_ctx(vhci);
+        int cnt = 0;
+
+        while (true) {
+                pending_irp_cancel item{};
+                bool found{};
+
+                {
+                        wdf::spinlock lck(ctx.devices_lock);
+
+                        for (auto e = ctx.pending_attaches.Flink; e != &ctx.pending_attaches; e = e->Flink) {
+                                auto &ext = *CONTAINING_RECORD(e, device_ctx_ext, attach_entry);
+                                if (get_flag(ext.aborted)) {
+                                        continue;
+                                }
+
+                                auto &iso = ext.attr.config.iso;
+                                auto match = session_id == session::invalid ||
+                                             (iso.mode == vhci::isolation::session &&
+                                              iso.owner.has_session() &&
+                                              iso.owner.session_id == session_id);
+
+                                if (match) {
+                                        item = mark_attach_aborted_locked(ext);
+                                        found = true;
+                                        break;
+                                }
+                        }
+                }
+
+                if (!found) {
+                        break;
+                }
+
+                ++cnt;
+                execute_irp_cancel(ctx, item);
+        }
+
+        return cnt;
 }
 
 _IRQL_requires_same_

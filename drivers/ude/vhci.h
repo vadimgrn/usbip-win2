@@ -7,6 +7,11 @@
 #include "context.h"
 #include "device.h"
 
+namespace libdrv
+{
+        class irp_ptr;
+}
+
 namespace usbip
 {
 
@@ -41,8 +46,32 @@ inline auto has_device(_In_ WDFDEVICE vhci, _In_ const imported_device &dev)
 }
 
 _IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED bool has_device(_In_ WDFDEVICE vhci, _In_ const device_attributes &attr);
+
+_IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-int count_user_devices(_In_ WDFDEVICE vhci, _In_ const sid_blob &user_sid);
+NTSTATUS register_pending_attach(_In_ WDFDEVICE vhci, _Inout_ device_ctx_ext &ext);
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void unregister_pending_attach(_In_ WDFDEVICE vhci, _Inout_ device_ctx_ext &ext);
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+NTSTATUS arm_wsk_irp(_In_ WDFDEVICE vhci, _Inout_ device_ctx_ext &ext, _Inout_ libdrv::irp_ptr &irp);
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+NTSTATUS consume_wsk_irp(_In_ WDFDEVICE vhci, _Inout_ device_ctx_ext &ext);
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void abort_pending_attach(_In_ WDFDEVICE vhci, _Inout_ device_ctx_ext &ext);
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+int abort_pending_attaches(_In_ WDFDEVICE vhci, _In_ ULONG session_id = session::invalid);
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)

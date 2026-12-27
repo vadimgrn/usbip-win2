@@ -24,6 +24,7 @@
 #include <usbip/proto_op.h>
 
 #include <libdrv/dbgcommon.h>
+#include <libdrv/irp.h>
 #include <libdrv/strconv.h>
 #include <libdrv/security.h>
 #include <libdrv/timeout.h>
@@ -59,9 +60,9 @@ struct workitem_ctx
 
         ADDRINFOEXW *addrinfo; // list head
         irp_args args;
-        KEVENT abort_event;
         bool one_attempt;
         bool connecting_emitted;
+        bool request_cancelable;
 
         workitem_ctx& operator=(const workitem_ctx&) = delete;
         workitem_ctx& operator=(workitem_ctx &&src);
@@ -84,6 +85,8 @@ workitem_ctx& workitem_ctx::operator=(workitem_ctx &&src)
         one_attempt = src.one_attempt;
         connecting_emitted = src.connecting_emitted;
         src.connecting_emitted = false;
+        request_cancelable = src.request_cancelable;
+        src.request_cancelable = false;
 
         NT_ASSERT(!request);
         request = src.request;
@@ -124,21 +127,88 @@ PAGED void log(_In_ const usbip_usb_device &d)
                 d.bConfigurationValue, d.bNumConfigurations, d.bNumInterfaces);
 }
 
-struct import_cancel_ctx
+struct plugin_cancel_ctx
 {
-        WDFWORKITEM wi;
+        WDFDEVICE vhci;
+        WDFMEMORY ctx_ext;
 };
-WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(import_cancel_ctx, get_import_cancel_ctx)
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(plugin_cancel_ctx, get_plugin_cancel_ctx)
 
 _Function_class_(EVT_WDF_REQUEST_CANCEL)
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-void cancel_import_handshake(_In_ WDFREQUEST request)
+void cancel_plugin_request(_In_ WDFREQUEST request)
 {
-        auto wi = get_import_cancel_ctx(request)->wi;
-        auto &ctx = *get_workitem_ctx(wi);
-        KeSetEvent(&ctx.abort_event, IO_NO_INCREMENT, false);
-        WdfObjectDereference(wi);
+        auto &cctx = *get_plugin_cancel_ctx(request);
+        auto vhci = cctx.vhci;
+        auto mem = cctx.ctx_ext;
+        cctx.ctx_ext = WDF_NO_HANDLE; // last touch of request
+
+        auto &ext = get_device_ctx_ext(mem);
+        vhci::abort_pending_attach(vhci, ext);
+        KeSetEvent(&ext.cancel_done, IO_NO_INCREMENT, false);
+        WdfObjectDereference(mem);
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED NTSTATUS mark_request_cancelable(_In_ WDFREQUEST request, _Inout_ workitem_ctx &ctx)
+{
+        PAGED_CODE();
+
+        auto cctx = get_plugin_cancel_ctx(request);
+        if (!cctx) {
+                WDF_OBJECT_ATTRIBUTES attr;
+                WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, plugin_cancel_ctx);
+                auto st = WdfObjectAllocateContext(request, &attr, reinterpret_cast<PVOID*>(&cctx));
+                if (!NT_SUCCESS(st)) {
+                        Trace(TRACE_LEVEL_ERROR, "WdfObjectAllocateContext(plugin_cancel_ctx) %!STATUS!", st);
+                        return st;
+                }
+        }
+
+        cctx->vhci = ctx.vhci;
+        cctx->ctx_ext = ctx.ctx_ext;
+        WdfObjectReference(ctx.ctx_ext);
+
+        auto st = WdfRequestMarkCancelableEx(request, cancel_plugin_request);
+        if (!NT_SUCCESS(st)) {
+                cctx->ctx_ext = WDF_NO_HANDLE;
+                WdfObjectDereference(ctx.ctx_ext);
+                return st;
+        }
+
+        ctx.request_cancelable = true;
+        return STATUS_SUCCESS;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED bool unmark_request_cancelable(_In_ WDFREQUEST request, _Inout_ workitem_ctx &ctx)
+{
+        PAGED_CODE();
+
+        if (!ctx.request_cancelable) {
+                return false;
+        }
+
+        ctx.request_cancelable = false;
+
+        auto st = WdfRequestUnmarkCancelable(request);
+        if (st == STATUS_CANCELLED) {
+                NT_VERIFY(KeWaitForSingleObject(&ctx.ext().cancel_done, Executive, KernelMode, false, nullptr) == STATUS_SUCCESS);
+                return true;
+        }
+
+        NT_ASSERT(NT_SUCCESS(st));
+
+        auto cctx = get_plugin_cancel_ctx(request);
+        NT_ASSERT(cctx && cctx->ctx_ext == ctx.ctx_ext);
+        auto mem = cctx->ctx_ext;
+        cctx->ctx_ext = WDF_NO_HANDLE;
+        WdfObjectDereference(mem);
+
+        return false;
 }
 
 /*
@@ -380,7 +450,7 @@ PAGED auto set_options(_In_ wsk::SOCKET *sock)
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED auto connected(
-        _In_ WDFWORKITEM wi, _In_ WDFREQUEST request, _Inout_ workitem_ctx &ctx, _Inout_ device_ctx_ext &ext)
+        _In_ WDFREQUEST request, _Inout_ workitem_ctx &ctx, _Inout_ device_ctx_ext &ext)
 {
         PAGED_CODE();
         Trace(TRACE_LEVEL_INFORMATION, "%!USTR!:%!USTR!", &ext.attr.node_name, &ext.attr.service_name);
@@ -396,35 +466,13 @@ PAGED auto connected(
 
         device_state_changed(ctx.vhci, ext.attr, 0, vhci::state::connected);
 
-        KeInitializeEvent(&ctx.abort_event, NotificationEvent, false);
-
-        if (!set_pending_attach_abort_event(ctx.vhci, ext, &ctx.abort_event)) {
+        auto &vhci = *get_vhci_ctx(ctx.vhci);
+        if (get_flag(vhci.removing) || get_flag(ext.aborted)) {
                 return STATUS_CANCELLED;
         }
 
-        auto cctx = get_import_cancel_ctx(request);
-        if (!cctx) {
-                WDF_OBJECT_ATTRIBUTES attr;
-                WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, import_cancel_ctx);
-                st = WdfObjectAllocateContext(request, &attr, reinterpret_cast<PVOID*>(&cctx));
-                if (!NT_SUCCESS(st)) {
-                        set_pending_attach_abort_event(ctx.vhci, ext, nullptr);
-                        Trace(TRACE_LEVEL_ERROR, "WdfObjectAllocateContext(import_cancel_ctx) %!STATUS!", st);
-                        return st;
-                }
-        }
-        cctx->wi = wi;
-
-        WdfObjectReference(wi);
-        st = WdfRequestMarkCancelableEx(request, cancel_import_handshake);
-        if (!NT_SUCCESS(st)) {
-                WdfObjectDereference(wi);
-                set_pending_attach_abort_event(ctx.vhci, ext, nullptr);
-                return st;
-        }
-
         enum { IMPORT_TIMEOUT_SEC = 20 };
-        KEVENT* abort_events[] { &ctx.abort_event, &get_vhci_ctx(ctx.vhci)->removing_event };
+        KEVENT* abort_events[] { &ext.abort_event, &vhci.removing_event };
         const io_abort abort {
                 .events = abort_events,
                 .events_cnt = ARRAYSIZE(abort_events),
@@ -432,42 +480,42 @@ PAGED auto connected(
         };
 
         st = import_remote_device(ext, abort);
-        set_pending_attach_abort_event(ctx.vhci, ext, nullptr);
 
-        auto unmark_st = WdfRequestUnmarkCancelable(request);
-        if (unmark_st == STATUS_CANCELLED) {
-                NT_VERIFY(KeWaitForSingleObject(&ctx.abort_event, Executive, KernelMode, false, nullptr) == STATUS_SUCCESS);
+        if (unmark_request_cancelable(request, ctx)) {
                 st = STATUS_CANCELLED;
-        } else {
-                NT_ASSERT(NT_SUCCESS(unmark_st));
-                WdfObjectDereference(wi);
-                if (NT_SUCCESS(st) && (get_flag(get_vhci_ctx(ctx.vhci)->removing) || get_flag(ext.session_aborted))) {
-                        st = STATUS_CANCELLED;
-                }
+        } else if (NT_SUCCESS(st) && (get_flag(vhci.removing) || get_flag(ext.aborted))) {
+                st = STATUS_CANCELLED;
         }
 
         if (!NT_SUCCESS(st)) {
                 return st;
         }
 
-        waitlock ude_lck(get_vhci_ctx(ctx.vhci)->ude_lock);
-        unregister_pending_attach(ctx.vhci, ext);
+        waitlock ude_lck(vhci.ude_lock);
 
-        if (get_flag(get_vhci_ctx(ctx.vhci)->removing) ||
+        if (get_flag(vhci.removing) ||
             WdfRequestIsCanceled(request) ||
-            get_flag(ext.session_aborted)) {
+            get_flag(ext.aborted)) {
+                vhci::unregister_pending_attach(ctx.vhci, ext);
                 TraceDbg("req %04x, canceled before device create", ptr04x(request));
                 return STATUS_CANCELLED;
         }
 
         if (ext.attr.config.iso.mode != vhci::isolation::none && !is_filter_attached(ctx.vhci)) {
+                vhci::unregister_pending_attach(ctx.vhci, ext);
                 Trace(TRACE_LEVEL_ERROR, "usbip2_filter is not attached to root hub; refusing isolated plug-in");
                 return STATUS_DEVICE_NOT_READY;
+        }
+
+        if (vhci::has_device(ctx.vhci, ext.attr)) {
+                vhci::unregister_pending_attach(ctx.vhci, ext);
+                return as_ntstatus(USBIP_ERROR_ST_DEV_BUSY);
         }
 
         UDECXUSBDEVICE dev{};
         st = device::create(dev, ctx.vhci, ctx.ctx_ext);
         if (!NT_SUCCESS(st)) {
+                vhci::unregister_pending_attach(ctx.vhci, ext);
                 return st;
         }
         ObjectRef dev_ref(dev);
@@ -475,7 +523,8 @@ PAGED auto connected(
 
         st = plugin(dev, out->port);
         if (!NT_SUCCESS(st)) {
-                auto abortive = get_flag(get_vhci_ctx(ctx.vhci)->removing);
+                vhci::unregister_pending_attach(ctx.vhci, ext);
+                auto abortive = get_flag(vhci.removing);
                 device::detach(dev, true, false, abortive);
                 return st;
         }
@@ -487,18 +536,16 @@ PAGED auto connected(
 }
 
 /*
+ * Uses a self-allocated 1-stack IRP (IoAllocateIrp(1, false)), so CurrentLocation
+ * is StackCount + 1 here; do not call IoMarkIrpPending.
  * @see Using IRPs with Winsock Kernel Functions
  */
 _Function_class_(IO_COMPLETION_ROUTINE)
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS irp_complete(
-        _In_ DEVICE_OBJECT*, _In_ IRP *irp, _In_reads_(_Inexpressible_("varies")) void *context)
+        _In_ DEVICE_OBJECT*, _In_ IRP*, _In_reads_(_Inexpressible_("varies")) void *context)
 {
-        if (irp->PendingReturned) {
-                IoMarkIrpPending(irp); // must be called
-        }
-
         WdfWorkItemEnqueue(static_cast<WDFWORKITEM>(context));
         return StopCompletion;
 }
@@ -569,7 +616,6 @@ PAGED NTSTATUS create_workitem(_Out_ WDFWORKITEM &wi, _In_ WDFOBJECT parent);
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED auto connect(
-        _In_ WDFREQUEST request,
         _Inout_ workitem_ctx &ctx,
         _Inout_ device_ctx_ext &ext, _In_ const ADDRINFOEXW &ai)
 {
@@ -591,6 +637,11 @@ PAGED auto connect(
                 return STATUS_NOT_SUPPORTED;
         }
 
+        irp_ptr irp(1, false);
+        if (!irp) {
+                return STATUS_INSUFFICIENT_RESOURCES;
+        }
+
         auto st = create_socket(ext.sock, ai, &ext);
         if (!NT_SUCCESS(st)) {
                 return st;
@@ -600,6 +651,19 @@ PAGED auto connect(
         st = create_workitem(wi, ctx.vhci); // see comments
         if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "WdfWorkItemCreate %!STATUS!", st);
+                NT_VERIFY(NT_SUCCESS(close(ext.sock)));
+                free(ext.sock);
+                return st;
+        }
+        object_delete wi_del(wi);
+
+        auto raw_irp = irp.get();
+        IoSetCompletionRoutine(raw_irp, irp_complete, wi, true, true, true);
+
+        st = vhci::arm_wsk_irp(ctx.vhci, ext, irp);
+        if (!NT_SUCCESS(st)) {
+                NT_VERIFY(NT_SUCCESS(close(ext.sock)));
+                free(ext.sock);
                 return st;
         }
 
@@ -608,37 +672,42 @@ PAGED auto connect(
 
         set_args(next.args, __func__, &ai);
 
-        auto irp = WdfRequestWdmGetIrp(request);
-        IoSetCompletionRoutine(irp, irp_complete, wi, true, true, true);
-
-        st = connect(ext.sock, ai.ai_addr, irp); // completion handler will be called anyway
+        bool submitted{};
+        st = connect(ext.sock, ai.ai_addr, raw_irp, &submitted);
         TraceDbg("%!STATUS!", st);
 
+        if (!submitted) {
+                vhci::consume_wsk_irp(next.vhci, ext);
+                ctx.take(next);
+                NT_VERIFY(NT_SUCCESS(close(ext.sock)));
+                free(ext.sock);
+                return st;
+        }
+
+        wi_del.release();
         return STATUS_PENDING;
 }
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED auto on_connect(
-        _In_ WDFWORKITEM wi,
         _In_ WDFREQUEST request,
         _Inout_ workitem_ctx &ctx,
         _Inout_ device_ctx_ext &ext,
-        _In_ const ADDRINFOEXW &ai)
+        _In_ const ADDRINFOEXW &ai,
+        _In_ NTSTATUS st)
 {
         PAGED_CODE();
 
-        auto st = WdfRequestGetStatus(request);
-
         if (NT_SUCCESS(st)) {
-                st = connected(wi, request, ctx, ext);
+                st = connected(request, ctx, ext);
                 NT_ASSERT(st != STATUS_PENDING);
         } else {
                 NT_VERIFY(NT_SUCCESS(close(ext.sock)));
                 free(ext.sock);
 
-                if (st != STATUS_CANCELLED && ai.ai_next) {
-                        st = connect(request, ctx, ext, *ai.ai_next);
+                if (st != STATUS_CANCELLED && !get_flag(ext.aborted) && ai.ai_next) {
+                        st = connect(ctx, ext, *ai.ai_next);
                 }
         }
 
@@ -688,20 +757,20 @@ PAGED void NTAPI complete(_In_ WDFWORKITEM wi)
         ObjectRef ext_ref(ctx.ctx_ext); // on_connect/connected can WdfObjectDelete it
 
         auto request = ctx.request;
-        auto st = WdfRequestGetStatus(request);
+        auto st = vhci::consume_wsk_irp(ctx.vhci, ext);
         TraceDbg("%s %!STATUS!", ctx.args.function, st);
 
-        if (get_flag(vhci.removing)) {
+        if (get_flag(vhci.removing) || get_flag(ext.aborted)) {
                 st = STATUS_CANCELLED;
-                TraceDbg("req %04x, set %!STATUS!, vhci is being removing", ptr04x(request), st);
+                TraceDbg("req %04x, set %!STATUS!, attach aborted", ptr04x(request), st);
         } else if (auto ai = ctx.args.ai) {
-                st = on_connect(wi, request, ctx, ext, *ai);
+                st = on_connect(request, ctx, ext, *ai, st);
         } else if (NT_SUCCESS(st)) { // on_addrinfo
                 if (!ctx.addrinfo) {
                         Trace(TRACE_LEVEL_ERROR, "addrinfo is NULL");
                         st = STATUS_UNSUCCESSFUL;
                 } else {
-                        st = connect(request, ctx, ext, *ctx.addrinfo);
+                        st = connect(ctx, ext, *ctx.addrinfo);
                 }
         }
 
@@ -715,11 +784,12 @@ PAGED void NTAPI complete(_In_ WDFWORKITEM wi)
 
         auto vhci_dev = ctx.vhci;
         auto one_attempt = ctx.one_attempt;
+        auto canceled = unmark_request_cancelable(request, ctx);
 
-        unregister_pending_attach(vhci_dev, ext);
+        vhci::unregister_pending_attach(vhci_dev, ext);
         del.reset(); // run workitem_cleanup (close_socket, free addrinfo) before retry or completion
 
-        if (!NT_SUCCESS(st) && (WdfRequestIsCanceled(request) || get_flag(ext.session_aborted))) {
+        if (!NT_SUCCESS(st) && (canceled || WdfRequestIsCanceled(request) || get_flag(ext.aborted))) {
                 st = STATUS_CANCELLED;
         }
 
@@ -754,7 +824,7 @@ PAGED void workitem_cleanup(_In_ WDFOBJECT object)
                 auto &ext = get_device_ctx_ext(mem); // or ctx.ext()
                 auto abortive = get_flag(get_vhci_ctx(ctx.vhci)->removing);
 
-                unregister_pending_attach(ctx.vhci, ext);
+                vhci::unregister_pending_attach(ctx.vhci, ext);
                 close_socket(ext.sock, abortive);
                 if (ctx.connecting_emitted) {
                         device_state_changed(ctx.vhci, ext.attr, 0, vhci::state::disconnected);
@@ -787,7 +857,7 @@ PAGED NTSTATUS create_workitem(_Out_ WDFWORKITEM &wi, _In_ WDFOBJECT parent)
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED auto getaddrinfo(
-        _In_ WDFREQUEST request, _In_ WDFWORKITEM wi, _Inout_ workitem_ctx &ctx, _Inout_ device_ctx_ext &ext)
+        _In_ WDFWORKITEM wi, _Inout_ workitem_ctx &ctx, _Inout_ device_ctx_ext &ext)
 {
         PAGED_CODE();
 
@@ -798,19 +868,29 @@ PAGED auto getaddrinfo(
                 .ai_protocol = IPPROTO_TCP
         };
 
-        set_args(ctx.args, __func__);
+        irp_ptr irp(1, false);
+        if (!irp) {
+                return STATUS_INSUFFICIENT_RESOURCES;
+        }
 
-        auto irp = WdfRequestWdmGetIrp(request);
-        IoSetCompletionRoutine(irp, irp_complete, wi, true, true, true);
+        auto raw_irp = irp.get();
+        IoSetCompletionRoutine(raw_irp, irp_complete, wi, true, true, true);
+
+        auto st = vhci::arm_wsk_irp(ctx.vhci, ext, irp);
+        if (!NT_SUCCESS(st)) {
+                return st;
+        }
+
+        set_args(ctx.args, __func__);
 
         bool submitted{};
         NT_ASSERT(!ctx.addrinfo);
 
-        auto st = wsk::getaddrinfo(ctx.addrinfo, &ext.attr.node_name, &ext.attr.service_name, &hints, irp, &submitted);
+        st = wsk::getaddrinfo(ctx.addrinfo, &ext.attr.node_name, &ext.attr.service_name, &hints, raw_irp, &submitted);
         TraceDbg("%!STATUS!", st);
 
         if (!submitted) {
-                IoSetCompletionRoutine(irp, nullptr, nullptr, false, false, false);
+                vhci::consume_wsk_irp(ctx.vhci, ext);
                 NT_ASSERT(st != STATUS_PENDING);
                 return st;
         }
@@ -819,38 +899,9 @@ PAGED auto getaddrinfo(
 }
 
 /*
- * Enforces the per-user port quota for non-admin callers.
- */
-_IRQL_requires_same_
-_IRQL_requires_(PASSIVE_LEVEL)
-PAGED auto check_user_port_quota(_In_ WDFDEVICE vhci, _In_ const device_attributes &attr)
-{
-        PAGED_CODE();
-        auto &caller = attr.caller;
-
-        if (caller.is_admin) {
-                return STATUS_SUCCESS;
-        }
-
-        if (!libdrv::is_valid(caller.user_sid)) {
-                Trace(TRACE_LEVEL_ERROR, "non-admin attach missing caller SID");
-                return STATUS_ACCESS_DENIED;
-        }
-
-        auto max_ports = get_vhci_ctx(vhci)->max_user_ports;
-
-        if (vhci::count_user_devices(vhci, caller.user_sid) >= max_ports) {
-                Trace(TRACE_LEVEL_WARNING, "user port quota (%d) exceeded", max_ports);
-                return STATUS_QUOTA_EXCEEDED;
-        }
-
-        return STATUS_SUCCESS;
-}
-
-/*
  * Unprivileged callers can specify arbitrary host/service targets (World RW in vhci.cpp),
  * initiating outbound TCP connections in SYSTEM context. Non-admin callers are bounded by
- * per-user port quotas (check_user_port_quota) and device/volume isolation.
+ * per-user port/pending-attach quotas (vhci::register_pending_attach) and device/volume isolation.
  */
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -864,6 +915,9 @@ PAGED auto plugin_hardware(
         NT_ASSERT(is_valid(cfg.iso.mode));
 
         auto vhci = get_vhci(request);
+        if (get_flag(get_vhci_ctx(vhci)->removing)) {
+                return STATUS_CANCELLED;
+        }
 
         WDFWORKITEM wi{};
         auto st = create_workitem(wi, vhci);
@@ -905,19 +959,29 @@ PAGED auto plugin_hardware(
                 return STATUS_DEVICE_NOT_READY;
         }
 
-        st = check_user_port_quota(vhci, ext.attr);
+        if (vhci::has_device(vhci, ext.attr)) {
+                return as_ntstatus(USBIP_ERROR_ST_DEV_BUSY);
+        }
+
+        st = vhci::register_pending_attach(vhci, ext);
         if (!NT_SUCCESS(st)) {
                 return st;
         }
 
-        register_pending_attach(vhci, ext);
+        st = mark_request_cancelable(request, ctx);
+        if (!NT_SUCCESS(st)) {
+                vhci::unregister_pending_attach(vhci, ext);
+                return st;
+        }
 
         ctx.connecting_emitted = true;
         device_state_changed(vhci, ext.attr, 0, vhci::state::connecting);
 
-        st = getaddrinfo(request, wi, ctx, ext); // completion handler will be called if STATUS_PENDING
+        st = getaddrinfo(wi, ctx, ext); // completion handler will be called if STATUS_PENDING
         if (st == STATUS_PENDING) {
                 wi_ptr.release();
+        } else if (unmark_request_cancelable(request, ctx)) {
+                st = STATUS_CANCELLED;
         }
         return st;
 }
@@ -1002,8 +1066,7 @@ PAGED auto get_location_hash(_In_ const vhci::imported_device_location &loc, _Ou
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED NTSTATUS stop_attach_attempts(
-        _In_ WDFREQUEST request, _In_ size_t /*output_len*/, _In_ size_t /*input_len*/)
+PAGED NTSTATUS stop_attach_attempts(_In_ WDFREQUEST request)
 {
         PAGED_CODE();
 
@@ -1201,26 +1264,7 @@ PAGED NTSTATUS plugout_hardware(_In_ WDFREQUEST request, _In_ bool reattach)
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED NTSTATUS plugout_hardware_ioctl(
-        _In_ WDFREQUEST request, _In_ size_t /*output_len*/, _In_ size_t /*input_len*/)
-{
-        PAGED_CODE();
-        return plugout_hardware(request, false);
-}
-
-_IRQL_requires_same_
-_IRQL_requires_(PASSIVE_LEVEL)
-PAGED NTSTATUS plugout_hardware_and_reattach_ioctl(
-        _In_ WDFREQUEST request, _In_ size_t /*output_len*/, _In_ size_t /*input_len*/)
-{
-        PAGED_CODE();
-        return plugout_hardware(request, true);
-}
-
-_IRQL_requires_same_
-_IRQL_requires_(PASSIVE_LEVEL)
-PAGED NTSTATUS get_imported_devices(
-        _In_ WDFREQUEST request, _In_ size_t /*output_len*/, _In_ size_t /*input_len*/)
+PAGED NTSTATUS get_imported_devices(_In_ WDFREQUEST request)
 {
         PAGED_CODE();
         WdfRequestSetInformation(request, 0);
@@ -1306,8 +1350,7 @@ PAGED NTSTATUS get_imported_devices(
  */
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED auto set_persistent(
-        _In_ WDFREQUEST request, _In_ size_t /*output_len*/, _In_ size_t /*input_len*/)
+PAGED auto set_persistent(_In_ WDFREQUEST request)
 {
         PAGED_CODE();
 
@@ -1425,8 +1468,7 @@ PAGED NTSTATUS get_persistent_filtered(
  */
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED auto get_persistent(
-        _In_ WDFREQUEST request, _In_ size_t /*output_len*/, _In_ size_t /*input_len*/)
+PAGED auto get_persistent(_In_ WDFREQUEST request)
 {
         PAGED_CODE();
         WdfRequestSetInformation(request, 0);
@@ -1507,8 +1549,7 @@ PAGED NTSTATUS check_isolate_port_volume(
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED NTSTATUS isolate_port_volume(
-        _In_ WDFREQUEST request, _In_ size_t /*output_len*/, _In_ size_t /*input_len*/)
+PAGED NTSTATUS isolate_port_volume(_In_ WDFREQUEST request)
 {
         PAGED_CODE();
         WdfRequestSetInformation(request, 0);
@@ -1725,6 +1766,27 @@ PAGED void device_control(
         case vhci::ioctl::PLUGIN_HARDWARE_ONCE:
                 st = plugin_hardware(request, true);
                 break;
+        case vhci::ioctl::PLUGOUT_HARDWARE:
+                st = plugout_hardware(request, false);
+                break;
+        case vhci::ioctl::PLUGOUT_HARDWARE_AND_REATTACH:
+                st = plugout_hardware(request, true);
+                break;
+        case vhci::ioctl::GET_IMPORTED_DEVICES:
+                st = get_imported_devices(request);
+                break;
+        case vhci::ioctl::SET_PERSISTENT:
+                st = set_persistent(request);
+                break;
+        case vhci::ioctl::GET_PERSISTENT:
+                st = get_persistent(request);
+                break;
+        case vhci::ioctl::STOP_ATTACH_ATTEMPTS:
+                st = stop_attach_attempts(request);
+                break;
+        case vhci::ioctl::ISOLATE_PORT_VOLUME:
+                st = isolate_port_volume(request);
+                break;
         default:
                 st = handle_controller_ioctl(WdfIoQueueGetDevice(queue), request, ioctl);
                 break;
@@ -1733,78 +1795,6 @@ PAGED void device_control(
         if (st != STATUS_PENDING) {
                 TraceDbg("%!STATUS!, Information %Ix", st, WdfRequestGetInformation(request));
                 WdfRequestComplete(request, st);
-        }
-}
-
-/*
- * There is an internal lock on the registry, but that’s just to ensure that registry operations are atomic;
- * that is, that if one thread writes a value to the registry and another thread reads that same value
- * from the registry, then the value that comes back is either the value before the write took place
- * or the value after the write took place, but not some sort of mixture of the two.
- *
- * @see Raymond Chen, The inability to lock someone out of the registry is a feature, not a bug
- */
-_IRQL_requires_same_
-_IRQL_requires_(PASSIVE_LEVEL)
-PAGED decltype(get_persistent) *get_parallel_handler(_In_ ULONG IoControlCode)
-{
-        PAGED_CODE();
-
-        switch (IoControlCode) {
-        case vhci::ioctl::GET_IMPORTED_DEVICES:
-                return get_imported_devices;
-        case vhci::ioctl::SET_PERSISTENT:
-                return set_persistent;
-        case vhci::ioctl::GET_PERSISTENT:
-                return get_persistent;
-        case vhci::ioctl::STOP_ATTACH_ATTEMPTS:
-                return stop_attach_attempts;
-        case vhci::ioctl::PLUGOUT_HARDWARE:
-                return plugout_hardware_ioctl;
-        case vhci::ioctl::PLUGOUT_HARDWARE_AND_REATTACH:
-                return plugout_hardware_and_reattach_ioctl;
-        case vhci::ioctl::ISOLATE_PORT_VOLUME:
-                return isolate_port_volume;
-        default:
-                return nullptr;
-        }
-}
-
-_Function_class_(EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL)
-_IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
-PAGED void device_control_parallel(
-        _In_ WDFQUEUE Queue,
-        _In_ WDFREQUEST Request,
-        _In_ size_t OutputBufferLength,
-        _In_ size_t InputBufferLength,
-        _In_ ULONG IoControlCode)
-{
-        PAGED_CODE();
-
-        NTSTATUS st;
-
-        if (auto handler = get_parallel_handler(IoControlCode)) {
-                TraceDbg("req %04x, %s(%#08lX), OutputBufferLength %Iu, InputBufferLength %Iu",
-                          ptr04x(Request), device_control_name(IoControlCode), IoControlCode,
-                          OutputBufferLength, InputBufferLength);
-
-                st = handler(Request, OutputBufferLength, InputBufferLength);
-        } else {
-                auto vhci = WdfIoQueueGetDevice(Queue);
-                auto def_queue = WdfDeviceGetDefaultQueue(vhci);
-
-                st = WdfRequestForwardToIoQueue(Request, def_queue); // -> device_control
-                if (!NT_SUCCESS(st)) [[unlikely]] {
-                        Trace(TRACE_LEVEL_ERROR, "WdfRequestForwardToIoQueue %!STATUS!", st);
-                } else {
-                        st = STATUS_PENDING;
-                }
-        }
-
-        if (st != STATUS_PENDING) {
-                TraceDbg("%!STATUS!, Information %Ix", st, WdfRequestGetInformation(Request));
-                WdfRequestComplete(Request, st);
         }
 }
 
@@ -1881,11 +1871,10 @@ PAGED void device_read(_In_ WDFQUEUE queue, _In_ WDFREQUEST request, _In_ size_t
 /*
  * Runs on a parallel DISPATCH_LEVEL queue because INTERNAL_FILTER_USB_REQUEST
  * stays pending across async WSK I/O (SET_CONFIGURATION / SET_INTERFACE /
- * CLEAR_ENDPOINT_STALL) and may arrive at DISPATCH_LEVEL. Handling it on the
- * sequential default queue would deadlock with PLUGOUT_HARDWARE/PnP and block
- * concurrent devices; PASSIVE_LEVEL internal IOCTLs are forwarded to the
- * passive parallel IOCTL queue so slow PLUGIN_HARDWARE connects on the default
- * queue cannot stall PnP (INTERNAL_GET_PORT_ISOLATION).
+ * CLEAR_ENDPOINT_STALL) and may arrive at DISPATCH_LEVEL. Handling it on a
+ * passive queue would risk deadlocking with PLUGOUT_HARDWARE/PnP; PASSIVE_LEVEL
+ * internal IOCTLs (INTERNAL_GET_PORT_ISOLATION) are forwarded to the passive
+ * parallel default queue.
  */
 _Function_class_(EVT_WDF_IO_QUEUE_IO_INTERNAL_DEVICE_CONTROL)
 _IRQL_requires_same_
@@ -1904,7 +1893,7 @@ void internal_device_control_parallel(
 
                 st = filter::handle_usb_request(vhci, request);
         } else {
-                auto passive_queue = get_vhci_ctx(vhci)->ioctl_parallel;
+                auto passive_queue = WdfDeviceGetDefaultQueue(vhci);
 
                 st = WdfRequestForwardToIoQueue(request, passive_queue); // -> internal_device_control
                 if (!NT_SUCCESS(st)) [[unlikely]] {
@@ -2005,8 +1994,9 @@ PAGED NTSTATUS usbip::vhci::create_queues(_In_ WDFDEVICE vhci)
         PAGED_CODE();
 
         WDF_IO_QUEUE_CONFIG cfg;
-        WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&cfg, WdfIoQueueDispatchSequential); // WdfDeviceGetDefaultQueue
+        WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&cfg, WdfIoQueueDispatchParallel); // WdfDeviceGetDefaultQueue
         cfg.EvtIoDeviceControl = device_control;
+        cfg.EvtIoInternalDeviceControl = internal_device_control;
 
         auto st = create_queue(vhci, cfg, WdfExecutionLevelPassive);
         if (!NT_SUCCESS(st)) {
@@ -2017,16 +2007,6 @@ PAGED NTSTATUS usbip::vhci::create_queues(_In_ WDFDEVICE vhci)
         cfg.EvtIoRead = device_read;
 
         st = create_dispatch_queue(vhci, cfg, WdfExecutionLevelPassive, WdfRequestTypeRead);
-        if (!NT_SUCCESS(st)) {
-                return st;
-        }
-
-        WDF_IO_QUEUE_CONFIG_INIT(&cfg, WdfIoQueueDispatchParallel);
-        cfg.EvtIoDeviceControl = device_control_parallel;
-        cfg.EvtIoInternalDeviceControl = internal_device_control;
-
-        st = create_dispatch_queue(vhci, cfg, WdfExecutionLevelPassive, WdfRequestTypeDeviceControl,
-                                   &get_vhci_ctx(vhci)->ioctl_parallel);
         if (!NT_SUCCESS(st)) {
                 return st;
         }

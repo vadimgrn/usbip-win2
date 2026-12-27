@@ -52,10 +52,12 @@ struct vhci_ctx
 
         LIST_ENTRY fileobjects; // @see fileobject_ctx::entry
         WDFQUEUE reads; // IRP_MJ_READ
-        WDFQUEUE ioctl_parallel; // PASSIVE_LEVEL parallel IOCTL queue
         int events_subscribers; // SUM(fileobject_ctx::process_events)
         WDFWAITLOCK events_lock;
         WDFWAITLOCK ude_lock; // serializes device create/plug-in against plugout_hardware
+
+        LIST_ENTRY pending_attaches; // device_ctx_ext::attach_entry, protected by devices_lock
+        int pending_attaches_cnt; // protected by devices_lock
 
         WDFIOTARGET target_self;
         WDFDEVICE shutdown_device; // handles WdfDeviceShutdown
@@ -122,13 +124,18 @@ struct device_attributes
  */
 struct device_ctx_ext
 {
+        WDFMEMORY self;
         device_ctx *ctx;
         wsk::SOCKET *sock;
         device_attributes attr;
 
-        LIST_ENTRY attach_entry; // in-flight isolation::session attach list
-        KEVENT *abort_event; // optional OP_REP_IMPORT abort event, protected by session lock
-        LONG session_aborted; // set on session logoff/termination, use set_flag/get_flag
+        LIST_ENTRY attach_entry; // vhci_ctx::pending_attaches, protected by vhci_ctx::devices_lock
+        IRP *wsk_irp; // active async WskGetAddressInfo/WskConnect IRP, protected by vhci_ctx::devices_lock
+        ULONG wsk_irp_refs; // 1 (owner) + active IoCancelIrp callers, protected by vhci_ctx::devices_lock
+        bool irp_canceled; // protected by vhci_ctx::devices_lock
+        KEVENT abort_event; // signaled on attach abort/cancel
+        KEVENT cancel_done; // signaled once EvtRequestCancel finishes accessing WDFREQUEST
+        LONG aborted; // set on cancel, session logoff, or driver removal; use set_flag/get_flag
 };
 
 /*

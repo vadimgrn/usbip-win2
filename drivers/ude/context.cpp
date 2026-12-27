@@ -70,7 +70,8 @@ void destroy_device_ctx_ext(_In_ WDFOBJECT object)
                                         &ext.attr.node_name, &ext.attr.service_name, &ext.attr.busid);
 
         NT_ASSERT(IsListEmpty(&ext.attach_entry));
-        NT_ASSERT(!ext.abort_event);
+        NT_ASSERT(!ext.wsk_irp);
+        NT_ASSERT(!ext.wsk_irp_refs);
 
         free(ext.sock);
         free(ext.attr);
@@ -95,7 +96,10 @@ PAGED auto alloc_device_ctx_ext(_Out_ WDFMEMORY &result, _In_ WDFOBJECT parent)
                 result = WDF_NO_HANDLE;
         } else {
                 *ext = {};
+                ext->self = result;
                 InitializeListHead(&ext->attach_entry);
+                KeInitializeEvent(&ext->abort_event, NotificationEvent, false);
+                KeInitializeEvent(&ext->cancel_done, NotificationEvent, false);
         }
 
         return st;
