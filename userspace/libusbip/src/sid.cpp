@@ -11,7 +11,6 @@
 
 #include <sddl.h>
 #include <format>
-#include <iterator>
 
 namespace
 {
@@ -19,16 +18,15 @@ namespace
 using namespace usbip;
 
 static_assert(se_group_logon_id == SE_GROUP_LOGON_ID);
+static_assert(sizeof(sid_blob::data) == SECURITY_MAX_SID_SIZE);
 
 /**
  * @see libdrv/security.cpp
  */
 constexpr auto check_sid_length_range(size_t bytes) noexcept
 {
-        static_assert(sizeof(sid_blob::data) == SECURITY_MAX_SID_SIZE);
-
-        return  bytes >= offsetof(SID, SubAuthority) &&
-                bytes <= sizeof(sid_blob::data);
+        return bytes >= offsetof(SID, SubAuthority) &&
+               bytes <= SECURITY_MAX_SID_SIZE;
 }
 
 /**
@@ -38,9 +36,9 @@ auto is_valid(_In_ const sid_blob &sid) noexcept
 {
         auto psid = const_cast<UCHAR*>(sid.data);
 
-        return  check_sid_length_range(sid.length) &&
-                IsValidSid(psid) &&
-                sid.length == GetLengthSid(psid);
+        return check_sid_length_range(sid.length) &&
+               IsValidSid(psid) &&
+               sid.length == GetLengthSid(psid);
 }
 
 std::expected<std::string, DWORD> sid_to_string(_In_ PSID sid)
@@ -158,6 +156,7 @@ std::expected<std::string, DWORD> lookup_account_sid(_In_ PSID sid, _In_ std::op
         }
 
         std::wstring_view usr(name.get(), name_cch);
+
         if (domain_cch && domain[0]) {
                 std::wstring_view dom(domain.get(), domain_cch);
                 auto s = std::format(L"{}\\{}", dom, usr);

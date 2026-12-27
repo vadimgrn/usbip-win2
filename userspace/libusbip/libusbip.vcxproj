@@ -167,10 +167,12 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="src\dllmain.cpp" />
+    <ClCompile Include="src\dos_devices.cpp" />
     <ClCompile Include="src\file_ver.cpp" />
     <ClCompile Include="src\format_message.cpp" />
     <ClCompile Include="src\output.cpp" />
     <ClCompile Include="src\persistent.cpp" />
+    <ClCompile Include="src\port_volumes.cpp" />
     <ClCompile Include="src\proto_op.cpp" />
     <ClCompile Include="src\remote.cpp" />
     <ClCompile Include="src\sid.cpp" />
@@ -191,10 +193,12 @@
     <ClInclude Include="remote.h" />
     <ClInclude Include="resource.h" />
     <ClInclude Include="src\device_speed.h" />
+    <ClInclude Include="src\dos_devices.h" />
     <ClInclude Include="src\file_ver.h" />
     <ClInclude Include="src\hkey.h" />
     <ClInclude Include="src\op_common.h" />
     <ClInclude Include="src\output.h" />
+    <ClInclude Include="src\port_volumes.h" />
     <ClInclude Include="src\sid.h" />
     <ClInclude Include="src\strconv.h" />
     <ClInclude Include="src\usb_ids.h" />

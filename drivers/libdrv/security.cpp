@@ -33,18 +33,36 @@ enum {
 static_assert(user_sid_rid_index == 4);
 static_assert(user_sid_subauthority_cnt == 5);
 
+constexpr SID_IDENTIFIER_AUTHORITY nt_authority = SECURITY_NT_AUTHORITY;
+
+/*
+ * @see libusbip/src/sid.cpp
+ */
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+constexpr auto check_sid_length_range(_In_ ULONG bytes)
+{
+        return bytes >= offsetof(SID, SubAuthority) &&
+               bytes <= SECURITY_MAX_SID_SIZE;
+}
+
+static_assert(sizeof(sid_blob::data) == SECURITY_MAX_SID_SIZE);
+
+/*
+ * RtlLengthSid requires IRQL <= APC_LEVEL
+ */
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 constexpr ULONG length_sid(_In_ const SID &s)
 {
-        return static_cast<ULONG>(offsetof(SID, SubAuthority) + s.SubAuthorityCount*sizeof(*s.SubAuthority));
+        return offsetof(SID, SubAuthority) + s.SubAuthorityCount*sizeof(*s.SubAuthority);
 }
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-auto operator==(_In_ const SID_IDENTIFIER_AUTHORITY &a, _In_ const SID_IDENTIFIER_AUTHORITY &b)
+bool operator==(_In_ const SID_IDENTIFIER_AUTHORITY &a, _In_ const SID_IDENTIFIER_AUTHORITY &b)
 {
-        return RtlCompareMemory(&a, &b, sizeof(a)) == sizeof(a);
+        return RtlEqualMemory(&a, &b, sizeof(a));
 }
 
 _IRQL_requires_same_
@@ -58,14 +76,13 @@ auto is_nt_authority_single_rid(_In_ const sid_blob &sid, _Out_ ULONG &rid)
         }
 
         const auto &s = *reinterpret_cast<const SID*>(sid.data);
-        constexpr SID_IDENTIFIER_AUTHORITY nt_auth = SECURITY_NT_AUTHORITY;
 
-        if (!(s.SubAuthorityCount == 1 && s.IdentifierAuthority == nt_auth)) {
-                return false;
+        if (s.SubAuthorityCount == 1 && s.IdentifierAuthority == nt_authority) {
+                rid = *s.SubAuthority;
+                return true;
         }
 
-        rid = s.SubAuthority[0];
-        return true;
+        return false;
 }
 
 /*
@@ -107,31 +124,17 @@ auto is_user_sid(_In_ const SID &s)
                 return false;
         }
 
-        if (constexpr SID_IDENTIFIER_AUTHORITY nt_auth = SECURITY_NT_AUTHORITY;
-            s.IdentifierAuthority == nt_auth) {
-                return s.SubAuthority[0] == SECURITY_NT_NON_UNIQUE &&
+        if (s.IdentifierAuthority == nt_authority) {
+                return *s.SubAuthority == SECURITY_NT_NON_UNIQUE &&
                        is_user_rid(s.SubAuthority[user_sid_rid_index]);
         }
 
-        if (constexpr SID_IDENTIFIER_AUTHORITY azure_auth {0, 0, 0, 0, 0, 12};
+        if (constexpr SID_IDENTIFIER_AUTHORITY azure_auth{0, 0, 0, 0, 0, 12};
             s.IdentifierAuthority == azure_auth) {
-                return s.SubAuthority[0] == security_azure_ad_base_rid;
+                return *s.SubAuthority == security_azure_ad_base_rid;
         }
 
         return false;
-}
-
-/*
- * @see libusbip/src/sid.cpp
- */
-_IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
-constexpr auto check_sid_length_range(_In_ ULONG bytes)
-{
-        static_assert(sizeof(sid_blob::data) == SECURITY_MAX_SID_SIZE);
-
-        return  bytes >= offsetof(SID, SubAuthority) &&
-                bytes <= sizeof(sid_blob::data);
 }
 
 _IRQL_requires_same_
@@ -380,6 +383,24 @@ PAGED auto set_dacl(_In_ HANDLE h, _In_ ACL *acl)
         return ZwSetSecurityObject(h, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, &sd);
 }
 
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED auto set_object_dacl(_In_ DEVICE_OBJECT *devobj, _In_ ACL *acl)
+{
+        PAGED_CODE();
+
+        HANDLE h;
+        auto st = ObOpenObjectByPointer(devobj, OBJ_KERNEL_HANDLE, nullptr,
+                                        READ_CONTROL | WRITE_DAC, nullptr, KernelMode, &h);
+
+        if (!NT_SUCCESS(st)) {
+                return st;
+        }
+
+        libdrv::zw_handle del(h);
+        return set_dacl(h, acl);
+}
+
 /*
  * RtlCopySid and RtlLengthSid do not validate SID structure:
  * Revision == SID_REVISION, SubAuthorityCount <= SID_MAX_SUB_AUTHORITIES.
@@ -485,7 +506,7 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 bool libdrv::is_valid(_In_ const sid_blob &sid)
 {
         static_assert(alignof(sid_blob) >= alignof(SID));
-        static_assert(offsetof(sid_blob, data) % alignof(SID) == 0);
+        static_assert(!(offsetof(sid_blob, data) % alignof(SID)));
 
         if (!check_sid_length_range(sid.length)) {
                 return false;
@@ -493,9 +514,9 @@ bool libdrv::is_valid(_In_ const sid_blob &sid)
 
         const auto &s = *reinterpret_cast<const SID*>(sid.data);
 
-        return  s.Revision == SID_REVISION &&
-                s.SubAuthorityCount <= SID_MAX_SUB_AUTHORITIES &&
-                sid.length == length_sid(s);
+        return s.Revision == SID_REVISION &&
+               s.SubAuthorityCount <= SID_MAX_SUB_AUTHORITIES &&
+               sid.length == length_sid(s);
 }
 
 _IRQL_requires_same_
@@ -570,11 +591,14 @@ PAGED bool libdrv::is_admin_request(_In_ IRP *irp)
         return token && SeTokenIsAdmin(token.get());
 }
 
+/*
+ * RtlEqualSid is paged (<= APC_LEVEL, calls RtlLengthSid)
+ * @see ReactOS sdk/lib/rtl/sid.c
+ */
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 bool usbip::operator==(_In_ const sid_blob &a, _In_ const sid_blob &b)
 {
-        // RtlEqualSid is paged (<= APC_LEVEL, calls RtlLengthSid; see ReactOS sdk/lib/rtl/sid.c).
         return a.length == b.length &&
                libdrv::is_valid(a) &&
                libdrv::is_valid(b) &&
@@ -584,22 +608,6 @@ bool usbip::operator==(_In_ const sid_blob &a, _In_ const sid_blob &b)
 /*
  * The Terminal Server session that issued the request, or session::invalid if it cannot be
  * determined (e.g. a kernel-mode request), which denies ownership by design.
- *
- * ReactOS sources:
- * NTSTATUS NTAPI IoGetRequestorSessionId(IN PIRP Irp, OUT PULONG pSessionId)
- * {
- *         PEPROCESS Process;
- *
- *         if (Irp->Tail.Overlay.Thread)
- *         {
- *                 Process = Irp->Tail.Overlay.Thread->ThreadsProcess;
- *                 *pSessionId = MmGetSessionId(Process);
- *                 return STATUS_SUCCESS;
- *         }
- *
- *         *pSessionId = (ULONG)-1;
- *         return STATUS_UNSUCCESSFUL;
- * }
  */
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -609,14 +617,18 @@ PAGED ULONG libdrv::get_requestor_session_id(_In_ IRP *irp)
         NT_ASSERT(irp);
 
         if (auto thread = irp->Tail.Overlay.Thread) {
+
                 BOOLEAN copy_on_open;
                 BOOLEAN effective_only;
                 SECURITY_IMPERSONATION_LEVEL level;
+
                 if (auto token = PsReferenceImpersonationToken(thread, &copy_on_open, &effective_only, &level)) {
+
                         token_handle h(token);
                         if (level < SecurityImpersonation) {
                                 return session::invalid;
                         }
+
                         ULONG id;
                         auto st = SeQuerySessionIdToken(h.get(), &id);
                         return NT_SUCCESS(st) ? id : session::invalid;
@@ -722,16 +734,7 @@ PAGED NTSTATUS libdrv::set_volume_dacl(
                 return st;
         }
 
-        HANDLE h;
-        st = ObOpenObjectByPointer(devobj, OBJ_KERNEL_HANDLE, nullptr,
-                                   READ_CONTROL | WRITE_DAC, nullptr, KernelMode, &h);
-
-        if (!NT_SUCCESS(st)) {
-                return st;
-        }
-
-        libdrv::zw_handle del(h);
-        return set_dacl(h, acl);
+        return set_object_dacl(devobj, acl);
 }
 
 /*
@@ -766,16 +769,7 @@ PAGED NTSTATUS libdrv::set_device_dacl(_In_ DEVICE_OBJECT *devobj, _In_ const si
                 return st;
         }
 
-        HANDLE h;
-        st = ObOpenObjectByPointer(devobj, OBJ_KERNEL_HANDLE, nullptr,
-                                   READ_CONTROL | WRITE_DAC, nullptr, KernelMode, &h);
-
-        if (!NT_SUCCESS(st)) {
-                return st;
-        }
-
-        libdrv::zw_handle del(h);
-        return set_dacl(h, acl);
+        return set_object_dacl(devobj, acl);
 }
 
 _IRQL_requires_same_

@@ -121,8 +121,8 @@ enum { max_sid_size = 68 }; // SECURITY_MAX_SID_SIZE
 
 struct sid_blob
 {
-        UCHAR data[max_sid_size];
         ULONG length;
+        UCHAR data[max_sid_size];
 };
 ```
 
@@ -184,7 +184,7 @@ To prevent non-admin port exhaustion on the shared VHCI (while retaining standar
 | Upper Filter Core | `drivers/ude_filter/device.h`, `device.cpp` | Replaced `is_hub` bool with 3-tier hierarchy (`is_hub()`, `is_device()`, `is_function()`), `is_filterable_child_driver()` (`\Driver\usbccgp` + `\Driver\HidUsb`), shared `previous` tracking |
 | Upper Filter PnP & URB | `drivers/ude_filter/pnp.cpp`, `int_dev_ctrl.cpp` | Attached child/grandchild FiDOs to `usbccgp` `MI_xx` and `HidUsb` `HID\...` PDOs for isolated parents (skipping child `is_function()` attachment for `isolation::none`); restored `orig_secure_open` for `isolation::none`; denied `HidUsb` system input PDOs in `isolation::user`; cleared `DEVPKEY_Device_SessionId` on `session` device removal; stamped `DEVPKEY_Device_SessionId`; applied stack-wide `set_device_dacl`; skipped URB/query-interface interception on child function FiDOs |
 | Upper Filter Gate | `drivers/ude_filter/driver.cpp` | Fast-passed `isolation::none` in `is_access_allowed`; gated `IRP_MJ_CREATE` (`is_service_sid` + owner SID) and `USB\ROOT_HUB30` node-connection / `CYCLE_PORT` / `RESET_HUB` IOCTLs (denying foreign admins, with `query_port_isolation` fallback) |
-| Volume Isolation | `userspace/libusbip/volume_isolation.h`, `src/volume_isolation.cpp` | Added `isolate_volume_kernel` (`ISOLATE_PORT_VOLUME`) accepting kernel-removed drive letters; redirected drive letters in session (including `GUID_DEVINTERFACE_CDROM`); pruned dead session symlinks (`try_cleanup_stale_drive`); polled partitions round-robin; added non-storage fast bailout |
+| Volume Isolation | `userspace/libusbip/volume_isolation.h`, `src/dos_devices.{h,cpp}`, `src/port_volumes.{h,cpp}`, `src/volume_isolation.cpp` | Added `isolate_volume_kernel` (`ISOLATE_PORT_VOLUME`) accepting kernel-removed drive letters; redirected drive letters in session (including `GUID_DEVINTERFACE_CDROM`); pruned dead session symlinks (`try_cleanup_stale_drive`); polled partitions round-robin; added non-storage fast bailout |
 | CLI Attach & Detach | `userspace/usbip/usbip.cpp`, `attach.cpp`, `detach.cpp`, `port.cpp` | Added `-i, --isolate <none\|session\|user>` & `-u, --user`; invoked volume isolation for session and user modes (incl. `port -v`); prevented stashing `session` devices; cleaned up session drive letters on detach |
 | GUI Integration | `userspace/wusbip/wusbip.h`, `wusbip.cpp` | Keyed volume isolation by `(port, source_id)`; preserved last-known isolation mode/user across manual reattach/save; handled volume isolation and session drive-letter cleanup on attach/detach |
 | SDK Verification | `userspace/libusbip_check/main.cpp` | Verified C++17 compatibility with `isolation::user` |
