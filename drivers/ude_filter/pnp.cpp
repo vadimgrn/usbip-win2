@@ -592,9 +592,15 @@ PAGED bool is_hid_system_input_id(_In_ const UNICODE_STRING &id)
         const UNICODE_STRING exact_ids[] {
                 RTL_CONSTANT_STRING(L"HID_DEVICE_SYSTEM_KEYBOARD"),
                 RTL_CONSTANT_STRING(L"HID_DEVICE_SYSTEM_MOUSE"),
+                RTL_CONSTANT_STRING(L"HID_DEVICE_SYSTEM_CONTROL"),
+                RTL_CONSTANT_STRING(L"HID_DEVICE_SYSTEM_CONSUMER"),
+                RTL_CONSTANT_STRING(L"HID_DEVICE_UP:0001_U:0001"),
                 RTL_CONSTANT_STRING(L"HID_DEVICE_UP:0001_U:0002"),
                 RTL_CONSTANT_STRING(L"HID_DEVICE_UP:0001_U:0006"),
                 RTL_CONSTANT_STRING(L"HID_DEVICE_UP:0001_U:0007"),
+                RTL_CONSTANT_STRING(L"HID_DEVICE_UP:0001_U:000C"),
+                RTL_CONSTANT_STRING(L"HID_DEVICE_UP:0001_U:0080"),
+                RTL_CONSTANT_STRING(L"HID_DEVICE_UP:000C_U:0001"),
         };
 
         for (const auto &s: exact_ids) {
