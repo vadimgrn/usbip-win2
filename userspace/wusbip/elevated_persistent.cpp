@@ -7,6 +7,7 @@
 
 #include <libusbip/persistent.h>
 
+#include <aclapi.h>
 #include <rpc.h>
 #include <shellapi.h>
 #include <sddl.h>
@@ -433,15 +434,36 @@ DWORD write_temp_payload(_In_ const std::string &data, _Inout_ temp_file_guard &
         return ERROR_SUCCESS;
 }
 
-DWORD read_payload_file(_In_ const wchar_t *path, _Out_ std::string &data)
+DWORD read_payload_file(
+        _In_ const wchar_t *path, _Out_ std::string &data, _Out_ HLocal &owner_sd, _Out_ PSID &file_owner)
 {
         data.clear();
+        owner_sd.reset();
+        file_owner = nullptr;
 
         Handle h(CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                              OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
         if (!h) {
                 return GetLastError();
         }
+
+        if (GetFileType(h.get()) != FILE_TYPE_DISK) {
+                return ERROR_INVALID_PARAMETER;
+        }
+
+        PSECURITY_DESCRIPTOR raw_sd{};
+        PSID owner{};
+        if (auto err = GetSecurityInfo(h.get(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+                                       &owner, nullptr, nullptr, nullptr, &raw_sd);
+            err != ERROR_SUCCESS) {
+                return err;
+        }
+        owner_sd.reset(raw_sd);
+
+        if (!(owner && IsValidSid(owner))) {
+                return ERROR_INVALID_SID;
+        }
+        file_owner = owner;
 
         LARGE_INTEGER size{};
         if (!GetFileSizeEx(h.get(), &size)) {
@@ -638,7 +660,9 @@ DWORD usbip::run_set_persistent_helper(_In_ const wchar_t *payload_path)
         }
 
         std::string raw;
-        if (auto err = read_payload_file(payload_path, raw)) {
+        HLocal owner_sd;
+        PSID file_owner{};
+        if (auto err = read_payload_file(payload_path, raw, owner_sd, file_owner)) {
                 return err;
         }
 
@@ -646,6 +670,17 @@ DWORD usbip::run_set_persistent_helper(_In_ const wchar_t *payload_path)
         std::vector<device_config> desired;
         if (!parse_payload(raw, caller_sid, desired)) {
                 return ERROR_INVALID_DATA;
+        }
+
+        auto caller_psid = parse_sid(caller_sid);
+        if (!caller_psid) {
+                return ERROR_INVALID_SID;
+        }
+
+        if (!(EqualSid(file_owner, caller_psid.get()) ||
+              IsWellKnownSid(file_owner, WinBuiltinAdministratorsSid) ||
+              IsWellKnownSid(file_owner, WinLocalSystemSid))) {
+                return ERROR_ACCESS_DENIED;
         }
 
         auto vhci = vhci::open();
