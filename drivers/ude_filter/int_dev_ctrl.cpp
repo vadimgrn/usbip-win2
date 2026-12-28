@@ -82,30 +82,30 @@ NTSTATUS request_complete(
         auto orig_irp = args.orig_irp;
         NT_ASSERT(orig_irp);
 
-        {
-                irp_ptr rip(irp);
-                unique_ptr buf(irp->AssociatedIrp.SystemBuffer);
+        irp_ptr rip(irp);
+        unique_ptr buf(irp->AssociatedIrp.SystemBuffer);
 
-                auto st = irp->IoStatus.Status;
-                USBD_STATUS usbd_st = USBD_STATUS_SUCCESS;
+        auto st = irp->IoStatus.Status;
+        auto usbd_st = USBD_STATUS_SUCCESS;
 
-                if (buf && irp->IoStatus.Information >= vhci::ioctl::filter_usb_request::output_size()) {
-                        usbd_st = static_cast<USBD_STATUS>(buf.get<vhci::ioctl::filter_usb_request>()->usbd_status);
-                }
+        if (auto req = buf.get<vhci::ioctl::filter_usb_request>();
+            req && irp->IoStatus.Information >= req->output_size()) {
+                static_assert(sizeof(usbd_st) == sizeof(req->usbd_status));
+                usbd_st = static_cast<USBD_STATUS>(req->usbd_status);
+        }
 
-                auto vhci = get_hub_vhci(*fltr.parent);
+        auto vhci = get_hub_vhci(*fltr.parent);
 
-                if (!NT_SUCCESS(st) || USBD_ERROR(usbd_st)) {
-                        Trace(TRACE_LEVEL_ERROR, "dev %04x, irp %04x -> vhci %04x, %!STATUS!, USBD_STATUS_%s",
-                              ptr04x(fltr.self), ptr04x(irp), ptr04x(vhci), st, get_usbd_status(usbd_st));
+        if (!NT_SUCCESS(st) || USBD_ERROR(usbd_st)) {
+                Trace(TRACE_LEVEL_ERROR, "dev %04x, irp %04x -> vhci %04x, %!STATUS!, USBD_STATUS_%s",
+                        ptr04x(fltr.self), ptr04x(irp), ptr04x(vhci), st, get_usbd_status(usbd_st));
 
-                        fail_urb_irp(orig_irp,
-                                     !NT_SUCCESS(st) ? st : STATUS_UNSUCCESSFUL,
-                                     USBD_ERROR(usbd_st) ? usbd_st : USBD_STATUS_INTERNAL_HC_ERROR);
-                } else {
-                        TraceDbg("dev %04x, irp %04x -> vhci %04x, %!STATUS!, USBD_STATUS_%s",
-                                 ptr04x(fltr.self), ptr04x(irp), ptr04x(vhci), st, get_usbd_status(usbd_st));
-                }
+                fail_urb_irp(orig_irp,
+                                !NT_SUCCESS(st) ? st : STATUS_UNSUCCESSFUL,
+                                USBD_ERROR(usbd_st) ? usbd_st : USBD_STATUS_INTERNAL_HC_ERROR);
+        } else {
+                TraceDbg("dev %04x, irp %04x -> vhci %04x, %!STATUS!, USBD_STATUS_%s",
+                                ptr04x(fltr.self), ptr04x(irp), ptr04x(vhci), st, get_usbd_status(usbd_st));
         }
 
         CompleteRequest(orig_irp);

@@ -176,6 +176,7 @@ struct send_options
         const URB *transfer_buffer{};
         ULONG timeout_ms{};
         bool log_setup{};
+        bool ignore_stall{};
 };
 
 /*
@@ -214,6 +215,7 @@ auto send(_Inout_ wsk_context_ptr &ctx, _In_ const send_options &opt = {})
                 if (!NT_SUCCESS(st)) [[unlikely]] {
                         return st;
                 }
+                get_request_ctx(request)->ignore_stall = opt.ignore_stall;
                 device::add_request_to_sent_list(dev, request, ctx->hdr.seqnum, opt.timeout_ms);
         }
 
@@ -565,8 +567,12 @@ auto usb_submit_urb(
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 auto send_ep0_out(
-        _In_ UDECXUSBDEVICE device, _In_opt_ WDFREQUEST request, _In_ const USB_DEFAULT_PIPE_SETUP_PACKET &setup)
+        _In_ UDECXUSBDEVICE device,
+        _In_opt_ WDFREQUEST request,
+        _In_ const USB_DEFAULT_PIPE_SETUP_PACKET &setup,
+        _In_ const send_options &opt = {})
 {
+        NT_ASSERT(!opt.transfer_buffer);
         auto &dev = *get_device_ctx(device);
 
         wsk_context_ptr ctx(&dev, request);
@@ -588,7 +594,10 @@ auto send_ep0_out(
                 NT_ASSERT(is_transfer_dir_out(r));
         }
 
-        return ::send(ctx, { .log_setup = true });
+        auto send_opt = opt;
+        send_opt.log_setup = true;
+
+        return ::send(ctx, send_opt);
 }
 
 } // namespace
@@ -690,6 +699,9 @@ NTSTATUS usbip::device::clear_endpoint_stall(_In_ UDECXUSBENDPOINT endpoint, _In
 
 /*
  * Call usb_reset_device on Linux side - warn interface drivers and perform a USB port reset.
+ * ignore_stall allows graceful completion on older Linux kernels (prior to commit
+ * 8b6b386f9aa9, where stub_rx.c returned -EPIPE after calling usb_reset_device()) and
+ * non-Linux/vudc servers that do not intercept USB_PORT_FEAT_RESET.
  * @see <linux>/drivers/usb/usbip/stub_rx.c, is_reset_device_cmd, tweak_reset_device_cmd
  * @see <linux>/drivers/usb/usbip/vhci_hcd.c, vhci_hub_control
  */
@@ -699,10 +711,14 @@ NTSTATUS usbip::device::reset_port(_In_ UDECXUSBDEVICE device, _In_opt_ WDFREQUE
 {
         auto &dev = *get_device_ctx(device);
 
-        NT_ASSERT(dev.port >= 1);
-        auto port = static_cast<USHORT>(dev.port); // meaningless for a server which ignores it
+        if (get_flag(dev.unplugged)) {
+                TraceDbg("dev %04x, already unplugged", ptr04x(device));
+                return STATUS_DEVICE_NOT_CONNECTED;
+        }
 
+        auto port = static_cast<USHORT>(dev.port); // meaningless for a server which ignores it
         TraceDbg("dev %04x, port %d", ptr04x(device), port);
+
         static_assert(USB_RT_PORT == (USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_OTHER));
 
         const USB_DEFAULT_PIPE_SETUP_PACKET r {
@@ -712,7 +728,8 @@ NTSTATUS usbip::device::reset_port(_In_ UDECXUSBDEVICE device, _In_opt_ WDFREQUE
                 .wIndex{.W = port},
         };
 
-        return send_ep0_out(device, request, r);
+        enum : ULONG { RESET_PORT_TIMEOUT_MS = 10'000 };
+        return send_ep0_out(device, request, r, { .timeout_ms = RESET_PORT_TIMEOUT_MS, .ignore_stall = true });
 }
 
 /*

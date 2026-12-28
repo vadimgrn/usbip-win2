@@ -51,11 +51,10 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 void set_output(_In_ WDFREQUEST request, _In_ USBD_STATUS usbd_status)
 {
-        const auto out_sz = vhci::ioctl::filter_usb_request::output_size();
+        vhci::ioctl::filter_usb_request *out{};
+        constexpr auto out_sz = out->output_size();
 
-        vhci::ioctl::filter_usb_request *out;
         auto st = wdf::retrieve_output_buffer(request, out, out_sz);
-
         if (NT_SUCCESS(st)) {
                 out->size = out_sz;
                 out->usbd_status = usbd_status;

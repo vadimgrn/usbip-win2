@@ -260,7 +260,7 @@ struct request_ctx
 
         UDECXUSBDEVICE device; // owns one WdfObjectReference until popped for completion
         seqnum_t seqnum;
-        ULONG timeout_ms; // URB_FUNCTION_CONTROL_TRANSFER_EX::Timeout in milliseconds, 0 = none
+        ULONG timeout_ms; // request timeout in milliseconds (e.g. CONTROL_TRANSFER_EX, reset_port), 0 = none
         ULONGLONG timeout_due; // KeQueryUnbiasedInterruptTime() deadline in 100ns units, 0 = none
 
         NTSTATUS completion_status;
@@ -269,6 +269,7 @@ struct request_ctx
         bool response_in_progress;
         bool terminal;
         bool counted_in_sent;
+        bool ignore_stall;
 };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(request_ctx, get_request_ctx)
 

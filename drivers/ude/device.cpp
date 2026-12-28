@@ -86,29 +86,36 @@ void device_cleanup(_In_ WDFOBJECT object)
 }
 
 /*
- * @see UDECX_WDF_DEVICE_CONFIG.UDECX_WDF_DEVICE_RESET_ACTION,
- *      default is UdecxWdfDeviceResetActionResetEachUsbDevice.
+ * Under the default UdecxWdfDeviceResetActionResetEachUsbDevice, AllDevicesReset is
+ * informational and indicates this per-device reset is part of resetting all devices
+ * on the controller.
+ * @see UDECX_WDF_DEVICE_CONFIG.UDECX_WDF_DEVICE_RESET_ACTION
  */
 _Function_class_(EVT_UDECX_USB_DEVICE_POST_ENUMERATION_RESET)
 _IRQL_requires_same_
-inline void device_reset(
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void device_reset(
         _In_ WDFDEVICE vhci, _In_ UDECXUSBDEVICE dev, _In_ WDFREQUEST request, _In_ BOOLEAN AllDevicesReset)
 {
-        if (AllDevicesReset) {
-                Trace(TRACE_LEVEL_ERROR, "vhci %04x, dev %04x, AllDevicesReset(true) is not supported",
-                        ptr04x(vhci), ptr04x(dev));
+        NT_ASSERT(!has_urb(request));
 
-                WdfRequestComplete(request, STATUS_NOT_SUPPORTED);
-                return;
-        }
-
-        TraceDbg("dev %04x", ptr04x(dev));
+        TraceDbg("vhci %04x, dev %04x, req %04x, AllDevicesReset %d",
+                  ptr04x(vhci), ptr04x(dev), ptr04x(request), AllDevicesReset);
 
         auto st = device::reset_port(dev, request);
-        if (st != STATUS_PENDING) {
+
+        switch (st) {
+        case STATUS_PENDING:
+                return;
+        case STATUS_CANCELLED:
+        case STATUS_DEVICE_NOT_CONNECTED:
+                TraceDbg("dev %04x, reset port %!STATUS!", ptr04x(dev), st);
+                break;
+        default:
                 Trace(TRACE_LEVEL_ERROR, "dev %04x, reset port %!STATUS!", ptr04x(dev), st);
-                WdfRequestComplete(request, st);
         }
+
+        WdfRequestComplete(request, st);
 }
 
 _Function_class_(EVT_WDF_OBJECT_CONTEXT_CLEANUP)
@@ -534,7 +541,7 @@ PAGED auto prepare_init(_In_ _UDECXUSBDEVICE_INIT *init, _In_ usb_device_speed s
                 cb.EvtUsbDeviceSetFunctionSuspendAndWake = function_suspend_and_wake;
         }
 
-//      cb.EvtUsbDeviceReset = device_reset; // server returns EPIPE always
+        cb.EvtUsbDeviceReset = device_reset;
 
         cb.EvtUsbDeviceDefaultEndpointAdd = default_endpoint_add;
         cb.EvtUsbDeviceEndpointAdd = endpoint_add;

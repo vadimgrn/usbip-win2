@@ -790,25 +790,39 @@ WDFREQUEST usbip::ret_command(_In_ const header &hdr, _Inout_ device_ctx &dev)
         return request;
 }
 
+/*
+ * Pre-6.10 Linux stub_rx.c (before commit 8b6b386f9aa9) and non-Linux/vudc servers
+ * return -EPIPE for USB_PORT_FEAT_RESET even when the reset succeeded or is unsupported.
+ */
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS ret_submit_non_urb(_In_ WDFREQUEST request, _In_ const header_ret_submit &ret)
 {
+        auto usbd_status = ret.status ? to_windows_status(ret.status) : USBD_STATUS_SUCCESS;
         auto st = ret.status ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS;
 
-        if (auto irp = WdfRequestWdmGetIrp(request)) {
-                auto stack = IoGetCurrentIrpStackLocation(irp);
-                if (stack->MajorFunction == IRP_MJ_INTERNAL_DEVICE_CONTROL &&
-                    DeviceIoControlCode(stack) == vhci::ioctl::INTERNAL_FILTER_USB_REQUEST) {
+        if (usbd_status == libdrv::EndpointStalled) {
+                if (auto req = usbip::get_request_ctx(request); req && req->ignore_stall) {
+                        Trace(TRACE_LEVEL_WARNING, "req %04x, status %d (EPIPE), completing as STATUS_SUCCESS",
+                              ptr04x(request), ret.status);
+                        st = STATUS_SUCCESS;
+                }
+        }
 
-                        const auto out_sz = vhci::ioctl::filter_usb_request::output_size();
-                        vhci::ioctl::filter_usb_request *out;
-                        auto err = wdf::retrieve_output_buffer(request, out, out_sz);
-                        if (NT_SUCCESS(err)) {
-                                out->size = out_sz;
-                                out->usbd_status = ret.status ? to_windows_status(ret.status) : USBD_STATUS_SUCCESS;
-                                WdfRequestSetInformation(request, out_sz);
-                        }
+        auto irp = WdfRequestWdmGetIrp(request);
+        auto stack = IoGetCurrentIrpStackLocation(irp);
+
+        if (stack->MajorFunction == IRP_MJ_INTERNAL_DEVICE_CONTROL &&
+            DeviceIoControlCode(stack) == vhci::ioctl::INTERNAL_FILTER_USB_REQUEST) {
+
+                vhci::ioctl::filter_usb_request *out{};
+                constexpr auto out_sz = out->output_size();
+
+                auto res = wdf::retrieve_output_buffer(request, out, out_sz);
+                if (NT_SUCCESS(res)) {
+                        out->size = out_sz;
+                        out->usbd_status = usbd_status;
+                        WdfRequestSetInformation(request, out_sz);
                 }
         }
 
