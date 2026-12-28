@@ -95,10 +95,20 @@ constexpr auto get_next_delay(unsigned int delay, unsigned int max_delay)
 
         if (delay != max_delay) {
                 auto next = 3ULL*delay/2;
+                if (next == delay) { // delay == 1
+                        ++next;
+                }
                 delay = next < max_delay ? static_cast<unsigned int>(next) : max_delay;
         }
 
         return delay;
 }
+
+static_assert(get_next_delay(1, 1) == 1);
+static_assert(get_next_delay(1, 10) == 2);
+static_assert(get_next_delay(2, 10) == 3);
+static_assert(get_next_delay(3, 10) == 4);
+static_assert(get_next_delay(30, 480) == 45);
+static_assert(get_next_delay(480, 480) == 480);
 
 } // namespace usbip

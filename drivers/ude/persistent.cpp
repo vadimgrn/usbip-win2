@@ -1012,15 +1012,18 @@ PAGED void usbip::start_attach_attempts(
         } else {
                 ++r.retry_cnt;
 
-                enum { DELAY = 30 }; // long delay after UdecxUsbDevicePlugOutAndDelete
                 {
                         wdf::spinlock lck(ctx.reattach_req_lock);
                         if (auto reason = cancel_reason(r, ctx)) {
                                 TraceDbg("req %04x, %s before timer arm", ptr04x(req.get()), reason);
                                 return;
                         }
-                        NT_VERIFY(!WdfTimerStart(r.timer, WDF_REL_TIMEOUT_IN_SEC(DELAY)));
-                        TraceDbg("req %04x, delayed for %u secs.", ptr04x(req.get()), DELAY);
+
+                        auto delay = r.delay;
+                        r.delay = get_next_delay(delay, ctx.reattach_max_delay);
+
+                        NT_VERIFY(!WdfTimerStart(r.timer, WDF_REL_TIMEOUT_IN_SEC(delay)));
+                        TraceDbg("req %04x, delayed for %u secs.", ptr04x(req.get()), delay);
                 }
 
                 req.release();
