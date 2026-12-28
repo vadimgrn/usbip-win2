@@ -305,6 +305,7 @@ enum class filter_usb_op : UCHAR
         select_configuration = 1,
         select_interface,
         clear_endpoint_stall,
+        query_config_seq,
 };
 
 struct filter_pipe_mapping
@@ -323,8 +324,14 @@ struct filter_usb_request : base
 
         union {
                 struct {
-                        UCHAR config_value; // 0 = unconfigured
+                        UINT64 before_seq; // IN, snapshot from query_config_seq before forwarding URB
+                        UCHAR config_value; // IN, 0 = unconfigured
+                        bool has_before_seq; // IN, true if before_seq was captured
                 } select_configuration;
+
+                struct {
+                        UINT64 config_seq; // OUT, monotonic UDE configuration generation
+                } query_config_seq;
 
                 struct {
                         UCHAR interface_number;
@@ -341,6 +348,11 @@ struct filter_usb_request : base
         static constexpr auto output_size() noexcept
         {
                 return offset_plus_size(filter_usb_request, usbd_status);
+        }
+
+        static constexpr auto query_config_seq_output_size() noexcept
+        {
+                return offsetof_ex(filter_usb_request, pipes);
         }
 };
 static_assert(offsetof_ex(filter_usb_request, usbd_status) == sizeof(base)); // must be the first member

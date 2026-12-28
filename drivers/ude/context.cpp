@@ -227,3 +227,56 @@ bool usbip::device_ctx::is_user_isolated() const
         auto &data = attributes().config.iso;
         return data.mode == vhci::isolation::user && data.owner.has_sid();
 }
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+UINT64 usbip::ude_config_state::seq()
+{
+        auto cur = static_cast<UINT64>(InterlockedCompareExchange64(&m_raw, 0, 0));
+        return cur >> seq_shift;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void usbip::ude_config_state::clear_unclaimed()
+{
+        InterlockedAnd64(&m_raw, ~static_cast<LONG64>(unclaimed_bit));
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void usbip::ude_config_state::record_success(_In_ UCHAR config_value)
+{
+        for (;;) {
+                auto old_val = InterlockedCompareExchange64(&m_raw, 0, 0);
+                auto next_seq = (static_cast<UINT64>(old_val) >> seq_shift) + 1;
+                auto new_val = static_cast<LONG64>((next_seq << seq_shift) | unclaimed_bit | config_value);
+
+                if (InterlockedCompareExchange64(&m_raw, new_val, old_val) == old_val) {
+                        break;
+                }
+        }
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+bool usbip::ude_config_state::claim(_In_ UCHAR config_value, _In_ bool has_before_seq, _In_ UINT64 before_seq)
+{
+        for (;;) {
+                auto old_val = InterlockedCompareExchange64(&m_raw, 0, 0);
+                auto u = static_cast<UINT64>(old_val);
+                auto cur_seq = u >> seq_shift;
+                auto unclaimed = (u & unclaimed_bit) != 0;
+                auto cur_cfg = static_cast<UCHAR>(u & value_mask);
+                auto seq_ok = !has_before_seq || cur_seq > before_seq;
+
+                if (!(unclaimed && cur_cfg == config_value && seq_ok)) {
+                        return false;
+                }
+
+                auto new_val = static_cast<LONG64>(u & ~unclaimed_bit);
+                if (InterlockedCompareExchange64(&m_raw, new_val, old_val) == old_val) {
+                        return true;
+                }
+        }
+}

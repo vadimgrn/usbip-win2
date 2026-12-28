@@ -451,8 +451,14 @@ PAGED NTSTATUS default_endpoint_add(_In_ UDECXUSBDEVICE dev, _In_ _UDECXUSBENDPO
  * For that reasons the Upper Filter Driver is used that intercepts SELECT_CONFIGURATION,
  * SELECT_INTERFACE URBs and notifies this driver.
  *
+ * Function drivers that submit URBs directly to the USBHUB3 PDO (e.g. NDIS-WDM miniports)
+ * bypass the upper filter, so DeviceConfigurationChange sends SET_CONFIGURATION directly.
+ * filter_request.cpp correlates requests via device_ctx::config_state and
+ * query_config_seq, deduplicating paired paths while still handling composite devices,
+ * independent same-value selections, PipeHandle updates, and SELECT_INTERFACE.
+ *
  * @see ude_filter/int_dev_ctrl.cpp, int_dev_ctrl
- * @see device_ioctl.cpp, control_transfer
+ * @see filter_request.cpp, do_handle_usb_request
  */
 _Function_class_(EVT_UDECX_USB_DEVICE_ENDPOINTS_CONFIGURE)
 _IRQL_requires_same_
@@ -461,7 +467,8 @@ void endpoints_configure(
         _In_ UDECXUSBDEVICE device, _In_ WDFREQUEST request, _In_ UDECX_ENDPOINTS_CONFIGURE_PARAMS *params)
 {
         NT_ASSERT(!has_urb(request)); // but MajorFunction == IRP_MJ_INTERNAL_DEVICE_CONTROL
-        set_flag(get_device_ctx(device)->udecx_endpoints_configured);
+        auto &dev = *get_device_ctx(device);
+        set_flag(dev.udecx_endpoints_configured);
 
         if (auto n = params->EndpointsToConfigureCount) {
                 TraceDbg("dev %04x, EndpointsToConfigure[%lu]%!BIN!", ptr04x(device), n,
@@ -473,23 +480,56 @@ void endpoints_configure(
                           WppBinary(params->ReleasedEndpoints, USHORT(n*sizeof(*params->ReleasedEndpoints))));
         }
 
+        auto st = STATUS_SUCCESS;
+
         switch (params->ConfigureType) {
         case UdecxEndpointsConfigureTypeDeviceInitialize: // for internal use, can be called several times
+                dev.config_state.clear_unclaimed();
                 TraceDbg("dev %04x, DeviceInitialize", ptr04x(device));
                 break;
         case UdecxEndpointsConfigureTypeDeviceConfigurationChange:
+                dev.config_state.clear_unclaimed();
                 TraceDbg("dev %04x, ConfigurationValue %d", ptr04x(device), params->NewConfigurationValue);
+
+                if (get_flag(dev.unplugged)) {
+                        TraceDbg("dev %04x, unplugged, skipping SET_CONFIGURATION", ptr04x(device));
+                        break;
+                }
+
+                if (params->NewConfigurationValue && session::is_filter_unverified(dev)) {
+                        Trace(TRACE_LEVEL_ERROR,
+                              "dev %04x, port %d, isolated device missing ude_filter verification; detaching",
+                              ptr04x(device), dev.port);
+
+                        device::async_detach_and_delete(device, false);
+                        st = STATUS_ACCESS_DENIED;
+                        break;
+                }
+
+                st = device::set_configuration(device, request, params->NewConfigurationValue, true);
+                if (st == STATUS_PENDING) {
+                        return;
+                }
+
+                if (get_flag(dev.unplugged)) {
+                        TraceDbg("dev %04x, unplugged during SET_CONFIGURATION (%!STATUS!), completing with STATUS_SUCCESS",
+                                 ptr04x(device), st);
+                        st = STATUS_SUCCESS;
+                } else if (!NT_SUCCESS(st)) {
+                        Trace(TRACE_LEVEL_ERROR, "dev %04x, set_configuration %!STATUS!", ptr04x(device), st);
+                }
                 break;
         case UdecxEndpointsConfigureTypeInterfaceSettingChange:
                 TraceDbg("dev %04x, InterfaceNumber %d, NewInterfaceSetting %d",
                           ptr04x(device), params->InterfaceNumber, params->NewInterfaceSetting);
                 break;
         case UdecxEndpointsConfigureTypeEndpointsReleasedOnly:
+                dev.config_state.clear_unclaimed();
                 TraceDbg("dev %04x, EndpointsReleasedOnly", ptr04x(device)); // WdfObjectDelete(ReleasedEndpoints[i]) can cause BSOD
                 break;
         }
 
-        WdfRequestComplete(request, STATUS_SUCCESS);
+        WdfRequestComplete(request, st);
 }
 
 /*

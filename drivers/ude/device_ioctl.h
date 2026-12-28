@@ -27,7 +27,10 @@ inline void send_cmd_unlink_and_cancel(_In_ UDECXUSBDEVICE device, _In_ WDFREQUE
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS set_configuration(
-        _In_ UDECXUSBDEVICE device, _In_opt_ WDFREQUEST request, _In_ UCHAR ConfigurationValue);
+        _In_ UDECXUSBDEVICE device,
+        _In_opt_ WDFREQUEST request,
+        _In_ UCHAR ConfigurationValue,
+        _In_ bool record_ude_config = false);
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)

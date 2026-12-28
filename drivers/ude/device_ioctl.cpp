@@ -175,8 +175,10 @@ struct send_options
 {
         const URB *transfer_buffer{};
         ULONG timeout_ms{};
+        UCHAR ude_config_value{};
         bool log_setup{};
         bool ignore_stall{};
+        bool record_ude_config{};
 };
 
 /*
@@ -215,7 +217,10 @@ auto send(_Inout_ wsk_context_ptr &ctx, _In_ const send_options &opt = {})
                 if (!NT_SUCCESS(st)) [[unlikely]] {
                         return st;
                 }
-                get_request_ctx(request)->ignore_stall = opt.ignore_stall;
+                auto &req = *get_request_ctx(request);
+                req.ignore_stall = opt.ignore_stall;
+                req.record_ude_config = opt.record_ude_config;
+                req.ude_config_value = opt.ude_config_value;
                 device::add_request_to_sent_list(dev, request, ctx->hdr.seqnum, opt.timeout_ms);
         }
 
@@ -644,9 +649,13 @@ void usbip::device::send_cmd_unlink_and_complete(_In_ UDECXUSBDEVICE device, _In
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS usbip::device::set_configuration(
-        _In_ UDECXUSBDEVICE device, _In_opt_ WDFREQUEST request, _In_ UCHAR ConfigurationValue)
+        _In_ UDECXUSBDEVICE device,
+        _In_opt_ WDFREQUEST request,
+        _In_ UCHAR ConfigurationValue,
+        _In_ bool record_ude_config)
 {
-        TraceDbg("dev %04x, ConfigurationValue %d", ptr04x(device), ConfigurationValue);
+        TraceDbg("dev %04x, ConfigurationValue %d, record_ude_config %!bool!",
+                  ptr04x(device), ConfigurationValue, record_ude_config);
 
         const USB_DEFAULT_PIPE_SETUP_PACKET r {
                 .bmRequestType{.B = USB_DIR_OUT | USB_TYPE_STANDARD | USB_RECIP_DEVICE},
@@ -654,7 +663,10 @@ NTSTATUS usbip::device::set_configuration(
                 .wValue{.W = ConfigurationValue},
         };
 
-        return send_ep0_out(device, request, r);
+        return send_ep0_out(device, request, r, {
+                .ude_config_value = ConfigurationValue,
+                .record_ude_config = record_ude_config,
+        });
 }
 
 _IRQL_requires_same_
@@ -715,6 +727,8 @@ NTSTATUS usbip::device::reset_port(_In_ UDECXUSBDEVICE device, _In_opt_ WDFREQUE
                 TraceDbg("dev %04x, already unplugged", ptr04x(device));
                 return STATUS_DEVICE_NOT_CONNECTED;
         }
+
+        dev.config_state.clear_unclaimed();
 
         auto port = static_cast<USHORT>(dev.port); // meaningless for a server which ignores it
         TraceDbg("dev %04x, port %d", ptr04x(device), port);

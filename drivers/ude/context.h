@@ -149,6 +149,42 @@ inline auto& get_device_ctx_ext(_In_ WDFMEMORY mem)
 }
 
 /*
+ * Atomic 64-bit state correlating UDE DeviceConfigurationChange with
+ * usbip2_filter's post-URB select_configuration notification.
+ * Trivial / zero-init compatible for embedding in WDF-allocated device_ctx.
+ */
+class ude_config_state
+{
+public:
+        _IRQL_requires_same_
+        _IRQL_requires_max_(DISPATCH_LEVEL)
+        UINT64 seq();
+
+        _IRQL_requires_same_
+        _IRQL_requires_max_(DISPATCH_LEVEL)
+        void clear_unclaimed();
+
+        _IRQL_requires_same_
+        _IRQL_requires_max_(DISPATCH_LEVEL)
+        void record_success(_In_ UCHAR config_value);
+
+        _IRQL_requires_same_
+        _IRQL_requires_max_(DISPATCH_LEVEL)
+        bool claim(_In_ UCHAR config_value, _In_ bool has_before_seq, _In_ UINT64 before_seq);
+
+private:
+        enum : UINT64 {
+                unclaimed_bit = 1ULL << 8,
+                seq_shift = 9,
+                value_mask = 0xFFULL,
+        };
+
+        LONG64 m_raw; // packed [63:9]=seq, [8]=unclaimed, [7:0]=bConfigurationValue
+};
+static_assert(sizeof(ude_config_state) == sizeof(LONG64));
+static_assert(alignof(ude_config_state) == alignof(LONG64));
+
+/*
  * Context space for UDECXUSBDEVICE - emulated USB device.
  */
 struct device_ctx
@@ -205,6 +241,7 @@ struct device_ctx
 
         EX_RUNDOWN_REF endpoint_rundown;
         LONG udecx_endpoints_configured; // UdecxUsbEndpointCreate succeeded or endpoints_configure ran, use set_flag/get_flag
+        ude_config_state config_state;
         LONG recv_aborted; // fatal WSK event receive/disconnect latch, use set_flag/get_flag
         WDFWAITLOCK state_lock; // serializes plug-in/receive startup against detach
         LONG unplugged; // initiated detach that may still be ongoing, use set_flag/get_flag
@@ -270,6 +307,8 @@ struct request_ctx
         bool terminal;
         bool counted_in_sent;
         bool ignore_stall;
+        bool record_ude_config;
+        UCHAR ude_config_value; // valid when record_ude_config is true
 };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(request_ctx, get_request_ctx)
 

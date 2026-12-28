@@ -151,9 +151,36 @@ NTSTATUS do_handle_usb_request(_In_ WDFDEVICE vhci, _In_ WDFREQUEST request)
 
         switch (in->op) {
         using vhci::ioctl::filter_usb_op;
-        case filter_usb_op::select_configuration:
+        case filter_usb_op::select_configuration: {
                 update_pipe_properties(dev, in->pipes, in->pipe_count);
-                return device::set_configuration(hdev, request, in->select_configuration.config_value);
+                auto &sc = in->select_configuration;
+                if (dev.config_state.claim(sc.config_value, sc.has_before_seq, sc.before_seq)) {
+                        TraceDbg("dev %04x, ConfigurationValue %d already set via UDE (before_seq %I64u, valid %!bool!)",
+                                 ptr04x(hdev), sc.config_value, sc.before_seq, sc.has_before_seq);
+                        return STATUS_SUCCESS;
+                }
+                return device::set_configuration(hdev, request, sc.config_value);
+        }
+        case filter_usb_op::query_config_seq: {
+                if (in->pipe_count) {
+                        return STATUS_INVALID_PARAMETER;
+                }
+                auto seq = dev.config_state.seq();
+
+                vhci::ioctl::filter_usb_request *out{};
+                constexpr auto out_sz = out->query_config_seq_output_size();
+
+                st = wdf::retrieve_output_buffer(request, out, out_sz);
+                if (!NT_SUCCESS(st)) {
+                        return st;
+                }
+
+                out->size = out_sz;
+                out->usbd_status = USBD_STATUS_SUCCESS;
+                out->query_config_seq.config_seq = seq;
+                WdfRequestSetInformation(request, out_sz);
+                return STATUS_SUCCESS;
+        }
         case filter_usb_op::select_interface:
                 update_pipe_properties(dev, in->pipes, in->pipe_count);
                 return device::set_interface(hdev, request,
@@ -182,8 +209,8 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS usbip::filter::handle_usb_request(_In_ WDFDEVICE vhci, _In_ WDFREQUEST request)
 {
         auto st = do_handle_usb_request(vhci, request);
-        if (!(NT_SUCCESS(st) || st == STATUS_PENDING)) {
-                set_output(request, to_usbd_status(st));
+        if (st != STATUS_PENDING && !WdfRequestGetInformation(request)) {
+                set_output(request, NT_SUCCESS(st) ? USBD_STATUS_SUCCESS : to_usbd_status(st));
         }
         return st;
 }

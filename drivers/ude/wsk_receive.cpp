@@ -796,17 +796,22 @@ WDFREQUEST usbip::ret_command(_In_ const header &hdr, _Inout_ device_ctx &dev)
  */
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-NTSTATUS ret_submit_non_urb(_In_ WDFREQUEST request, _In_ const header_ret_submit &ret)
+NTSTATUS ret_submit_non_urb(_Inout_ device_ctx &dev, _In_ WDFREQUEST request, _In_ const header_ret_submit &ret)
 {
         auto usbd_status = ret.status ? to_windows_status(ret.status) : USBD_STATUS_SUCCESS;
         auto st = ret.status ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS;
+        auto req = usbip::get_request_ctx(request);
 
         if (usbd_status == libdrv::EndpointStalled) {
-                if (auto req = usbip::get_request_ctx(request); req && req->ignore_stall) {
+                if (req && req->ignore_stall) {
                         Trace(TRACE_LEVEL_WARNING, "req %04x, status %d (EPIPE), completing as STATUS_SUCCESS",
                               ptr04x(request), ret.status);
                         st = STATUS_SUCCESS;
                 }
+        }
+
+        if (NT_SUCCESS(st) && req && req->record_ude_config) {
+                dev.config_state.record_success(req->ude_config_value);
         }
 
         auto irp = WdfRequestWdmGetIrp(request);
@@ -836,7 +841,7 @@ NTSTATUS usbip::ret_submit(_Inout_ wsk_context &ctx)
         auto &ret = get_ret_submit(ctx.hdr);
         auto urb = try_get_urb(ctx.request); // IOCTL_INTERNAL_USB_SUBMIT_URB
 
-        return urb ? ret_submit_urb(ctx, ret, *urb) : ret_submit_non_urb(ctx.request, ret);
+        return urb ? ret_submit_urb(ctx, ret, *urb) : ret_submit_non_urb(*ctx.dev, ctx.request, ret);
 }
 
 _IRQL_requires_same_

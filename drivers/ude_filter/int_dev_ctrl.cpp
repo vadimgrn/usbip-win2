@@ -33,6 +33,16 @@ struct irp_args
         void *tag;
 };
 
+union select_config_context
+{
+        void *as_context{};
+        struct {
+                UINT64 before_seq : 63;
+                UINT64 valid : 1;
+        } s;
+};
+static_assert(sizeof(select_config_context) == sizeof(void*));
+
 constexpr bool is_post_process_urb(_In_ USHORT function)
 {
         switch (function) {
@@ -329,7 +339,8 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS send_select_configuration(
         _In_ filter_ext &fltr, _In_ DEVICE_OBJECT *vhci, _In_ ULONG port, _In_ UINT64 device_id,
-        _Inout_ remove_lock_guard &lck, _In_ const _URB_SELECT_CONFIGURATION &r, _In_ IRP *orig_irp)
+        _Inout_ remove_lock_guard &lck, _In_ const _URB_SELECT_CONFIGURATION &r, _In_ IRP *orig_irp,
+        _In_ select_config_context sc = {})
 {
         if (WPP_LEVEL_FLAGS_ENABLED(TRACE_LEVEL_VERBOSE, FLAG_DBG)) {
                 trace_select_configuration(fltr, r);
@@ -350,6 +361,9 @@ NTSTATUS send_select_configuration(
                 fail_urb_irp(orig_irp, STATUS_INSUFFICIENT_RESOURCES, USBD_STATUS_INSUFFICIENT_RESOURCES);
                 return ContinueCompletion;
         }
+
+        req->select_configuration.before_seq = sc.s.before_seq;
+        req->select_configuration.has_before_seq = sc.s.valid;
 
         if (auto cd = r.ConfigurationDescriptor) {
                 req->select_configuration.config_value = cd->bConfigurationValue;
@@ -373,7 +387,8 @@ NTSTATUS send_select_configuration(
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS post_process_urb(
-        _In_ filter_ext &fltr, _Inout_ remove_lock_guard &lck, _In_ const URB &urb, _In_ IRP *orig_irp)
+        _In_ filter_ext &fltr, _Inout_ remove_lock_guard &lck, _In_ const URB &urb, _In_ IRP *orig_irp,
+        _In_ select_config_context sc = {})
 {
         auto &hdr = urb.UrbHeader;
 
@@ -401,7 +416,7 @@ NTSTATUS post_process_urb(
         case URB_FUNCTION_SELECT_INTERFACE:
                 return send_select_interface(fltr, vhci, port, device_id, lck, urb.UrbSelectInterface, orig_irp);
         case URB_FUNCTION_SELECT_CONFIGURATION:
-                return send_select_configuration(fltr, vhci, port, device_id, lck, urb.UrbSelectConfiguration, orig_irp);
+                return send_select_configuration(fltr, vhci, port, device_id, lck, urb.UrbSelectConfiguration, orig_irp, sc);
         default:
                 NT_ASSERT(!"hdr.Function");
                 return ContinueCompletion;
@@ -521,6 +536,95 @@ void control_to_vendor_class(_Inout_ URB &urb, _In_ void *context)
         r.Reserved1 = ctx.s.reserved1;
 }
 
+_IRQL_requires_same_
+_IRQL_requires_max_(APC_LEVEL)
+PAGED bool query_config_seq(_In_ filter_ext &fltr, _Out_ UINT64 &seq)
+{
+        PAGED_CODE();
+        seq = 0;
+
+        auto device_id = get_device_id(fltr);
+        auto port = get_device_port(fltr);
+        auto vhci = get_hub_vhci(*fltr.parent);
+
+        if (!(device_id && port && vhci)) {
+                return false;
+        }
+
+        sync_irp irp(defer_init);
+        auto st = irp.ctor(vhci->StackSize, false);
+        if (!NT_SUCCESS(st)) {
+                Trace(TRACE_LEVEL_WARNING, "dev %04x, sync_irp ctor %!STATUS!", ptr04x(fltr.self), st);
+                return false;
+        }
+
+        constexpr auto req_sz = static_cast<ULONG>(vhci::ioctl::filter_usb_request_size(0));
+        static_assert(req_sz == vhci::ioctl::filter_usb_request::query_config_seq_output_size());
+
+        vhci::ioctl::filter_usb_request req {
+                .port = static_cast<int>(port),
+                .device_id = device_id,
+                .op = vhci::ioctl::filter_usb_op::query_config_seq,
+        };
+        req.size = req_sz;
+
+        auto next = IoGetNextIrpStackLocation(irp.get());
+        next->MajorFunction = IRP_MJ_INTERNAL_DEVICE_CONTROL;
+        next->Parameters.DeviceIoControl.IoControlCode = vhci::ioctl::INTERNAL_FILTER_USB_REQUEST;
+        next->Parameters.DeviceIoControl.InputBufferLength = req_sz;
+        next->Parameters.DeviceIoControl.OutputBufferLength = req_sz;
+
+        irp->AssociatedIrp.SystemBuffer = &req;
+
+        st = IoCallDriver(vhci, irp.get());
+        st = irp.wait_for_completion(st);
+
+        if (!NT_SUCCESS(st)) {
+                if (st == STATUS_DEVICE_NOT_CONNECTED) {
+                        TraceDbg("dev %04x, query_config_seq %!STATUS!", ptr04x(fltr.self), st);
+                } else {
+                        Trace(TRACE_LEVEL_WARNING, "dev %04x, query_config_seq %!STATUS!", ptr04x(fltr.self), st);
+                }
+                return false;
+        }
+
+        if (irp->IoStatus.Information < req_sz || req.size < req_sz || USBD_ERROR(req.usbd_status)) {
+                Trace(TRACE_LEVEL_WARNING,
+                      "dev %04x, query_config_seq invalid reply (info %Iu, size %lu, USBD_STATUS_%s)",
+                      ptr04x(fltr.self), irp->IoStatus.Information, req.size,
+                      get_usbd_status(static_cast<USBD_STATUS>(req.usbd_status)));
+                return false;
+        }
+
+        seq = req.query_config_seq.config_seq;
+
+        TraceDbg("dev %04x, query_config_seq -> %I64u", ptr04x(fltr.self), seq);
+        return true;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void* query_select_config_context(_In_ filter_ext &fltr)
+{
+        if (KeGetCurrentIrql() > APC_LEVEL) {
+                Trace(TRACE_LEVEL_WARNING, "dev %04x, SELECT_CONFIGURATION at IRQL %u > APC_LEVEL; skipping seq snapshot",
+                      ptr04x(fltr.self), KeGetCurrentIrql());
+                return nullptr;
+        }
+
+        UINT64 seq{};
+        if (!query_config_seq(fltr, seq)) {
+                return nullptr;
+        }
+
+        select_config_context ctx {
+                .s{ .before_seq = seq, .valid = 1 }
+        };
+
+        NT_ASSERT(ctx.s.before_seq == seq);
+        return ctx.as_context;
+}
+
 /*
  * IRP -> usbip2_filter.sys -> ucx01000.sys -> udecx.sys -> usbip2_ude.sys
  * IRP can be completed by ucx01000 or udecx, in such case usbip2_ude will not receive it.
@@ -528,7 +632,8 @@ void control_to_vendor_class(_Inout_ URB &urb, _In_ void *context)
  */
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-NTSTATUS post_process_irp(_In_ filter_ext &fltr, _Inout_ remove_lock_guard &lck, _In_ IRP *irp)
+NTSTATUS post_process_irp(
+        _In_ filter_ext &fltr, _Inout_ remove_lock_guard &lck, _In_ IRP *irp, _In_ select_config_context sc = {})
 {
         auto status = irp->IoStatus.Status;
 
@@ -543,10 +648,27 @@ NTSTATUS post_process_irp(_In_ filter_ext &fltr, _Inout_ remove_lock_guard &lck,
                 Trace(TRACE_LEVEL_ERROR, "dev %04x, %s, USBD_STATUS_%s, %!STATUS!", ptr04x(fltr.self),
                         urb_function_str(hdr.Function), get_usbd_status(hdr.Status), status);
         } else {
-                return post_process_urb(fltr, lck, *urb, irp);
+                return post_process_urb(fltr, lck, *urb, irp, sc);
         }
 
         return ContinueCompletion;
+}
+
+_Function_class_(IO_COMPLETION_ROUTINE)
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+NTSTATUS select_config_complete(
+        _In_ DEVICE_OBJECT *devobj, _In_ IRP *irp, _In_reads_opt_(_Inexpressible_("varies")) void *context)
+{
+        auto &fltr = *get_filter_ext(devobj);
+        remove_lock_guard lck(fltr.remove_lock, adopt_lock, irp);
+
+        if (irp->PendingReturned) {
+                IoMarkIrpPending(irp);
+        }
+
+        select_config_context sc{ .as_context = context };
+        return post_process_irp(fltr, lck, irp, sc);
 }
 
 _Function_class_(IO_COMPLETION_ROUTINE)
@@ -610,6 +732,7 @@ NTSTATUS usbip::int_dev_ctrl(_In_ DEVICE_OBJECT *devobj, _In_ IRP *irp)
         }
 
         void *ctx{};
+        auto completion = irp_complete;
         bool mark_pending{};
 
         if (DeviceIoControlCode(irp) == IOCTL_INTERNAL_USB_SUBMIT_URB) {
@@ -623,6 +746,10 @@ NTSTATUS usbip::int_dev_ctrl(_In_ DEVICE_OBJECT *devobj, _In_ IRP *irp)
 
                 if (!fltr.is_device()) {
                         //
+                } else if (urb->UrbHeader.Function == URB_FUNCTION_SELECT_CONFIGURATION) {
+                        mark_pending = true;
+                        completion = select_config_complete;
+                        ctx = query_select_config_context(fltr);
                 } else if (is_post_process_urb(urb->UrbHeader.Function)) {
                         mark_pending = true;
                 } else {
@@ -631,7 +758,7 @@ NTSTATUS usbip::int_dev_ctrl(_In_ DEVICE_OBJECT *devobj, _In_ IRP *irp)
         }
 
         IoCopyCurrentIrpStackLocationToNext(irp);
-        IoSetCompletionRoutine(irp, irp_complete, ctx, true, true, true);
+        IoSetCompletionRoutine(irp, completion, ctx, true, true, true);
 
         if (mark_pending) {
                 IoMarkIrpPending(irp);
