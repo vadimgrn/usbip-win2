@@ -30,7 +30,7 @@ using namespace libdrv;
  * isolation::user from isolation::session), so caller_user_sid is stored
  * separately to scope session-isolated retry cancellation per user (e.g. runas)
  * while still allowing session logoff cleanup (cancel_scope::session_logoff) to match.
- * canceled is set under reattach_req_lock when removed/canceled so WdfRequestReuse()
+ * canceled is set under reattach.lock when removed/canceled so WdfRequestReuse()
  * clearing WDF's internal cancellation state cannot resurrect a stopped retry.
  */
 struct attach_ctx
@@ -47,9 +47,9 @@ struct attach_ctx
         ULONG location_hash; // hash(host,port,busid)
         LONG canceled; // use set_flag/get_flag
 
-        bool in_flight; // protected by reattach_req_lock
-        bool delete_pending; // protected by reattach_req_lock
-        ULONG cancel_refs; // protected by reattach_req_lock
+        bool in_flight; // protected by reattach.lock
+        bool delete_pending; // protected by reattach.lock
+        ULONG cancel_refs; // protected by reattach.lock
 
         vhci::isolation_data iso; // isolation mode and owner of the device being (re)attached
         sid_blob caller_user_sid; // attaching user SID; iso.owner.sid is empty in isolation::session
@@ -65,7 +65,7 @@ void delete_attach_request(_In_ WDFREQUEST request)
         bool do_delete{};
 
         {
-                wdf::spinlock lck(vhci.reattach_req_lock);
+                wdf::spinlock lck(vhci.reattach.lock);
                 NT_ASSERT(!r.in_flight);
                 NT_ASSERT(!r.delete_pending);
 
@@ -90,7 +90,7 @@ void finish_cancel_ref(_In_ WDFREQUEST request)
         bool do_delete{};
 
         {
-                wdf::spinlock lck(vhci.reattach_req_lock);
+                wdf::spinlock lck(vhci.reattach.lock);
                 NT_ASSERT(r.cancel_refs);
 
                 if (--r.cancel_refs == 0 && r.delete_pending) {
@@ -148,8 +148,8 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 auto reattach_req_count(_Inout_ vhci_ctx &vhci)
 {
-        wdf::spinlock lck(vhci.reattach_req_lock);
-        return WdfCollectionGetCount(vhci.reattach_req);
+        wdf::spinlock lck(vhci.reattach.lock);
+        return WdfCollectionGetCount(vhci.reattach.requests);
 }
 
 _IRQL_requires_same_
@@ -157,9 +157,9 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 auto reattach_req_count_user(_Inout_ vhci_ctx &vhci, _In_ const sid_blob &user_sid)
 {
         ULONG cnt = 0;
-        auto col = vhci.reattach_req;
+        auto col = vhci.reattach.requests;
 
-        wdf::spinlock lck(vhci.reattach_req_lock);
+        wdf::spinlock lck(vhci.reattach.lock);
 
         for (auto n = WdfCollectionGetCount(col), i = 0UL; i < n; ++i) {
                 auto req = WdfCollectionGetItem(col, i);
@@ -176,9 +176,9 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 auto reattach_req_add(_Inout_ vhci_ctx &vhci, _In_ WDFOBJECT request)
 {
-        wdf::spinlock lck(vhci.reattach_req_lock);
+        wdf::spinlock lck(vhci.reattach.lock);
 
-        auto st = WdfCollectionAdd(vhci.reattach_req, request);
+        auto st = WdfCollectionAdd(vhci.reattach.requests, request);
         if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "%04x, WdfCollectionAdd %!STATUS!", ptr04x(request), st);
                 return false;
@@ -195,8 +195,8 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 void reattach_req_remove(_Inout_ vhci_ctx &vhci, _In_ WDFOBJECT request)
 {
-        auto col = vhci.reattach_req;
-        wdf::spinlock lck(vhci.reattach_req_lock);
+        auto col = vhci.reattach.requests;
+        wdf::spinlock lck(vhci.reattach.lock);
 
         for (auto n = WdfCollectionGetCount(col), i = 0UL; i < n; ++i) {
 
@@ -291,11 +291,11 @@ auto reattach_req_remove(
         _Out_ bool &timer_stopped, _Out_ bool &cancel_sent)
 {
         wdf::ObjectRef ref;
-        auto col = vhci.reattach_req;
+        auto col = vhci.reattach.requests;
         timer_stopped = false;
         cancel_sent = false;
 
-        wdf::spinlock lck(vhci.reattach_req_lock);
+        wdf::spinlock lck(vhci.reattach.lock);
 
         for (auto n = WdfCollectionGetCount(col), i = 0UL; i < n; ++i) {
 
@@ -611,7 +611,7 @@ void on_plugin_hardware(
         auto &vhci = *get_vhci_ctx(req.vhci);
 
         {
-                wdf::spinlock lck(vhci.reattach_req_lock);
+                wdf::spinlock lck(vhci.reattach.lock);
                 req.in_flight = false;
         }
 
@@ -623,7 +623,7 @@ void on_plugin_hardware(
                 return;
         }
 
-        auto retry = retry_cnt < vhci.reattach_max_attempts &&
+        auto retry = retry_cnt < vhci.reattach.max_attempts &&
                      can_reattach(req.vhci, req.location_hash, st);
 
         if (auto reason = !retry ? "cannot retry" : cancel_reason(req, vhci)) {
@@ -641,7 +641,7 @@ void on_plugin_hardware(
         }
 
         {
-                wdf::spinlock lck(vhci.reattach_req_lock);
+                wdf::spinlock lck(vhci.reattach.lock);
 
                 if (auto reason = cancel_reason(req, vhci)) {
                         TraceDbg("req %04x, %s before timer arm", ptr04x(request), reason);
@@ -649,7 +649,7 @@ void on_plugin_hardware(
                 }
 
                 auto delay = req.delay;
-                req.delay = get_next_delay(delay, vhci.reattach_max_delay);
+                req.delay = get_next_delay(delay, vhci.reattach.max_delay);
 
                 TraceDbg("req %04x, %!STATUS!, retry #%u in %u secs.", ptr04x(request), st, retry_cnt, delay);
                 NT_VERIFY(!WdfTimerStart(req.timer, WDF_REL_TIMEOUT_IN_SEC(delay))); // @see on_attach_timer
@@ -685,7 +685,7 @@ void send_plugin_hardware(
         auto &vhci = *get_vhci_ctx(r.vhci);
 
         {
-                wdf::spinlock lck(vhci.reattach_req_lock);
+                wdf::spinlock lck(vhci.reattach.lock);
                 if (auto reason = cancel_reason(r, vhci)) {
                         TraceDbg("req %04x, %s before send", ptr04x(request), reason);
                         return;
@@ -702,7 +702,7 @@ void send_plugin_hardware(
                 Trace(TRACE_LEVEL_ERROR, "WdfRequestSend %!STATUS!", err);
 
                 {
-                        wdf::spinlock lck(vhci.reattach_req_lock);
+                        wdf::spinlock lck(vhci.reattach.lock);
                         r.in_flight = false;
                 }
                 delete_attach_request(request);
@@ -712,7 +712,7 @@ void send_plugin_hardware(
 
         bool cancel_now{};
         {
-                wdf::spinlock lck(vhci.reattach_req_lock);
+                wdf::spinlock lck(vhci.reattach.lock);
                 if (r.in_flight && cancel_reason(r, vhci)) {
                         cancel_now = true;
                 }
@@ -777,7 +777,7 @@ PAGED bool init_attach_ctx(_Inout_ vhci_ctx &vhci, _Inout_ attach_ctx &r, _In_ c
         r.location_hash = attr.location_hash;
         NT_ASSERT(r.location_hash);
 
-        r.delay = vhci.reattach_first_delay;
+        r.delay = vhci.reattach.first_delay;
 
         size_t len;
         auto &req = *static_cast<vhci::ioctl::plugin_hardware_ex*>(WdfMemoryGetBuffer(r.inbuf, &len));
@@ -996,14 +996,14 @@ PAGED void usbip::start_attach_attempts(
 
         if (get_flag(ctx.removing)) {
                 TraceDbg("vhci is being removing");
-        } else if (delayed && !ctx.reattach_max_attempts) {
-                TraceDbg("reattach disabled (reattach_max_attempts == 0)");
+        } else if (delayed && !ctx.reattach.max_attempts) {
+                TraceDbg("reattach disabled (reattach.max_attempts == 0)");
         } else if (!attr.caller.is_admin && !libdrv::is_valid(attr.caller.user_sid)) {
                 Trace(TRACE_LEVEL_ERROR, "non-admin reattach missing caller SID");
         } else if (!attr.caller.is_admin &&
-                   reattach_req_count_user(ctx, attr.caller.user_sid) >= 4*static_cast<ULONG>(ctx.max_user_ports)) {
+                   reattach_req_count_user(ctx, attr.caller.user_sid) >= 4*static_cast<ULONG>(ctx.ports.max_per_user)) {
                 Trace(TRACE_LEVEL_WARNING, "too many active user attach requests");
-        } else if (auto cnt = reattach_req_count(ctx); cnt >= 4*static_cast<ULONG>(ctx.devices_cnt)) {
+        } else if (auto cnt = reattach_req_count(ctx); cnt >= 4*static_cast<ULONG>(ctx.ports.total)) {
                 Trace(TRACE_LEVEL_WARNING, "too many active attach requests, %lu", cnt);
         } else if (auto req = create_attach_request(vhci, ctx, attr); !req) {
                 //
@@ -1013,14 +1013,14 @@ PAGED void usbip::start_attach_attempts(
                 ++r.retry_cnt;
 
                 {
-                        wdf::spinlock lck(ctx.reattach_req_lock);
+                        wdf::spinlock lck(ctx.reattach.lock);
                         if (auto reason = cancel_reason(r, ctx)) {
                                 TraceDbg("req %04x, %s before timer arm", ptr04x(req.get()), reason);
                                 return;
                         }
 
                         auto delay = r.delay;
-                        r.delay = get_next_delay(delay, ctx.reattach_max_delay);
+                        r.delay = get_next_delay(delay, ctx.reattach.max_delay);
 
                         NT_VERIFY(!WdfTimerStart(r.timer, WDF_REL_TIMEOUT_IN_SEC(delay)));
                         TraceDbg("req %04x, delayed for %u secs.", ptr04x(req.get()), delay);
@@ -1035,7 +1035,7 @@ PAGED void usbip::start_attach_attempts(
  * The request can be in undefined state (completing/completed), a BSOD can occur.
  *
  * Because WdfRequestReuse() clears WDF's internal cancellation flag, attach_ctx::canceled is
- * also set under reattach_req_lock in reattach_req_remove() and checked by on_plugin_hardware(),
+ * also set under reattach.lock in reattach_req_remove() and checked by on_plugin_hardware(),
  * on_attach_timer(), start_attach_attempts(), and send_plugin_hardware().
  *
  * If WdfTimerStop() dequeues the pending timer before its callback runs, the canceled request
@@ -1082,7 +1082,7 @@ PAGED void usbip::plugin_persistent_devices(_In_ WDFDEVICE vhci, _In_ persistent
         auto &ctx = *get_vhci_ctx(vhci);
 
         ULONG cnt{};
-        auto col = get_persistent_devices(cnt, ctx.devices_cnt);
+        auto col = get_persistent_devices(cnt, ctx.ports.total);
 
         for (ULONG i = 0; i < cnt; ++i) {
 

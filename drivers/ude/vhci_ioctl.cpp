@@ -146,7 +146,7 @@ void cancel_plugin_request(_In_ WDFREQUEST request)
 
         auto &ext = get_device_ctx_ext(mem);
         vhci::abort_pending_attach(vhci, ext);
-        KeSetEvent(&ext.cancel_done, IO_NO_INCREMENT, false);
+        KeSetEvent(&ext.attach.cancel_done, IO_NO_INCREMENT, false);
         WdfObjectDereference(mem);
 }
 
@@ -196,7 +196,7 @@ PAGED bool unmark_request_cancelable(_In_ WDFREQUEST request, _Inout_ workitem_c
 
         auto st = WdfRequestUnmarkCancelable(request);
         if (st == STATUS_CANCELLED) {
-                NT_VERIFY(KeWaitForSingleObject(&ctx.ext().cancel_done, Executive, KernelMode, false, nullptr) == STATUS_SUCCESS);
+                NT_VERIFY(KeWaitForSingleObject(&ctx.ext().attach.cancel_done, Executive, KernelMode, false, nullptr) == STATUS_SUCCESS);
                 return true;
         }
 
@@ -467,12 +467,12 @@ PAGED auto connected(
         device_state_changed(ctx.vhci, ext.attr, 0, vhci::state::connected);
 
         auto &vhci = *get_vhci_ctx(ctx.vhci);
-        if (get_flag(vhci.removing) || get_flag(ext.aborted)) {
+        if (get_flag(vhci.removing) || get_flag(ext.attach.aborted)) {
                 return STATUS_CANCELLED;
         }
 
         enum { IMPORT_TIMEOUT_SEC = 20 };
-        KEVENT* abort_events[] { &ext.abort_event, &vhci.removing_event };
+        KEVENT* abort_events[] { &ext.attach.abort_event, &vhci.removing_event };
         const io_abort abort {
                 .events = abort_events,
                 .events_cnt = ARRAYSIZE(abort_events),
@@ -483,7 +483,7 @@ PAGED auto connected(
 
         if (unmark_request_cancelable(request, ctx)) {
                 st = STATUS_CANCELLED;
-        } else if (NT_SUCCESS(st) && (get_flag(vhci.removing) || get_flag(ext.aborted))) {
+        } else if (NT_SUCCESS(st) && (get_flag(vhci.removing) || get_flag(ext.attach.aborted))) {
                 st = STATUS_CANCELLED;
         }
 
@@ -495,7 +495,7 @@ PAGED auto connected(
 
         if (get_flag(vhci.removing) ||
             WdfRequestIsCanceled(request) ||
-            get_flag(ext.aborted)) {
+            get_flag(ext.attach.aborted)) {
                 vhci::unregister_pending_attach(ctx.vhci, ext);
                 TraceDbg("req %04x, canceled before device create", ptr04x(request));
                 return STATUS_CANCELLED;
@@ -706,7 +706,7 @@ PAGED auto on_connect(
                 NT_VERIFY(NT_SUCCESS(close(ext.sock)));
                 free(ext.sock);
 
-                if (st != STATUS_CANCELLED && !get_flag(ext.aborted) && ai.ai_next) {
+                if (st != STATUS_CANCELLED && !get_flag(ext.attach.aborted) && ai.ai_next) {
                         st = connect(ctx, ext, *ai.ai_next);
                 }
         }
@@ -760,7 +760,7 @@ PAGED void NTAPI complete(_In_ WDFWORKITEM wi)
         auto st = vhci::consume_wsk_irp(ctx.vhci, ext);
         TraceDbg("%s %!STATUS!", ctx.args.function, st);
 
-        if (get_flag(vhci.removing) || get_flag(ext.aborted)) {
+        if (get_flag(vhci.removing) || get_flag(ext.attach.aborted)) {
                 st = STATUS_CANCELLED;
                 TraceDbg("req %04x, set %!STATUS!, attach aborted", ptr04x(request), st);
         } else if (auto ai = ctx.args.ai) {
@@ -789,7 +789,7 @@ PAGED void NTAPI complete(_In_ WDFWORKITEM wi)
         vhci::unregister_pending_attach(vhci_dev, ext);
         del.reset(); // run workitem_cleanup (close_socket, free addrinfo) before retry or completion
 
-        if (!NT_SUCCESS(st) && (canceled || WdfRequestIsCanceled(request) || get_flag(ext.aborted))) {
+        if (!NT_SUCCESS(st) && (canceled || WdfRequestIsCanceled(request) || get_flag(ext.attach.aborted))) {
                 st = STATUS_CANCELLED;
         }
 
@@ -1304,7 +1304,7 @@ PAGED NTSTATUS get_imported_devices(_In_ WDFREQUEST request)
         auto &ctx = *get_vhci_ctx(vhci);
         ULONG cnt = 0;
 
-        for (int port = 1; port <= ctx.devices_cnt; ++port) {
+        for (int port = 1; port <= ctx.ports.total; ++port) {
 
                 auto device = vhci::get_device(vhci, port);
                 if (!device) {
@@ -1368,7 +1368,7 @@ PAGED auto set_persistent(_In_ WDFREQUEST request)
         auto vhci = get_vhci(request);
         auto &ctx = *get_vhci_ctx(vhci);
 
-        st = validate_persistent_devices(buf, bytes, ctx.devices_cnt);
+        st = validate_persistent_devices(buf, bytes, ctx.ports.total);
         if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "validate_persistent_devices %!STATUS!, bytes %Iu", st, bytes);
                 return st;
@@ -1818,7 +1818,7 @@ PAGED auto register_subscriber(
         }
 
         fobj.process_events = true;
-        ++vhci.events_subscribers;
+        ++vhci.events.subscribers;
 
         vhci::replay_plugged_devices(device, fobj);
         return STATUS_SUCCESS;
@@ -1844,7 +1844,7 @@ PAGED void device_read(_In_ WDFQUEUE queue, _In_ WDFREQUEST request, _In_ size_t
         auto device = WdfIoQueueGetDevice(queue);
         auto &vhci = *get_vhci_ctx(device);
 
-        waitlock lck(vhci.events_lock);
+        waitlock lck(vhci.events.lock);
 
         auto st = register_subscriber(device, request, fobj, vhci);
         if (!NT_SUCCESS(st)) {
@@ -1858,7 +1858,7 @@ PAGED void device_read(_In_ WDFQUEUE queue, _In_ WDFREQUEST request, _In_ size_t
                 return;
         }
 
-        st = WdfRequestForwardToIoQueue(request, vhci.reads);
+        st = WdfRequestForwardToIoQueue(request, vhci.events.reads);
         if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "WdfRequestForwardToIoQueue %!STATUS!", st);
                 if (st == STATUS_WDF_BUSY) { // the queue is not accepting new requests, purged

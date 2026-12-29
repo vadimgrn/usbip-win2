@@ -420,7 +420,7 @@ PAGED NTSTATUS usbip::start_receive_data_irp(_In_ UDECXUSBDEVICE device)
         }
 
         dev_ref.release(); // recv_thread_function owns this reference
-        NT_VERIFY(!InterlockedExchangePointer(reinterpret_cast<PVOID*>(&dev->recv_thread), thread));
+        NT_VERIFY(!InterlockedExchangePointer(reinterpret_cast<PVOID*>(&dev->recv.thread), thread));
 
         TraceDbg("dev %04x", ptr04x(device));
         return STATUS_SUCCESS;
@@ -439,7 +439,7 @@ PAGED wdm::object_reference usbip::stop_receive_data_irp(
         auto &dev = *get_device_ctx(device);
         socket_closed = close_socket(dev.sock(), abortive);
 
-        wdm::object_reference thread(InterlockedExchangePointer(reinterpret_cast<PVOID*>(&dev.recv_thread), nullptr), false);
+        wdm::object_reference thread(InterlockedExchangePointer(reinterpret_cast<PVOID*>(&dev.recv.thread), nullptr), false);
 
         if (!thread) {
                 TraceDbg("dev %04x, was not created", ptr04x(device));

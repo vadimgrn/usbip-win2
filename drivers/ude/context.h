@@ -38,32 +38,35 @@ namespace usbip
  */
 struct vhci_ctx
 {
-        unsigned int reattach_max_attempts; // constants
-        unsigned int reattach_first_delay;
-        unsigned int reattach_max_delay;
+        struct {
+                int max_per_user; // constant, per-user non-admin port limit
+                int usb2; // constant
+                int total; // constant, usb2 + usb3 ports
 
-        int max_user_ports; // constant, per-user non-admin port limit
+                int pending_attaches_cnt;
+                UDECXUSBDEVICE *devices; // do not access directly, functions must be used
+                LIST_ENTRY pending_attaches; // device_ctx_ext::attach.entry
+                WDFSPINLOCK lock; // protects pending_attaches_cnt, devices, pending_attaches
+        } ports;
 
-        int usb2_ports; // constant
-        int devices_cnt; // constant, usb2_ports + usb3 ports
+        struct {
+                LIST_ENTRY fileobjects; // @see fileobject_ctx::entry
+                WDFQUEUE reads; // IRP_MJ_READ
+                WDFWAITLOCK lock;
+                int subscribers; // SUM(fileobject_ctx::process_events)
+        } events;
 
-        UDECXUSBDEVICE *devices; // do not access directly, functions must be used
-        WDFSPINLOCK devices_lock;
+        struct {
+                unsigned int max_attempts; // constant
+                unsigned int first_delay; // constant
+                unsigned int max_delay; // constant
+                WDFCOLLECTION requests; // WDFREQUEST
+                WDFSPINLOCK lock;
+        } reattach;
 
-        LIST_ENTRY fileobjects; // @see fileobject_ctx::entry
-        WDFQUEUE reads; // IRP_MJ_READ
-        int events_subscribers; // SUM(fileobject_ctx::process_events)
-        WDFWAITLOCK events_lock;
         WDFWAITLOCK ude_lock; // serializes device create/plug-in against plugout_hardware
-
-        LIST_ENTRY pending_attaches; // device_ctx_ext::attach_entry, protected by devices_lock
-        int pending_attaches_cnt; // protected by devices_lock
-
         WDFIOTARGET target_self;
         WDFDEVICE shutdown_device; // handles WdfDeviceShutdown
-
-        WDFCOLLECTION reattach_req; // WDFREQUEST
-        WDFSPINLOCK reattach_req_lock;
 
         LONG source_id_counter; // monotonic generator for non-zero device_attributes::source_id
         LONG removing; // use set_flag/get_flag
@@ -129,13 +132,15 @@ struct device_ctx_ext
         wsk::SOCKET *sock;
         device_attributes attr;
 
-        LIST_ENTRY attach_entry; // vhci_ctx::pending_attaches, protected by vhci_ctx::devices_lock
-        IRP *wsk_irp; // active async WskGetAddressInfo/WskConnect IRP, protected by vhci_ctx::devices_lock
-        ULONG wsk_irp_refs; // 1 (owner) + active IoCancelIrp callers, protected by vhci_ctx::devices_lock
-        bool irp_canceled; // protected by vhci_ctx::devices_lock
-        KEVENT abort_event; // signaled on attach abort/cancel
-        KEVENT cancel_done; // signaled once EvtRequestCancel finishes accessing WDFREQUEST
-        LONG aborted; // set on cancel, session logoff, or driver removal; use set_flag/get_flag
+        struct {
+                LIST_ENTRY entry; // vhci_ctx::ports.pending_attaches, protected by vhci_ctx::ports.lock
+                IRP *wsk_irp; // active async WskGetAddressInfo/WskConnect IRP, protected by vhci_ctx::ports.lock
+                ULONG wsk_irp_refs; // 1 (owner) + active IoCancelIrp callers, protected by vhci_ctx::ports.lock
+                bool irp_canceled; // protected by vhci_ctx::ports.lock
+                KEVENT abort_event; // signaled on attach abort/cancel
+                KEVENT cancel_done; // signaled once EvtRequestCancel finishes accessing WDFREQUEST
+                LONG aborted; // set on cancel, session logoff, or driver removal; use set_flag/get_flag
+        } attach;
 };
 
 /*
@@ -207,45 +212,48 @@ struct device_ctx
         device_isolation_ctx *iso; // non-null if isolated, WDF context on UDECXUSBDEVICE
 
         UINT64 id; // monotonic non-zero per-device id for ude_filter -> vhci requests
-
-        LIST_ENTRY endpoints; // head for endpoint_ctx::entry, protected by endpoint_list_lock
-        WDFSPINLOCK endpoint_list_lock; // for endpoint_ctx::entry
-
-        LIST_ENTRY requests; // list head, requests that are waiting for USBIP_RET_SUBMIT from a server
-        KSPIN_LOCK requests_lock; // embedded so it stays valid while a WdfObjectReference keeps device alive
-
-        WDFTIMER request_timeout_timer;
-        ULONGLONG next_timeout; // earliest armed deadline in 100ns units, protected by requests_lock
-
-        // requests whose terminal state is ready are completed by request_completion_dpc
-        LIST_ENTRY request_completions; // protected by requests_lock
-        WDFDPC request_completion_dpc;
-        ULONG active_sent_requests; // protected by requests_lock
-        KEVENT sent_requests_drained; // signaled when active_sent_requests == 0
-
-        // statistics
-        LONG64 sent_requests; // were sent successfully
-        UINT64 cancelable_requests; // marked as
-
-        union {
-                _KTHREAD *recv_thread;
-                ring_buffer_data *recv_buf;
-        };
-
-        int port; // vhci_ctx.devices[port - 1]
+        int port; // vhci_ctx::ports.devices[port - 1]
         seqnum_t seqnum; // @see next_seqnum
+        USHORT bcdUSB; // USB_DEVICE_DESCRIPTOR.bcdUSB
 
-        SLIST_HEADER pending_sends;
-        EX_RUNDOWN_REF sends_rundown;
-        LONG sending;
+        struct {
+                LIST_ENTRY list; // head for endpoint_ctx::entry, protected by lock
+                WDFSPINLOCK lock; // for endpoint_ctx::entry
+                EX_RUNDOWN_REF rundown;
+                LONG configured; // UdecxUsbEndpointCreate succeeded or endpoints_configure ran, use set_flag/get_flag
+                ude_config_state config_state;
+        } endpoints;
 
-        EX_RUNDOWN_REF endpoint_rundown;
-        LONG udecx_endpoints_configured; // UdecxUsbEndpointCreate succeeded or endpoints_configure ran, use set_flag/get_flag
-        ude_config_state config_state;
-        LONG recv_aborted; // fatal WSK event receive/disconnect latch, use set_flag/get_flag
+        struct {
+                LIST_ENTRY sent; // requests waiting for USBIP_RET_SUBMIT from a server, protected by lock
+                LIST_ENTRY completions; // requests ready for completion_dpc, protected by lock
+                KSPIN_LOCK lock; // embedded so it stays valid while a WdfObjectReference keeps device alive
+
+                WDFTIMER timeout_timer;
+                ULONGLONG next_timeout; // earliest armed deadline in 100ns units, protected by lock
+
+                WDFDPC completion_dpc;
+                ULONG active_sent; // protected by lock
+                KEVENT drained_event; // signaled when active_sent == 0
+
+                UINT64 cancelable_cnt; // statistics: marked as cancelable
+        } requests;
+
+        struct {
+                SLIST_HEADER pending;
+                EX_RUNDOWN_REF rundown;
+                LONG64 sent_cnt; // statistics: requests sent successfully
+                LONG active;
+        } sends;
+
+        struct {
+                _KTHREAD *thread; // IRP mode
+                ring_buffer_data *buf; // WSK events mode
+                LONG aborted; // WSK events mode: fatal receive/disconnect latch, use set_flag/get_flag
+        } recv;
+
         WDFWAITLOCK state_lock; // serializes plug-in/receive startup against detach
         LONG unplugged; // initiated detach that may still be ongoing, use set_flag/get_flag
-        USHORT bcdUSB; // USB_DEVICE_DESCRIPTOR.bcdUSB
         bool plugged; // protected by state_lock
 };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(device_ctx, get_device_ctx)
@@ -273,7 +281,7 @@ struct endpoint_ctx
         };
 
         USBD_PIPE_HANDLE PipeHandle;
-        LIST_ENTRY entry; // head is device_ctx::endpoints, protected by device_ctx::endpoint_list_lock
+        LIST_ENTRY entry; // head is device_ctx::endpoints.list, protected by device_ctx::endpoints.lock
 };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(endpoint_ctx, get_endpoint_ctx)
 
@@ -292,8 +300,8 @@ inline auto& get_endpoint(_In_ WDFQUEUE queue)
  */
 struct request_ctx
 {
-        LIST_ENTRY entry; // head is device_ctx::requests
-        LIST_ENTRY completion_entry; // head is device_ctx::request_completions
+        LIST_ENTRY entry; // head is device_ctx::requests.sent
+        LIST_ENTRY completion_entry; // head is device_ctx::requests.completions
 
         UDECXUSBDEVICE device; // owns one WdfObjectReference until popped for completion
         seqnum_t seqnum;
@@ -304,7 +312,7 @@ struct request_ctx
         NTSTATUS completion_status;
         bool cancelable;
         bool cancel_callback_pending; // WdfRequestUnmarkCancelable returned STATUS_CANCELLED; wait for EvtRequestCancel
-        bool unlinking; // CMD_UNLINK initiated; still in device_ctx::requests awaiting RET_SUBMIT or RET_UNLINK
+        bool unlinking; // CMD_UNLINK initiated; still in device_ctx::requests.sent awaiting RET_SUBMIT or RET_UNLINK
         bool send_completion_pending;
         bool response_in_progress;
         bool terminal;
@@ -338,9 +346,9 @@ inline auto get_vhci(_In_ WDFREQUEST request)
  */
 struct fileobject_ctx
 {
-        LIST_ENTRY entry; // head is vhci_ctx::fileobjects
+        LIST_ENTRY entry; // head is vhci_ctx::events.fileobjects
         WDFCOLLECTION events; // WDFMEMORY(device_state_ex) that are waiting for IRP_MJ_READ
-        bool process_events; // if IRP_MJ_READ was issued, see vhci_ctx::events_subscribers
+        bool process_events; // if IRP_MJ_READ was issued, see vhci_ctx::events.subscribers
         vhci::device_owner owner; // Terminal Server session and user SID of the subscriber, set on the first IRP_MJ_READ
         bool is_admin; // whether subscriber has administrative privileges
 };

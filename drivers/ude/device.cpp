@@ -66,7 +66,7 @@ void device_cleanup(_In_ WDFOBJECT object)
         auto &dev = *get_device_ctx(object); // is a UDECXUSBDEVICE
 
         Trace(TRACE_LEVEL_INFORMATION, "dev %04x, cancelable(%I64u) / sent(%I64d) requests",
-                ptr04x(object), dev.cancelable_requests, dev.sent_requests);
+                ptr04x(object), dev.requests.cancelable_cnt, dev.sends.sent_cnt);
 
         if (auto &h = dev.ctx_ext) { // the parent is vhci controller
                 WdfObjectDelete(h);
@@ -74,15 +74,16 @@ void device_cleanup(_In_ WDFOBJECT object)
         }
 
         // all resources must be freed
-        NT_ASSERT(IsListEmpty(&dev.endpoints));
-        NT_ASSERT(empty(&dev.pending_sends));
-        NT_ASSERT(IsListEmpty(&dev.requests));
-        NT_ASSERT(IsListEmpty(&dev.request_completions));
-        NT_ASSERT(!dev.active_sent_requests);
-        NT_ASSERT(!dev.next_timeout);
+        NT_ASSERT(IsListEmpty(&dev.endpoints.list));
+        NT_ASSERT(empty(&dev.sends.pending));
+        NT_ASSERT(IsListEmpty(&dev.requests.sent));
+        NT_ASSERT(IsListEmpty(&dev.requests.completions));
+        NT_ASSERT(!dev.requests.active_sent);
+        NT_ASSERT(!dev.requests.next_timeout);
         NT_ASSERT(get_flag(dev.unplugged));
         NT_ASSERT(!dev.port);
-        NT_ASSERT(!dev.recv_thread);
+        NT_ASSERT(!dev.recv.thread);
+        NT_ASSERT(!dev.recv.buf);
 }
 
 /*
@@ -282,7 +283,7 @@ void cancel_queued_request(_In_ WDFQUEUE queue, _In_ WDFREQUEST request)
  * it can be called concurrently from UDECX_USB_ENDPOINT_CALLBACKS.EvtUsbEndpointPurge.
  * If set SynchronizationScopeDevice for UDECXUSBENDPOINT, UdecxUsbEndpointCreate
  * will return STATUS_WDF_SYNCHRONIZATION_SCOPE_INVALID. For these reasons,
- * device_ctx.pending_sends is used to serialize WskSend calls.
+ * device_ctx::sends.pending is used to serialize WskSend calls.
  *
  * Using power-managed queues for I/O requests that require the device to be in its working state,
  * and using queues that are not power-managed for all other requests.
@@ -331,7 +332,7 @@ PAGED auto create_endpoint(
         result = WDF_NO_HANDLE;
 
         auto &dev = *get_device_ctx(device);
-        rundown_guard ep_guard(dev.endpoint_rundown);
+        rundown_guard ep_guard(dev.endpoints.rundown);
         if (!ep_guard || get_flag(dev.unplugged)) {
                 TraceDbg("dev %04x, unplugged", ptr04x(device));
                 return STATUS_DEVICE_NOT_CONNECTED;
@@ -357,7 +358,7 @@ PAGED auto create_endpoint(
                 Trace(TRACE_LEVEL_ERROR, "UdecxUsbEndpointCreate %!STATUS!", st);
                 return st;
         }
-        set_flag(dev.udecx_endpoints_configured);
+        set_flag(dev.endpoints.configured);
         wdf::object_delete ep_ptr(ep);
 
         auto &endp = *get_endpoint_ctx(ep);
@@ -453,7 +454,7 @@ PAGED NTSTATUS default_endpoint_add(_In_ UDECXUSBDEVICE dev, _In_ _UDECXUSBENDPO
  *
  * Function drivers that submit URBs directly to the USBHUB3 PDO (e.g. NDIS-WDM miniports)
  * bypass the upper filter, so DeviceConfigurationChange sends SET_CONFIGURATION directly.
- * filter_request.cpp correlates requests via device_ctx::config_state and
+ * filter_request.cpp correlates requests via device_ctx::endpoints.config_state and
  * query_config_seq, deduplicating paired paths while still handling composite devices,
  * independent same-value selections, PipeHandle updates, and SELECT_INTERFACE.
  *
@@ -468,7 +469,7 @@ void endpoints_configure(
 {
         NT_ASSERT(!has_urb(request)); // but MajorFunction == IRP_MJ_INTERNAL_DEVICE_CONTROL
         auto &dev = *get_device_ctx(device);
-        set_flag(dev.udecx_endpoints_configured);
+        set_flag(dev.endpoints.configured);
 
         if (auto n = params->EndpointsToConfigureCount) {
                 TraceDbg("dev %04x, EndpointsToConfigure[%lu]%!BIN!", ptr04x(device), n,
@@ -484,11 +485,11 @@ void endpoints_configure(
 
         switch (params->ConfigureType) {
         case UdecxEndpointsConfigureTypeDeviceInitialize: // for internal use, can be called several times
-                dev.config_state.clear_unclaimed();
+                dev.endpoints.config_state.clear_unclaimed();
                 TraceDbg("dev %04x, DeviceInitialize", ptr04x(device));
                 break;
         case UdecxEndpointsConfigureTypeDeviceConfigurationChange:
-                dev.config_state.clear_unclaimed();
+                dev.endpoints.config_state.clear_unclaimed();
                 TraceDbg("dev %04x, ConfigurationValue %d", ptr04x(device), params->NewConfigurationValue);
 
                 if (get_flag(dev.unplugged)) {
@@ -524,7 +525,7 @@ void endpoints_configure(
                           ptr04x(device), params->InterfaceNumber, params->NewInterfaceSetting);
                 break;
         case UdecxEndpointsConfigureTypeEndpointsReleasedOnly:
-                dev.config_state.clear_unclaimed();
+                dev.endpoints.config_state.clear_unclaimed();
                 TraceDbg("dev %04x, EndpointsReleasedOnly", ptr04x(device)); // WdfObjectDelete(ReleasedEndpoints[i]) can cause BSOD
                 break;
         }
@@ -622,14 +623,14 @@ PAGED auto init_device(_In_ UDECXUSBDEVICE device, _Inout_ device_ctx &dev)
         dev.id = static_cast<UINT64>(InterlockedIncrement64(&dev_id));
         NT_ASSERT(dev.id);
 
-        InitializeListHead(&dev.endpoints);
-        InitializeListHead(&dev.requests);
-        InitializeListHead(&dev.request_completions);
-        KeInitializeSpinLock(&dev.requests_lock);
-        KeInitializeEvent(&dev.sent_requests_drained, NotificationEvent, true);
-        InitializeSListHead(&dev.pending_sends);
-        ExInitializeRundownProtection(&dev.sends_rundown);
-        ExInitializeRundownProtection(&dev.endpoint_rundown);
+        InitializeListHead(&dev.endpoints.list);
+        InitializeListHead(&dev.requests.sent);
+        InitializeListHead(&dev.requests.completions);
+        KeInitializeSpinLock(&dev.requests.lock);
+        KeInitializeEvent(&dev.requests.drained_event, NotificationEvent, true);
+        InitializeSListHead(&dev.sends.pending);
+        ExInitializeRundownProtection(&dev.sends.rundown);
+        ExInitializeRundownProtection(&dev.endpoints.rundown);
 
         WDF_OBJECT_ATTRIBUTES attr;
         WDF_OBJECT_ATTRIBUTES_INIT(&attr);
@@ -641,7 +642,7 @@ PAGED auto init_device(_In_ UDECXUSBDEVICE device, _Inout_ device_ctx &dev)
                 return st;
         }
 
-        st = create_spin_lock(&dev.endpoint_list_lock, device);
+        st = create_spin_lock(&dev.endpoints.lock, device);
         if (!NT_SUCCESS(st)) {
                 return st;
         }
@@ -906,8 +907,8 @@ PAGED wdm::object_reference usbip::device::detach(
                 thread = f(device, socket_closed, abortive);
         }
 
-        ExWaitForRundownProtectionRelease(&dev.sends_rundown); // cannot send after that
-        ExWaitForRundownProtectionRelease(&dev.endpoint_rundown); // cannot create endpoints after that
+        ExWaitForRundownProtectionRelease(&dev.sends.rundown); // cannot send after that
+        ExWaitForRundownProtectionRelease(&dev.endpoints.rundown); // cannot create endpoints after that
         cancel_all_sent_requests(dev);
         stop_request_timeout_timer(dev);
         flush_request_completions(dev);
@@ -929,7 +930,7 @@ PAGED wdm::object_reference usbip::device::detach(
 
         if (plugout_and_delete) {
                 if (was_plugged) {
-                        auto force_delete = !get_flag(dev.udecx_endpoints_configured);
+                        auto force_delete = !get_flag(dev.endpoints.configured);
                         ::plugout_and_delete(vhci, device, ext.attr, port, force_delete);
                 } else {
                         WdfObjectDelete(device);

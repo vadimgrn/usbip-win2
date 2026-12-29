@@ -65,7 +65,7 @@ auto received(_In_ UDECXUSBDEVICE device, _Inout_ device_ctx &dev, _In_ const ch
         NT_ASSERT(len);
 
         header hdr;
-        ring_buffer rb(dev.recv_buf);
+        ring_buffer rb(dev.recv.buf);
         NT_ASSERT(rb.capacity() >= sizeof(hdr));
 
         for (auto has_hdr = rb.peek(hdr); len || has_hdr; has_hdr = rb.peek(hdr)) {
@@ -94,12 +94,12 @@ auto received(_In_ UDECXUSBDEVICE device, _Inout_ device_ctx &dev, _In_ const ch
 
                 if (rb.capacity() < pdu_size) [[unlikely]] {
 
-                        auto st = realloc(dev.recv_buf, pdu_size);
+                        auto st = realloc(dev.recv.buf, pdu_size);
                         if (!NT_SUCCESS(st)) {
                                 return false;
                         }
 
-                        rb = ring_buffer(dev.recv_buf);
+                        rb = ring_buffer(dev.recv.buf);
                         TraceDbg("dev %04x, ring buffer capacity %Iu", ptr04x(device), rb.capacity());
 
                         if (auto n = rb.write(data, len)) {
@@ -124,7 +124,7 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 void schedule_async_reattach(_In_ UDECXUSBDEVICE device, _Inout_ device_ctx &dev)
 {
-        if (!set_flag(dev.recv_aborted) && !get_flag(dev.unplugged)) {
+        if (!set_flag(dev.recv.aborted) && !get_flag(dev.unplugged)) {
                 TraceDbg("dev %04x, detaching", ptr04x(device));
                 device::async_detach_and_delete(device, true);
         }
@@ -150,7 +150,7 @@ auto wsk_receive(
                           BytesIndicated, wsk::ReceiveEventFlags(buf, sizeof(buf), Flags));
         }
 
-        if (get_flag(dev.unplugged) || get_flag(dev.recv_aborted)) {
+        if (get_flag(dev.unplugged) || get_flag(dev.recv.aborted)) {
                 *BytesAccepted = BytesIndicated;
                 return STATUS_SUCCESS;
         }
@@ -243,7 +243,7 @@ PAGED NTSTATUS usbip::events::start_receive_data(_In_ UDECXUSBDEVICE device)
         PAGED_CODE();
         auto &dev = *get_device_ctx(device);
 
-        auto st = realloc(dev.recv_buf, 1); // single page, for the beginning
+        auto st = realloc(dev.recv.buf, 1); // single page, for the beginning
         if (!NT_SUCCESS(st)) {
                 return st;
         }
@@ -251,7 +251,7 @@ PAGED NTSTATUS usbip::events::start_receive_data(_In_ UDECXUSBDEVICE device)
         st = wsk::event_callback_control(dev.sock(), wsk_event_mask, false);
         if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "event_callback_control %!STATUS!", st);
-                free(dev.recv_buf);
+                free(dev.recv.buf);
         }
         return st;
 }
@@ -275,7 +275,7 @@ PAGED wdm::object_reference usbip::events::stop_receive_data(
 
         socket_closed = close_socket(dev.sock(), abortive);
 
-        if (auto &buf = dev.recv_buf) {
+        if (auto &buf = dev.recv.buf) {
                 TraceDbg("ring buffer capacity %Iu", buf->capacity);
                 free(buf);
         }

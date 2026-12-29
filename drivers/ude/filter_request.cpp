@@ -80,7 +80,7 @@ void update_pipe_properties(
                 }
                 auto endp = get_endpoint_ctx(endp_ref.get<UDECXUSBENDPOINT>());
 
-                wdf::spinlock lck(dev.endpoint_list_lock);
+                wdf::spinlock lck(dev.endpoints.lock);
 
                 TraceDbg("pipes[%lu], EndpointAddress %#x{%s %s[%d]} -> PipeHandle %04x (was %04x)",
                         i, pipe.endpoint_address, usbd_pipe_type_str(usb_endpoint_type(endp->descriptor)),
@@ -154,7 +154,7 @@ NTSTATUS do_handle_usb_request(_In_ WDFDEVICE vhci, _In_ WDFREQUEST request)
         case filter_usb_op::select_configuration: {
                 update_pipe_properties(dev, in->pipes, in->pipe_count);
                 auto &sc = in->select_configuration;
-                if (dev.config_state.claim(sc.config_value, sc.has_before_seq, sc.before_seq)) {
+                if (dev.endpoints.config_state.claim(sc.config_value, sc.has_before_seq, sc.before_seq)) {
                         TraceDbg("dev %04x, ConfigurationValue %d already set via UDE (before_seq %I64u, valid %!bool!)",
                                  ptr04x(hdev), sc.config_value, sc.before_seq, sc.has_before_seq);
                         return STATUS_SUCCESS;
@@ -165,7 +165,7 @@ NTSTATUS do_handle_usb_request(_In_ WDFDEVICE vhci, _In_ WDFREQUEST request)
                 if (in->pipe_count) {
                         return STATUS_INVALID_PARAMETER;
                 }
-                auto seq = dev.config_state.seq();
+                auto seq = dev.endpoints.config_state.seq();
 
                 vhci::ioctl::filter_usb_request *out{};
                 constexpr auto out_sz = out->query_config_seq_output_size();

@@ -27,7 +27,7 @@ struct wsk_context
         WDFREQUEST request; // can be WDF_NO_HANDLE
         Mdl mdl_buf; // describes URB_FROM_IRP()->TransferBuffer(MDL)
 
-        SLIST_ENTRY entry; // head is device_ctx::pending_sends
+        SLIST_ENTRY entry; // head is device_ctx::sends.pending
         WSK_BUF wsk_buf; // .Mdl used to point to mdl_hdr or mdl_buf
 
         // preallocated data

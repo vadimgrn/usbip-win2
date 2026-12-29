@@ -35,10 +35,12 @@ struct device_isolation_ctx
 {
         LONG volume_letters['Z' - 'A' + 1]; // HarddiskVolume number indexed by drive letter 'A'..'Z'
 
-        FAST_MUTEX pdo_props_lock;
-        DEVICE_OBJECT *usb_pdo; // referenced USB PDO, protected by pdo_props_lock
-        LIST_ENTRY child_pdos; // child_pdo_entry list for \Driver\usbccgp MI_xx PDOs, protected by pdo_props_lock
-        wchar_t pdo_instance_id[max_device_id_len]; // DEVPKEY_Device_InstanceId of USB PDO
+        struct {
+                FAST_MUTEX lock;
+                DEVICE_OBJECT *usb_pdo; // referenced USB PDO, protected by lock
+                LIST_ENTRY child_pdos; // child_pdo_entry list for \Driver\usbccgp MI_xx PDOs, protected by lock
+                wchar_t instance_id[max_device_id_len]; // DEVPKEY_Device_InstanceId of USB PDO
+        } pdo;
 
         LONG filter_verified; // ude_filter verified port & PDO via INTERNAL_GET_PORT_ISOLATION
 };
@@ -60,9 +62,11 @@ struct vhci_volume_ctx
         EX_RUNDOWN_REF rundown;
         KEVENT stop_event;
 
-        KEVENT sweep_lock; // embedded SynchronizationEvent so cleanup works after KMDF disposes children
-        LIST_ENTRY sweep_list; // pending_letter_sweep list, protected by sweep_lock
-        WDFTIMER sweep_timer;
+        struct {
+                KEVENT lock; // embedded SynchronizationEvent so cleanup works after KMDF disposes children
+                LIST_ENTRY list; // pending_letter_sweep list, protected by lock
+                WDFTIMER timer;
+        } sweep;
 };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(vhci_volume_ctx, get_vhci_volume_ctx)
 
@@ -206,12 +210,12 @@ void destroy_device_isolation(_In_ WDFOBJECT object)
                 return;
         }
 
-        if (auto &pdo = iso->usb_pdo) {
+        if (auto &pdo = iso->pdo.usb_pdo) {
                 ObDereferenceObjectDeferDelete(pdo);
                 pdo = nullptr;
         }
 
-        free_child_pdos(iso->child_pdos);
+        free_child_pdos(iso->pdo.child_pdos);
 }
 
 _IRQL_requires_same_
@@ -493,14 +497,14 @@ PAGED void copy_pdo_props(_Inout_ device_isolation_ctx &iso, _Out_ pdo_props_sna
         snap = {};
 
         {
-                wdm::fast_mutex lck(iso.pdo_props_lock);
-                RtlCopyMemory(snap.expected_buf, iso.pdo_instance_id, sizeof(snap.expected_buf));
-                if (iso.usb_pdo) {
-                        snap.usb_pdo.reset(iso.usb_pdo);
+                wdm::fast_mutex lck(iso.pdo.lock);
+                RtlCopyMemory(snap.expected_buf, iso.pdo.instance_id, sizeof(snap.expected_buf));
+                if (iso.pdo.usb_pdo) {
+                        snap.usb_pdo.reset(iso.pdo.usb_pdo);
                 }
 
-                for (auto e = iso.child_pdos.Flink;
-                     e != &iso.child_pdos && snap.child_pdo_cnt < pdo_props_snapshot::max_child_pdos;
+                for (auto e = iso.pdo.child_pdos.Flink;
+                     e != &iso.pdo.child_pdos && snap.child_pdo_cnt < pdo_props_snapshot::max_child_pdos;
                      e = e->Flink) {
                         auto item = CONTAINING_RECORD(e, child_pdo_entry, entry);
                         if (item->pdo) {
@@ -872,7 +876,7 @@ PAGED wdf::ObjectRef find_volume_device(
         harden_st = STATUS_SUCCESS;
         transient_error = false;
 
-        for (int port = 1; port <= vhci.devices_cnt; ++port) {
+        for (int port = 1; port <= vhci.ports.total; ++port) {
 
                 if (get_flag(vhci.removing)) {
                         break;
@@ -955,7 +959,7 @@ void cleanup_letter_sweep_timer(_In_ WDFOBJECT timer)
 {
         if (auto tc = get_sweep_timer_ctx(timer); tc && tc->vol) {
                 InterlockedCompareExchangePointer(
-                        reinterpret_cast<void* volatile*>(&tc->vol->sweep_timer), nullptr, timer);
+                        reinterpret_cast<void* volatile*>(&tc->vol->sweep.timer), nullptr, timer);
         }
 }
 
@@ -967,8 +971,8 @@ PAGED void drain_letter_sweeps(_Inout_ vhci_volume_ctx &vol)
 
         LIST_ENTRY doomed;
         {
-                event_lock lck(vol.sweep_lock);
-                splice_list(vol.sweep_list, doomed);
+                event_lock lck(vol.sweep.lock);
+                splice_list(vol.sweep.list, doomed);
         }
 
         free_letter_sweeps(doomed);
@@ -999,9 +1003,9 @@ PAGED void NTAPI on_letter_sweep_timer(_In_ WDFTIMER timer)
         bool has_remaining{};
 
         {
-                event_lock lck(vol.sweep_lock);
+                event_lock lck(vol.sweep.lock);
 
-                for (auto e = vol.sweep_list.Flink; e != &vol.sweep_list; ) {
+                for (auto e = vol.sweep.list.Flink; e != &vol.sweep.list; ) {
                         auto next = e->Flink;
                         auto item = CONTAINING_RECORD(e, pending_letter_sweep, entry);
                         auto &dev = *get_device_ctx(item->device);
@@ -1047,13 +1051,13 @@ PAGED void NTAPI on_letter_sweep_timer(_In_ WDFTIMER timer)
                 }
 
                 auto sweep_timer = static_cast<WDFTIMER>(InterlockedCompareExchangePointer(
-                        reinterpret_cast<void* volatile*>(&vol.sweep_timer), nullptr, nullptr));
+                        reinterpret_cast<void* volatile*>(&vol.sweep.timer), nullptr, nullptr));
 
                 if (has_remaining && sweep_timer && !get_flag(vhci.removing) && !KeReadStateEvent(&vol.stop_event)) {
                         WdfTimerStart(sweep_timer, WDF_REL_TIMEOUT_IN_MS(next_delay_ms));
-                } else if (!IsListEmpty(&vol.sweep_list)) {
+                } else if (!IsListEmpty(&vol.sweep.list)) {
                         LIST_ENTRY rest;
-                        splice_list(vol.sweep_list, rest);
+                        splice_list(vol.sweep.list, rest);
                         while (!IsListEmpty(&rest)) {
                                 InsertTailList(&doomed, RemoveHeadList(&rest));
                         }
@@ -1113,17 +1117,17 @@ PAGED void remove_nt_device_global_drive_letter(
                 return;
         }
 
-        event_lock lck(vol.sweep_lock);
+        event_lock lck(vol.sweep.lock);
 
         auto sweep_timer = static_cast<WDFTIMER>(InterlockedCompareExchangePointer(
-                reinterpret_cast<void* volatile*>(&vol.sweep_timer), nullptr, nullptr));
+                reinterpret_cast<void* volatile*>(&vol.sweep.timer), nullptr, nullptr));
 
         if (!sweep_timer || get_flag(vhci.removing) || get_flag(dev.unplugged) || KeReadStateEvent(&vol.stop_event)) {
                 return;
         }
 
         bool found{};
-        for (auto e = vol.sweep_list.Flink; e != &vol.sweep_list; e = e->Flink) {
+        for (auto e = vol.sweep.list.Flink; e != &vol.sweep.list; e = e->Flink) {
                 auto item = CONTAINING_RECORD(e, pending_letter_sweep, entry);
                 UNICODE_STRING existing;
                 if (item->device == hdev &&
@@ -1141,7 +1145,7 @@ PAGED void remove_nt_device_global_drive_letter(
                 auto item = mem.release<pending_letter_sweep>();
                 WdfObjectReference(hdev);
                 item->device = hdev;
-                InsertTailList(&vol.sweep_list, &item->entry);
+                InsertTailList(&vol.sweep.list, &item->entry);
         }
 
         WdfTimerStart(sweep_timer, WDF_REL_TIMEOUT_IN_MS(50));
@@ -1303,7 +1307,7 @@ PAGED NTSTATUS find_device_by_pdo_link(
                 }
         }
 
-        for (int port = 1; port <= vhci.devices_cnt; ++port) {
+        for (int port = 1; port <= vhci.ports.total; ++port) {
 
                 if (get_flag(vhci.removing)) {
                         break;
@@ -1675,8 +1679,8 @@ PAGED NTSTATUS usbip::session::init_device_isolation(_In_ UDECXUSBDEVICE device)
                 return st;
         }
 
-        ExInitializeFastMutex(&iso->pdo_props_lock);
-        InitializeListHead(&iso->child_pdos);
+        ExInitializeFastMutex(&iso->pdo.lock);
+        InitializeListHead(&iso->pdo.child_pdos);
         dev.iso = iso;
         return STATUS_SUCCESS;
 }
@@ -1702,9 +1706,9 @@ PAGED bool usbip::session::save_pdo_properties(
 
                 bool added{};
                 {
-                        wdm::fast_mutex lck(iso->pdo_props_lock);
+                        wdm::fast_mutex lck(iso->pdo.lock);
                         bool exists{};
-                        for (auto e = iso->child_pdos.Flink; e != &iso->child_pdos; e = e->Flink) {
+                        for (auto e = iso->pdo.child_pdos.Flink; e != &iso->pdo.child_pdos; e = e->Flink) {
                                 if (CONTAINING_RECORD(e, child_pdo_entry, entry)->pdo == pdo) {
                                         exists = true;
                                         break;
@@ -1715,7 +1719,7 @@ PAGED bool usbip::session::save_pdo_properties(
                                 auto item = mem.release<child_pdo_entry>();
                                 ObReferenceObject(pdo);
                                 item->pdo = pdo;
-                                InsertTailList(&iso->child_pdos, &item->entry);
+                                InsertTailList(&iso->pdo.child_pdos, &item->entry);
                                 added = true;
                         }
                 }
@@ -1745,11 +1749,11 @@ PAGED bool usbip::session::save_pdo_properties(
         DEVICE_OBJECT *old_pdo;
         LIST_ENTRY old_children;
         {
-                wdm::fast_mutex lck(iso->pdo_props_lock);
-                RtlCopyMemory(iso->pdo_instance_id, inst_buf, sizeof(iso->pdo_instance_id));
-                old_pdo = iso->usb_pdo;
-                iso->usb_pdo = pdo;
-                splice_list(iso->child_pdos, old_children);
+                wdm::fast_mutex lck(iso->pdo.lock);
+                RtlCopyMemory(iso->pdo.instance_id, inst_buf, sizeof(iso->pdo.instance_id));
+                old_pdo = iso->pdo.usb_pdo;
+                iso->pdo.usb_pdo = pdo;
+                splice_list(iso->pdo.child_pdos, old_children);
         }
 
         if (old_pdo) {
@@ -1774,11 +1778,11 @@ PAGED void usbip::session::clear_pdo_properties(_Inout_ device_ctx &dev)
         DEVICE_OBJECT *old_pdo;
         LIST_ENTRY old_children;
         {
-                wdm::fast_mutex lck(iso->pdo_props_lock);
-                *iso->pdo_instance_id = L'\0';
-                old_pdo = iso->usb_pdo;
-                iso->usb_pdo = nullptr;
-                splice_list(iso->child_pdos, old_children);
+                wdm::fast_mutex lck(iso->pdo.lock);
+                *iso->pdo.instance_id = L'\0';
+                old_pdo = iso->pdo.usb_pdo;
+                iso->pdo.usb_pdo = nullptr;
+                splice_list(iso->pdo.child_pdos, old_children);
         }
 
         if (old_pdo) {
@@ -1930,9 +1934,8 @@ PAGED NTSTATUS usbip::session::register_volume_notification(_In_ WDFDEVICE vhci)
 
         ExInitializeRundownProtection(&ctx->rundown);
         KeInitializeEvent(&ctx->stop_event, NotificationEvent, false);
-        KeInitializeEvent(&ctx->sweep_lock, SynchronizationEvent, true);
-        InitializeListHead(&ctx->sweep_list);
-
+        KeInitializeEvent(&ctx->sweep.lock, SynchronizationEvent, true);
+        InitializeListHead(&ctx->sweep.list);
         WDF_TIMER_CONFIG tcfg;
         WDF_TIMER_CONFIG_INIT(&tcfg, on_letter_sweep_timer);
         tcfg.TolerableDelay = TolerableDelayUnlimited;
@@ -1944,12 +1947,12 @@ PAGED NTSTATUS usbip::session::register_volume_notification(_In_ WDFDEVICE vhci)
         tattr.ExecutionLevel = WdfExecutionLevelPassive;
         tattr.EvtCleanupCallback = cleanup_letter_sweep_timer;
 
-        st = WdfTimerCreate(&tcfg, &tattr, &ctx->sweep_timer);
+        st = WdfTimerCreate(&tcfg, &tattr, &ctx->sweep.timer);
         if (!NT_SUCCESS(st)) {
-                Trace(TRACE_LEVEL_ERROR, "WdfTimerCreate(sweep_timer) %!STATUS!", st);
+                Trace(TRACE_LEVEL_ERROR, "WdfTimerCreate(sweep.timer) %!STATUS!", st);
                 return st;
         }
-        get_sweep_timer_ctx(ctx->sweep_timer)->vol = ctx;
+        get_sweep_timer_ctx(ctx->sweep.timer)->vol = ctx;
 
         auto drv = WdfDeviceGetDriver(vhci);
         auto drvobj = WdfDriverWdmGetDriverObject(drv);
@@ -1989,7 +1992,7 @@ PAGED void usbip::session::stop_volume_notification(_In_ WDFDEVICE vhci)
                 KeSetEvent(&ctx->stop_event, IO_NO_INCREMENT, false);
                 if (rundown_guard guard(ctx->rundown); guard) {
                         if (auto timer = static_cast<WDFTIMER>(InterlockedCompareExchangePointer(
-                                        reinterpret_cast<void* volatile*>(&ctx->sweep_timer), nullptr, nullptr))) {
+                                        reinterpret_cast<void* volatile*>(&ctx->sweep.timer), nullptr, nullptr))) {
                                 WdfTimerStop(timer, true);
                         }
                 }
@@ -2041,7 +2044,7 @@ PAGED void usbip::session::unregister_volume_notification(_In_ WDFDEVICE vhci)
         }
 
         if (auto timer = static_cast<WDFTIMER>(InterlockedExchangePointer(
-                        reinterpret_cast<void* volatile*>(&ctx->sweep_timer), nullptr))) {
+                        reinterpret_cast<void* volatile*>(&ctx->sweep.timer), nullptr))) {
                 WdfTimerStop(timer, true);
                 WdfObjectDelete(timer);
         }

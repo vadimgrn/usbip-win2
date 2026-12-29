@@ -69,9 +69,9 @@ void destroy_device_ctx_ext(_In_ WDFOBJECT object)
         Trace(TRACE_LEVEL_INFORMATION, "%!USTR!:%!USTR!/%!USTR!",
                                         &ext.attr.node_name, &ext.attr.service_name, &ext.attr.busid);
 
-        NT_ASSERT(IsListEmpty(&ext.attach_entry));
-        NT_ASSERT(!ext.wsk_irp);
-        NT_ASSERT(!ext.wsk_irp_refs);
+        NT_ASSERT(IsListEmpty(&ext.attach.entry));
+        NT_ASSERT(!ext.attach.wsk_irp);
+        NT_ASSERT(!ext.attach.wsk_irp_refs);
 
         free(ext.sock);
         free(ext.attr);
@@ -97,9 +97,9 @@ PAGED auto alloc_device_ctx_ext(_Out_ WDFMEMORY &result, _In_ WDFOBJECT parent)
         } else {
                 *ext = {};
                 ext->self = result;
-                InitializeListHead(&ext->attach_entry);
-                KeInitializeEvent(&ext->abort_event, NotificationEvent, false);
-                KeInitializeEvent(&ext->cancel_done, NotificationEvent, false);
+                InitializeListHead(&ext->attach.entry);
+                KeInitializeEvent(&ext->attach.abort_event, NotificationEvent, false);
+                KeInitializeEvent(&ext->attach.cancel_done, NotificationEvent, false);
         }
 
         return st;
@@ -174,7 +174,7 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 bool usbip::is_valid_port(_In_ const vhci_ctx &ctx, _In_ int port)
 {
-        return port > 0 && port <= ctx.devices_cnt;
+        return port > 0 && port <= ctx.ports.total;
 }
 
 /**

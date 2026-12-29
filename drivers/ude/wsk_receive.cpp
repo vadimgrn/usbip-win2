@@ -510,7 +510,7 @@ auto isoch_transfer(_In_ wsk_context &ctx, _In_ bool wsk_events, _In_ const head
         }
 
         if (wsk_events) {
-                return fill_isoc_data(r, dir_in, mdl, buf, buf_len, ret.actual_length, ctx.dev->recv_buf);
+                return fill_isoc_data(r, dir_in, mdl, buf, buf_len, ret.actual_length, ctx.dev->recv.buf);
         }
 
         NT_ASSERT(r.NumberOfPackets == number_of_packets(ctx));
@@ -646,6 +646,10 @@ void post_control_transfer(_Inout_ device_ctx &dev, _In_ const _URB_CONTROL_TRAN
                  dsc->bLength, dsc->bDescriptorType,
                  WppBinary(dsc, static_cast<USHORT>(min(dsc_len, static_cast<ULONG>(MAXUSHORT)))));
 
+        if (dsc->bDescriptorType != pkt.wValue.HiByte) {
+                return;
+        }
+
         switch (dsc->bDescriptorType) {
         case USB_DEVICE_DESCRIPTOR_TYPE:
                 if (auto &d = reinterpret_cast<USB_DEVICE_DESCRIPTOR&>(*dsc);
@@ -746,7 +750,7 @@ auto ret_submit_urb(_Inout_ wsk_context &ctx, _In_ const header_ret_submit &ret,
 
         if (wsk_events) {
                 auto gap = TransferBufferLength - copy_len;
-                st = read_transfer_buffer(dev.recv_buf, urb_xfer, copy_len, gap);
+                st = read_transfer_buffer(dev.recv.buf, urb_xfer, copy_len, gap);
                 if (!NT_SUCCESS(st)) {
                         return st;
                 }
@@ -825,7 +829,7 @@ NTSTATUS ret_submit_non_urb(_Inout_ device_ctx &dev, _In_ WDFREQUEST request, _I
         }
 
         if (NT_SUCCESS(st) && req && req->record_ude_config) {
-                dev.config_state.record_success(req->ude_config_value);
+                dev.endpoints.config_state.record_success(req->ude_config_value);
         }
 
         auto irp = WdfRequestWdmGetIrp(request);

@@ -51,7 +51,7 @@ NTSTATUS send_complete(_In_ DEVICE_OBJECT*, _In_ IRP *wsk_irp, _In_reads_opt_(_I
         auto pctx = static_cast<wsk_context*>(context);
         auto &dev = *pctx->dev;
 
-        rundown_guard ctx_guard(dev.sends_rundown, adopt_rundown); // must outlive ctx so free() runs before rundown release
+        rundown_guard ctx_guard(dev.sends.rundown, adopt_rundown); // must outlive ctx so free() runs before rundown release
         wsk_context_ptr ctx(pctx, true);
 
         auto request = ctx->request; // can be WDF_NO_HANDLE
@@ -83,7 +83,7 @@ NTSTATUS send_complete(_In_ DEVICE_OBJECT*, _In_ IRP *wsk_irp, _In_reads_opt_(_I
          */
         if (request) {
                 if (NT_SUCCESS(wsk_status)) {
-                        InterlockedIncrement64(&dev.sent_requests);
+                        InterlockedIncrement64(&dev.sends.sent_cnt);
                 }
 
                 if (auto unlink_seqnum = device::on_send_complete(dev, request, seqnum, wsk_status)) {
@@ -136,12 +136,12 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 void send_pending(_Inout_ device_ctx &dev)
 {
-        if (InterlockedExchange(&dev.sending, true)) {
+        if (InterlockedExchange(&dev.sends.active, true)) {
                 return; // the other thread won the race
         }
 
         do {
-                for (auto entry = reverse(InterlockedFlushSList(&dev.pending_sends)); entry; ) {
+                for (auto entry = reverse(InterlockedFlushSList(&dev.sends.pending)); entry; ) {
 
                         auto &ctx = *CONTAINING_RECORD(entry, wsk_context, entry);
                         {
@@ -168,9 +168,9 @@ void send_pending(_Inout_ device_ctx &dev)
                         }
                 }
 
-                InterlockedExchange(&dev.sending, false);
+                InterlockedExchange(&dev.sends.active, false);
 
-        } while (!(empty(&dev.pending_sends) || InterlockedExchange(&dev.sending, true)));
+        } while (!(empty(&dev.sends.pending) || InterlockedExchange(&dev.sends.active, true)));
 }
 
 struct send_options
@@ -184,7 +184,7 @@ struct send_options
 };
 
 /*
- * Acquires two sends_rundown references with separate lifetimes:
+ * Acquires two sends.rundown references with separate lifetimes:
  * - ctx_guard: transferred to the queued wsk_context and adopted/released by send_complete.
  * - send_guard: held until send_pending(dev) returns, keeping device_ctx alive even if another
  *   thread (or an async WskSend completion) already drained and completed ctx before send_pending finishes.
@@ -207,8 +207,8 @@ auto send(_Inout_ wsk_context_ptr &ctx, _In_ const send_options &opt = {})
                         ptr04x(request), buf.Length, dbg_usbip_hdr(str, sizeof(str), &ctx->hdr, opt.log_setup));
         }
 
-        rundown_guard send_guard(dev.sends_rundown);
-        rundown_guard ctx_guard(dev.sends_rundown);
+        rundown_guard send_guard(dev.sends.rundown);
+        rundown_guard ctx_guard(dev.sends.rundown);
         if (!(send_guard && ctx_guard)) [[unlikely]] {
                 return STATUS_CANCELLED;
         }
@@ -229,7 +229,7 @@ auto send(_Inout_ wsk_context_ptr &ctx, _In_ const send_options &opt = {})
         byteswap_header(ctx->hdr, swap_dir::host2net);
         IoSetCompletionRoutine(ctx->wsk_irp.get(), send_complete, ctx.get(), true, true, true);
 
-        InterlockedPushEntrySList(&dev.pending_sends, &ctx.release()->entry);
+        InterlockedPushEntrySList(&dev.sends.pending, &ctx.release()->entry);
 
         ctx_guard.release();
         send_pending(dev);
@@ -628,7 +628,7 @@ void usbip::device::send_cmd_unlink(
 
         auto st = STATUS_CANCELLED;
 
-        if (rundown_guard send_guard(dev.sends_rundown); !send_guard || get_flag(dev.unplugged)) {
+        if (rundown_guard send_guard(dev.sends.rundown); !send_guard || get_flag(dev.unplugged)) {
                 TraceDbg("Unplugged, do not send unlink");
         } else if (auto ctx = wsk_context_ptr(&dev, WDFREQUEST(WDF_NO_HANDLE))) {
                 set_cmd_unlink_usbip_header(ctx->hdr, dev, unlink_seqnum, target_seqnum);
@@ -656,7 +656,7 @@ void usbip::device::send_cmd_unlink_and_complete(_In_ UDECXUSBDEVICE device, _In
 
         TraceDbg("dev %04x, seqnum %u", ptr04x(device), req.seqnum);
 
-        if (rundown_guard send_guard(dev.sends_rundown); !send_guard || get_flag(dev.unplugged)) {
+        if (rundown_guard send_guard(dev.sends.rundown); !send_guard || get_flag(dev.unplugged)) {
                 TraceDbg("Unplugged, do not send unlink");
         } else if (auto ctx = wsk_context_ptr(&dev, WDFREQUEST(WDF_NO_HANDLE))) {
                 auto unlink_seqnum = next_seqnum(dev, false);
@@ -751,7 +751,7 @@ NTSTATUS usbip::device::reset_port(_In_ UDECXUSBDEVICE device, _In_opt_ WDFREQUE
                 return STATUS_DEVICE_NOT_CONNECTED;
         }
 
-        dev.config_state.clear_unclaimed();
+        dev.endpoints.config_state.clear_unclaimed();
 
         auto port = static_cast<USHORT>(dev.port); // meaningless for a server which ignores it
         TraceDbg("dev %04x, port %d", ptr04x(device), port);
