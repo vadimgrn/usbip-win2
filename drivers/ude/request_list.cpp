@@ -25,6 +25,8 @@ namespace
 using namespace usbip;
 using namespace libdrv;
 
+enum : ULONG { UNLINK_TIMEOUT_MS = 5'000 };
+
 constexpr auto in_sent_list(_In_ const request_ctx &req)
 {
         return !is_zeroed(req.entry);
@@ -57,21 +59,31 @@ inline void check_request_locked(_In_ [[maybe_unused]] const request_ctx &req)
 {
         NT_ASSERT(req.device);
 
-//      a request can only be marked cancelable after WskSend has completed and while still waiting in the sent list
-        NT_ASSERT(!req.cancelable || (in_sent_list(req) && !req.send_completion_pending));
+        // a request can only be marked cancelable after WskSend has completed and while waiting in the sent list
+        NT_ASSERT(!req.cancelable ||
+                  (in_sent_list(req) && !req.send_completion_pending && !req.unlinking && !req.cancel_callback_pending));
 
-//      a timeout deadline can only be armed while the request is waiting in the sent list after WskSend completed
+        // an unlinking request waits in the sent list for RET_SUBMIT or RET_UNLINK after WskSend completed
+        NT_ASSERT(!req.unlinking ||
+                  (in_sent_list(req) && !req.send_completion_pending && !req.cancelable &&
+                   !req.cancel_callback_pending && is_valid_seqnum(req.unlink_seqnum)));
+
+        // while EvtRequestCancel is pending, the request cannot be cancelable, unlinking, or queued for completion
+        NT_ASSERT(!req.cancel_callback_pending ||
+                  (!req.send_completion_pending && !req.cancelable && !req.unlinking && !in_completion_queue(req)));
+
+        // a timeout deadline (request timeout or unlink timeout) can only be armed while in the sent list after WskSend
         NT_ASSERT(!req.timeout_due || (in_sent_list(req) && !req.send_completion_pending));
 
-//      once a response PDU claims the request, it is removed from the sent list and unmarked cancelable
-        NT_ASSERT(!req.response_in_progress || (!in_sent_list(req) && !req.cancelable));
+        // once a response PDU claims the request, it is removed from the sent list and neither cancelable nor unlinking
+        NT_ASSERT(!req.response_in_progress || (!in_sent_list(req) && !req.cancelable && !req.unlinking));
 
-//      terminal state is mutually exclusive with active list membership or in-flight I/O
-        NT_ASSERT(!req.terminal || (!in_sent_list(req) && !req.cancelable && !req.response_in_progress));
+        // terminal state is mutually exclusive with active list membership or in-flight response I/O
+        NT_ASSERT(!req.terminal || (!in_sent_list(req) && !req.cancelable && !req.unlinking && !req.response_in_progress));
 
-//      if a request is currently in the completion queue, it must be terminal and have no asynchronous I/O in flight
+        // a queued completion must be terminal with no asynchronous I/O or pending cancel callback
         NT_ASSERT(!in_completion_queue(req) ||
-                  (req.terminal && !req.send_completion_pending && !req.response_in_progress));
+                  (req.terminal && !req.send_completion_pending && !req.response_in_progress && !req.cancel_callback_pending));
 }
 
 /*
@@ -85,6 +97,7 @@ void remove_from_sent_list_locked(_Inout_ request_ctx &req)
                 RemoveEntryList(&req.entry);
                 req.entry = {};
         }
+        req.unlinking = false;
         req.timeout_due = 0;
 }
 
@@ -128,11 +141,42 @@ bool unmark_cancelable_locked(_Inout_ device_ctx &dev, _Inout_ request_ctx &req)
         --dev.cancelable_requests;
 
         if (st == STATUS_CANCELLED) {
+                req.cancel_callback_pending = true;
                 return false;
         }
 
         NT_ASSERT(st == STATUS_SUCCESS);
         return true;
+}
+
+/*
+ * requests_lock must be held.
+ * Transitions a sent request to unlinking state while keeping it in dev.requests
+ * so an already-in-flight RET_SUBMIT can still claim it and deliver its payload.
+ */
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+seqnum_t start_unlink_locked(_Inout_ device_ctx &dev, _Inout_ request_ctx &req)
+{
+        NT_ASSERT(in_sent_list(req));
+        NT_ASSERT(!req.send_completion_pending);
+        NT_ASSERT(!req.cancelable);
+        NT_ASSERT(!req.cancel_callback_pending);
+        NT_ASSERT(!req.unlinking);
+        NT_ASSERT(!req.response_in_progress);
+        NT_ASSERT(!req.terminal);
+        NT_ASSERT(!get_flag(dev.unplugged));
+
+        auto unlink_seqnum = next_seqnum(dev, false);
+        req.unlink_seqnum = unlink_seqnum;
+        req.unlinking = true;
+
+        auto now = KeQueryUnbiasedInterruptTime();
+        auto dur = UNLINK_TIMEOUT_MS*static_cast<ULONGLONG>(wdm::msec);
+        req.timeout_due = now + dur;
+        arm_timeout_timer_locked(dev, req.timeout_due, now);
+
+        return unlink_seqnum;
 }
 
 /*
@@ -143,10 +187,11 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 auto add_to_completion_queue_locked(_Inout_ device_ctx &dev, _Inout_ request_ctx &req)
 {
-        if (!req.terminal || req.cancelable || req.send_completion_pending ||
-             req.response_in_progress || in_sent_list(req) || in_completion_queue(req)) {
-                // a terminal request must be unlisted and not cancelable; refuse to complete otherwise
-                NT_ASSERT(!req.terminal || (!in_sent_list(req) && !req.cancelable));
+        if (!req.terminal || req.cancelable || req.cancel_callback_pending ||
+             req.send_completion_pending || req.response_in_progress ||
+             in_sent_list(req) || in_completion_queue(req)) {
+                // a terminal request must be unlisted and neither cancelable nor unlinking; refuse to complete otherwise
+                NT_ASSERT(!req.terminal || (!in_sent_list(req) && !req.cancelable && !req.unlinking));
                 return false;
         }
 
@@ -260,20 +305,44 @@ void cancel(_In_ WDFREQUEST request)
 {
         auto &req = *get_request_ctx(request);
         auto device = req.device;
-        auto dev = get_device_ctx(device);
+        auto &dev = *get_device_ctx(device);
+        wdf::ObjectRef dev_ref(device);
+
+        seqnum_t unlink_seqnum{};
+        seqnum_t target_seqnum{};
 
         {
-                wdm::spin_lock lck(dev->requests_lock);
+                wdm::spin_lock lck(dev.requests_lock);
 
-                remove_from_sent_list_locked(req);
                 if (req.cancelable) {
                         req.cancelable = false;
-                        --dev->cancelable_requests;
+                        --dev.cancelable_requests;
                 }
+                req.cancel_callback_pending = false;
+
+                if (req.terminal || req.response_in_progress) {
+                        if (add_to_completion_queue_locked(dev, req)) {
+                                WdfDpcEnqueue(dev.request_completion_dpc);
+                        }
+                } else if (!in_sent_list(req) || get_flag(dev.unplugged)) {
+                        remove_from_sent_list_locked(req);
+                        req.completion_status = STATUS_CANCELLED;
+                        req.terminal = true;
+                        if (add_to_completion_queue_locked(dev, req)) {
+                                WdfDpcEnqueue(dev.request_completion_dpc);
+                        }
+                } else {
+                        unlink_seqnum = start_unlink_locked(dev, req);
+                        target_seqnum = req.seqnum;
+                }
+
                 check_request_locked(req);
         }
 
-        device::send_cmd_unlink_and_cancel(device, request);
+        // do not touch request or req after releasing requests_lock
+        if (unlink_seqnum) {
+                device::send_cmd_unlink(device, unlink_seqnum, target_seqnum);
+        }
 }
 
 /*
@@ -285,7 +354,6 @@ NTSTATUS mark_cancelable_locked(_Inout_ device_ctx &dev, _In_ WDFREQUEST request
 {
         auto st = WdfRequestMarkCancelableEx(request, cancel);
         if (!NT_SUCCESS(st)) {
-                remove_from_sent_list_locked(req);
                 return st; // STATUS_CANCELLED if the queue is being purged
         }
 
@@ -304,8 +372,9 @@ NTSTATUS mark_cancelable_locked(_Inout_ device_ctx &dev, _In_ WDFREQUEST request
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-WDFREQUEST pop_expired_request(_Inout_ device_ctx &dev)
+WDFREQUEST pop_expired_request(_Inout_ device_ctx &dev, _Out_ bool &was_unlinking)
 {
+        was_unlinking = false;
         auto now = KeQueryUnbiasedInterruptTime();
         ULONGLONG earliest{};
 
@@ -318,16 +387,19 @@ WDFREQUEST pop_expired_request(_Inout_ device_ctx &dev)
                 if (auto &req = from_sent_entry(entry); !req.timeout_due) {
                         // no timeout
                 } else if (req.timeout_due <= now) {
-                        remove_from_sent_list_locked(req);
-
                         NT_ASSERT(!req.send_completion_pending);
                         NT_ASSERT(!in_completion_queue(req));
 
-                        auto claimed = unmark_cancelable_locked(dev, req);
-                        check_request_locked(req);
-                        if (claimed) {
+                        if (unmark_cancelable_locked(dev, req)) {
+                                was_unlinking = req.unlinking;
+                                remove_from_sent_list_locked(req);
+                                check_request_locked(req);
                                 return get_handle(&req);
                         }
+
+                        // EvtRequestCancel won the race; leave req in dev.requests for RET_SUBMIT or cancel()
+                        req.timeout_due = 0;
+                        check_request_locked(req);
                 } else if (!earliest || req.timeout_due < earliest) {
                         earliest = req.timeout_due;
                 }
@@ -344,11 +416,11 @@ WDFREQUEST pop_expired_request(_Inout_ device_ctx &dev)
 }
 
 /*
- * Enforces _URB_CONTROL_TRANSFER_EX::Timeout locally. USB/IP carries no URB
- * timeout on the wire and Linux stub_rx.c submits asynchronous URBs via
- * usb_submit_urb() without a timeout, so a device that neither replies nor
- * stalls a control transfer (e.g. GET_DESCRIPTOR for MS OS String 0xEE) would
- * hang enumeration or I/O indefinitely.
+ * Enforces _URB_CONTROL_TRANSFER_EX::Timeout and UNLINK_TIMEOUT_MS locally.
+ * USB/IP carries no URB timeout on the wire and Linux stub_rx.c submits
+ * asynchronous URBs via usb_submit_urb() without a timeout, so a device that
+ * neither replies nor stalls a control transfer (e.g. GET_DESCRIPTOR for MS OS
+ * String 0xEE) or a server that drops CMD_UNLINK would hang I/O indefinitely.
  */
 _Function_class_(EVT_WDF_TIMER)
 _IRQL_requires_same_
@@ -358,8 +430,16 @@ void request_timeout_timer(_In_ WDFTIMER timer)
         auto device = static_cast<UDECXUSBDEVICE>(WdfTimerGetParentObject(timer));
         auto &dev = *get_device_ctx(device);
 
-        while (auto request = pop_expired_request(dev)) {
+        for (bool was_unlinking{}; auto request = pop_expired_request(dev, was_unlinking); ) {
                 auto &req = *get_request_ctx(request);
+
+                if (was_unlinking) {
+                        Trace(TRACE_LEVEL_WARNING,
+                              "dev %04x, req %04x, seqnum %u, unlink seqnum %u, timeout %lu ms expired",
+                              ptr04x(device), ptr04x(request), req.seqnum, req.unlink_seqnum, UNLINK_TIMEOUT_MS);
+                        device::enqueue_for_completion(request, STATUS_CANCELLED);
+                        continue;
+                }
 
                 Trace(TRACE_LEVEL_WARNING, "dev %04x, req %04x, seqnum %u, timeout %lu ms expired",
                         ptr04x(device), ptr04x(request), req.seqnum, req.timeout_ms);
@@ -475,6 +555,9 @@ NTSTATUS usbip::device::init_request_ctx(_In_ WDFREQUEST request, _In_ UDECXUSBD
 
         NT_ASSERT(!in_sent_list(*req));
         NT_ASSERT(!in_completion_queue(*req));
+        NT_ASSERT(!req->cancelable);
+        NT_ASSERT(!req->cancel_callback_pending);
+        NT_ASSERT(!req->unlinking);
         NT_ASSERT(!req->send_completion_pending);
         NT_ASSERT(!req->response_in_progress);
         NT_ASSERT(!req->timeout_due);
@@ -532,21 +615,20 @@ void usbip::device::add_request_to_sent_list(
  * The WDFREQUEST cannot be completed until this function clears send_completion_pending.
  * That keeps the upper URB TransferBufferMDL valid for the entire WskSend.
  *
- * @return a WdfRequestMarkCancelableEx error. The caller must issue UNLINK and
- *         finish the request for that error.
+ * @return non-zero unlink seqnum if WdfRequestMarkCancelableEx returned STATUS_CANCELLED
+ *         while connected; the caller must transmit CMD_UNLINK via device::send_cmd_unlink()
+ *         without touching request.
  */
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-NTSTATUS usbip::device::on_send_complete(
+seqnum_t usbip::device::on_send_complete(
         _Inout_ device_ctx &dev,
         _In_ WDFREQUEST request,
         _In_ seqnum_t seqnum,
         _In_ NTSTATUS send_status)
 {
         auto &req = *get_request_ctx(request);
-
-        auto mark_status = STATUS_SUCCESS;
-        bool enqueue{};
+        seqnum_t unlink_seqnum{};
 
         {
                 wdm::spin_lock lck(dev.requests_lock);
@@ -555,7 +637,7 @@ NTSTATUS usbip::device::on_send_complete(
                 NT_ASSERT(req.send_completion_pending);
 
                 if (req.seqnum != seqnum || !req.send_completion_pending) {
-                        return STATUS_SUCCESS;
+                        return {};
                 }
 
                 req.send_completion_pending = false;
@@ -571,20 +653,27 @@ NTSTATUS usbip::device::on_send_complete(
                         // RET_SUBMIT or cancellation won the race with WskSend completion
                 } else if (!in_sent_list(req)) {
                         NT_ASSERT(!"!in_sent_list");
-                        mark_status = STATUS_INVALID_DEVICE_STATE;
+                        req.completion_status = STATUS_INVALID_DEVICE_STATE;
+                        req.terminal = true;
                 } else {
-                        mark_status = mark_cancelable_locked(dev, request, req);
+                        auto st = mark_cancelable_locked(dev, request, req);
+                        if (st == STATUS_CANCELLED && !get_flag(dev.unplugged)) {
+                                unlink_seqnum = start_unlink_locked(dev, req);
+                        } else if (!NT_SUCCESS(st)) {
+                                remove_from_sent_list_locked(req);
+                                req.completion_status = st;
+                                req.terminal = true;
+                        }
                 }
 
-                enqueue = add_to_completion_queue_locked(dev, req);
+                if (add_to_completion_queue_locked(dev, req)) {
+                        WdfDpcEnqueue(dev.request_completion_dpc);
+                }
+
                 check_request_locked(req);
         }
 
-        if (enqueue) {
-                WdfDpcEnqueue(dev.request_completion_dpc);
-        }
-
-        return mark_status;
+        return unlink_seqnum;
 }
 
 _IRQL_requires_same_
@@ -606,18 +695,67 @@ WDFREQUEST usbip::device::find_sent_request(_Inout_ device_ctx &dev, _In_ seqnum
                 remove_from_sent_list_locked(req);
 
                 NT_ASSERT(!in_completion_queue(req));
+                NT_ASSERT(!req.response_in_progress);
+                NT_ASSERT(!req.terminal);
 
-                if (unmark_cancelable_locked(dev, req)) {
-                        NT_ASSERT(!req.response_in_progress);
-                        req.response_in_progress = true;
-                        request = get_handle(&req);
-                }
+                // if WdfRequestUnmarkCancelable returns STATUS_CANCELLED, cancel_callback_pending defers completion to cancel()
+                unmark_cancelable_locked(dev, req);
+
+                req.response_in_progress = true;
+                request = get_handle(&req);
 
                 check_request_locked(req);
                 break;
         }
 
         return request;
+}
+
+/*
+ * Completes an unlinking request identified by unlink_seqnum if it is still awaiting
+ * resolution in dev.requests. Returns the handle value for tracing only; callers must
+ * not dereference it after return because the completion DPC may already have completed it.
+ */
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+WDFREQUEST usbip::device::complete_unlinked_request(
+        _Inout_ device_ctx &dev, _In_ seqnum_t unlink_seqnum, _In_ NTSTATUS status)
+{
+        NT_ASSERT(is_valid_seqnum(unlink_seqnum));
+        WDFREQUEST matched = WDF_NO_HANDLE;
+
+        wdm::spin_lock lck(dev.requests_lock);
+
+        for (auto head = &dev.requests, entry = head->Flink; entry != head; entry = entry->Flink) {
+
+                auto &req = from_sent_entry(entry);
+                if (!(req.unlinking && req.unlink_seqnum == unlink_seqnum)) {
+                        continue;
+                }
+
+                remove_from_sent_list_locked(req);
+
+                NT_ASSERT(!req.cancelable);
+                NT_ASSERT(!req.cancel_callback_pending);
+                NT_ASSERT(!req.send_completion_pending);
+                NT_ASSERT(!req.response_in_progress);
+                NT_ASSERT(!in_completion_queue(req));
+
+                if (!req.terminal) {
+                        req.completion_status = status;
+                        req.terminal = true;
+                }
+
+                if (add_to_completion_queue_locked(dev, req)) {
+                        WdfDpcEnqueue(dev.request_completion_dpc);
+                }
+
+                matched = get_handle(&req);
+                check_request_locked(req);
+                break;
+        }
+
+        return matched;
 }
 
 /*
@@ -632,62 +770,56 @@ void usbip::device::enqueue_for_completion(_In_ WDFREQUEST request, _In_ NTSTATU
         auto &req = *get_request_ctx(request);
         auto &dev = *get_device_ctx(req.device);
 
-        bool enqueue{};
+        wdm::spin_lock lck(dev.requests_lock);
 
-        {
-                wdm::spin_lock lck(dev.requests_lock);
-
-                if (req.response_in_progress) {
-                        req.response_in_progress = false;
-                        NT_ASSERT(!req.terminal);
-                }
-
-                if (!req.terminal) { // preserve an earlier terminal owner
-                        req.completion_status = status; // the claimed response supplies the completion status
-                        req.terminal = true;
-                }
-
-                enqueue = add_to_completion_queue_locked(dev, req);
-                check_request_locked(req);
+        if (req.response_in_progress) {
+                req.response_in_progress = false;
+                NT_ASSERT(!req.terminal);
         }
 
-        if (enqueue) {
+        if (!req.terminal) { // preserve an earlier terminal owner
+                req.completion_status = status; // the claimed response supplies the completion status
+                req.terminal = true;
+        }
+
+        if (add_to_completion_queue_locked(dev, req)) {
                 WdfDpcEnqueue(dev.request_completion_dpc);
         }
+
+        check_request_locked(req);
 }
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 void usbip::device::cancel_all_sent_requests(_Inout_ device_ctx &dev, _In_ NTSTATUS status)
 {
+        wdm::spin_lock lck(dev.requests_lock);
         bool enqueue{};
 
-        {
-                wdm::spin_lock lck(dev.requests_lock);
+        for (auto head = &dev.requests; !IsListEmpty(head); ) {
 
-                for (auto head = &dev.requests; !IsListEmpty(head); ) {
+                auto entry = RemoveHeadList(head);
+                *entry = {};
 
-                        auto entry = RemoveHeadList(head);
-                        *entry = {};
+                auto &req = from_sent_entry(entry);
+                req.timeout_due = 0;
+                req.unlinking = false;
 
-                        auto &req = from_sent_entry(entry);
-                        req.timeout_due = 0;
+                unmark_cancelable_locked(dev, req); // if STATUS_CANCELLED, cancel_callback_pending defers completion to cancel()
 
-                        if (unmark_cancelable_locked(dev, req)) {
-                                if (!req.terminal) {
-                                        req.completion_status = status;
-                                        req.terminal = true;
-                                }
-                                if (add_to_completion_queue_locked(dev, req)) {
-                                        enqueue = true;
-                                }
-                        }
-
-                        check_request_locked(req);
+                if (!req.terminal) {
+                        req.completion_status = status;
+                        req.terminal = true;
                 }
 
-                dev.next_timeout = 0;
+                if (add_to_completion_queue_locked(dev, req)) {
+                        enqueue = true;
+                }
+
+                check_request_locked(req);
         }
+
+        dev.next_timeout = 0;
 
         if (enqueue) {
                 WdfDpcEnqueue(dev.request_completion_dpc);

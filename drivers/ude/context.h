@@ -297,11 +297,14 @@ struct request_ctx
 
         UDECXUSBDEVICE device; // owns one WdfObjectReference until popped for completion
         seqnum_t seqnum;
+        seqnum_t unlink_seqnum; // CMD_UNLINK seqnum while unlinking, 0 otherwise
         ULONG timeout_ms; // request timeout in milliseconds (e.g. CONTROL_TRANSFER_EX, reset_port), 0 = none
         ULONGLONG timeout_due; // KeQueryUnbiasedInterruptTime() deadline in 100ns units, 0 = none
 
         NTSTATUS completion_status;
         bool cancelable;
+        bool cancel_callback_pending; // WdfRequestUnmarkCancelable returned STATUS_CANCELLED; wait for EvtRequestCancel
+        bool unlinking; // CMD_UNLINK initiated; still in device_ctx::requests awaiting RET_SUBMIT or RET_UNLINK
         bool send_completion_pending;
         bool response_in_progress;
         bool terminal;

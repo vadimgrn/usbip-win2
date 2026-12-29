@@ -52,6 +52,7 @@ NTSTATUS set_cmd_submit_usbip_header(
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-void set_cmd_unlink_usbip_header(_Out_ usbip::header &hdr, _Inout_ device_ctx &dev, _In_ seqnum_t seqnum_unlink);
+void set_cmd_unlink_usbip_header(
+        _Out_ usbip::header &hdr, _In_ const device_ctx &dev, _In_ seqnum_t seqnum, _In_ seqnum_t seqnum_unlink);
 
 } // namespace usbip

@@ -93,15 +93,17 @@ NTSTATUS usbip::set_cmd_submit_usbip_header(
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 void usbip::set_cmd_unlink_usbip_header(
-        _Out_ header &hdr, _Inout_ device_ctx &dev, _In_ seqnum_t seqnum_unlink)
+        _Out_ header &hdr, _In_ const device_ctx &dev, _In_ seqnum_t seqnum, _In_ seqnum_t seqnum_unlink)
 {
         hdr = {};
         hdr.command = CMD_UNLINK;
         hdr.devid = dev.attributes().hw.devid;
         hdr.direction = direction::out;
-        hdr.seqnum = next_seqnum(dev, hdr.direction);
+        hdr.seqnum = seqnum;
         hdr.ep = 0;
 
+        NT_ASSERT(is_valid_seqnum(seqnum));
+        NT_ASSERT(extract_dir(seqnum) == direction::out);
         NT_ASSERT(is_valid_seqnum(seqnum_unlink));
         hdr.cmd_unlink.seqnum = seqnum_unlink;
 }

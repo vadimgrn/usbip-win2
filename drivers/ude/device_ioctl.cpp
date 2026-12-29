@@ -55,7 +55,9 @@ NTSTATUS send_complete(_In_ DEVICE_OBJECT*, _In_ IRP *wsk_irp, _In_reads_opt_(_I
         wsk_context_ptr ctx(pctx, true);
 
         auto request = ctx->request; // can be WDF_NO_HANDLE
-        auto seqnum = request ? ctx.seqnum(true) : seqnum_t{};
+        auto seqnum = ctx.seqnum(true);
+        static_assert(sizeof(ctx->hdr.command) == sizeof(unsigned long));
+        auto cmd = static_cast<request_type>(RtlUlongByteSwap(ctx->hdr.command));
 
         auto &wsk = wsk_irp->IoStatus;
         auto wsk_status = wsk.Status;
@@ -84,12 +86,12 @@ NTSTATUS send_complete(_In_ DEVICE_OBJECT*, _In_ IRP *wsk_irp, _In_reads_opt_(_I
                         InterlockedIncrement64(&dev.sent_requests);
                 }
 
-                auto st = device::on_send_complete(dev, request, seqnum, wsk_status);
-                if (!NT_SUCCESS(st)) {
+                if (auto unlink_seqnum = device::on_send_complete(dev, request, seqnum, wsk_status)) {
                         NT_ASSERT(NT_SUCCESS(wsk_status));
-                        auto device = get_handle(&dev);
-                        device::send_cmd_unlink_and_complete(device, request, st);
+                        device::send_cmd_unlink(get_handle(&dev), unlink_seqnum, seqnum);
                 }
+        } else if (!NT_SUCCESS(wsk_status) && cmd == CMD_UNLINK) {
+                device::complete_unlinked_request(dev, seqnum, STATUS_CANCELLED);
         }
 
         return StopCompletion;
@@ -608,23 +610,43 @@ auto send_ep0_out(
 } // namespace
 
 
- /*
-  * There is a race condition between IRP cancelation and RET_SUBMIT.
-  * Sequence of events:
-  * 1.IRP is waiting for RET_SUBMIT in CSQ.
-  * 2.An upper driver cancels IRP.
-  * 3.IRP is removed from CSQ, IO_CSQ_COMPLETE_CANCELED_IRP callback is called.
-  * 4.The callback inserts IRP into a list of unlinked IRPs (this step is imaginary).
-  *
-  * RET_SUBMIT can be received
-  * a)Before #3 - normal case, IRP will be dequeued from CSQ.
-  * b)Before #4 - IRP will not be found in CSQ and the list.
-  * c)After #4 - IRP will be found in the list.
-  *
-  * Case b) is unavoidable because CSQ library calls IO_CSQ_COMPLETE_CANCELED_IRP after releasing a lock.
-  * For that reason the cancellation logic is simplified and list of unlinked IRPs is not used.
-  * RET_SUBMIT and RET_INLINK must be ignored if IRP is not found (IRP was cancelled and completed).
-  */
+/*
+ * Sends USBIP_CMD_UNLINK for a canceled request that remains in device_ctx::requests
+ * awaiting either an already-in-flight USBIP_RET_SUBMIT (preserving its payload) or
+ * USBIP_RET_UNLINK. If sending fails before submission (or the device is unplugged),
+ * completes the pending unlinking request locally with STATUS_CANCELLED.
+ * Asynchronous WskSend failures are handled in send_complete().
+ */
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void usbip::device::send_cmd_unlink(
+        _In_ UDECXUSBDEVICE device, _In_ seqnum_t unlink_seqnum, _In_ seqnum_t target_seqnum)
+{
+        auto &dev = *get_device_ctx(device);
+
+        TraceDbg("dev %04x, seqnum %u -> target %u", ptr04x(device), unlink_seqnum, target_seqnum);
+
+        auto st = STATUS_CANCELLED;
+
+        if (rundown_guard send_guard(dev.sends_rundown); !send_guard || get_flag(dev.unplugged)) {
+                TraceDbg("Unplugged, do not send unlink");
+        } else if (auto ctx = wsk_context_ptr(&dev, WDFREQUEST(WDF_NO_HANDLE))) {
+                set_cmd_unlink_usbip_header(ctx->hdr, dev, unlink_seqnum, target_seqnum);
+                st = ::send(ctx);
+        } else {
+                Trace(TRACE_LEVEL_ERROR, "dev %04x, seqnum %u, wsk_context_ptr error", ptr04x(device), target_seqnum);
+                st = STATUS_INSUFFICIENT_RESOURCES;
+        }
+
+        if (st != STATUS_PENDING) {
+                device::complete_unlinked_request(dev, unlink_seqnum, STATUS_CANCELLED);
+        }
+}
+
+/*
+ * Fire-and-forget USBIP_CMD_UNLINK followed by immediate local completion,
+ * used on local request timeout expiration.
+ */
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 void usbip::device::send_cmd_unlink_and_complete(_In_ UDECXUSBDEVICE device, _In_ WDFREQUEST request, _In_ NTSTATUS status)
@@ -634,10 +656,11 @@ void usbip::device::send_cmd_unlink_and_complete(_In_ UDECXUSBDEVICE device, _In
 
         TraceDbg("dev %04x, seqnum %u", ptr04x(device), req.seqnum);
 
-        if (get_flag(dev.unplugged)) {
+        if (rundown_guard send_guard(dev.sends_rundown); !send_guard || get_flag(dev.unplugged)) {
                 TraceDbg("Unplugged, do not send unlink");
         } else if (auto ctx = wsk_context_ptr(&dev, WDFREQUEST(WDF_NO_HANDLE))) {
-                set_cmd_unlink_usbip_header(ctx->hdr, dev, req.seqnum);
+                auto unlink_seqnum = next_seqnum(dev, false);
+                set_cmd_unlink_usbip_header(ctx->hdr, dev, unlink_seqnum, req.seqnum);
                 ::send(ctx); // ignore error
         } else {
                 Trace(TRACE_LEVEL_ERROR, "dev %04x, seqnum %u, wsk_context_ptr error", ptr04x(device), req.seqnum);

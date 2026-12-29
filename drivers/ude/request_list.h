@@ -47,12 +47,17 @@ void add_request_to_sent_list(
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-NTSTATUS on_send_complete(
+seqnum_t on_send_complete(
         _Inout_ device_ctx &dev, _In_ WDFREQUEST request, _In_ seqnum_t seqnum, _In_ NTSTATUS send_status);
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 WDFREQUEST find_sent_request(_Inout_ device_ctx &dev, _In_ seqnum_t seqnum);
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+WDFREQUEST complete_unlinked_request(
+        _Inout_ device_ctx &dev, _In_ seqnum_t unlink_seqnum, _In_ NTSTATUS status = STATUS_CANCELLED);
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)

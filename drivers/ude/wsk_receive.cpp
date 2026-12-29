@@ -763,8 +763,10 @@ auto ret_submit_urb(_Inout_ wsk_context &ctx, _In_ const header_ret_submit &ret,
 
 
 /*
- * For RET_UNLINK irp was completed right after CMD_UNLINK was issued.
- * @see send_cmd_unlink
+ * For RET_SUBMIT, claims the matching request (including one waiting for RET_UNLINK
+ * so an already-in-flight reply preserves its payload).
+ * For RET_UNLINK, completes the unlinking request with STATUS_CANCELLED if RET_SUBMIT
+ * did not already claim it, and returns WDF_NO_HANDLE because RET_UNLINK has no payload.
  *
  * USBIP_RET_UNLINK
  * 1) if UNLINK is successful, status is -ECONNRESET
@@ -775,15 +777,27 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 WDFREQUEST usbip::ret_command(_In_ const header &hdr, _Inout_ device_ctx &dev)
 {
-        auto request = hdr.command == RET_SUBMIT ? // request must be completed
-                       device::find_sent_request(dev, hdr.seqnum) : WDF_NO_HANDLE;
+        WDFREQUEST request = WDF_NO_HANDLE;
+        WDFREQUEST traced = WDF_NO_HANDLE;
+
+        switch (hdr.command) {
+        case RET_SUBMIT:
+                request = device::find_sent_request(dev, hdr.seqnum);
+                traced = request;
+                break;
+        case RET_UNLINK:
+                traced = device::complete_unlinked_request(dev, hdr.seqnum, STATUS_CANCELLED);
+                break;
+        default:
+                NT_ASSERT(!"unexpected USB/IP reply command");
+        }
 
         if (WPP_LEVEL_FLAGS_ENABLED(TRACE_LEVEL_VERBOSE, FLAG_USBIP)) {
                 size_t len;
                 get_total_size(len, hdr);
 
                 char buf[DBG_USBIP_HDR_BUFSZ];
-                TraceEvents(TRACE_LEVEL_VERBOSE, FLAG_USBIP, "req %04x <- %Iu%s", ptr04x(request),
+                TraceEvents(TRACE_LEVEL_VERBOSE, FLAG_USBIP, "req %04x <- %Iu%s", ptr04x(traced),
                                                  len, dbg_usbip_hdr(buf, sizeof(buf), &hdr, false));
         }
 

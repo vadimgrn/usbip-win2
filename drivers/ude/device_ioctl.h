@@ -5,6 +5,7 @@
 #pragma once
 
 #include <libdrv/wdf_cpp.h>
+#include <usbip/proto.h>
 
 #include <usb.h>
 #include <wdfusb.h>
@@ -15,14 +16,11 @@ namespace usbip::device
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-void send_cmd_unlink_and_complete(_In_ UDECXUSBDEVICE device, _In_ WDFREQUEST request, _In_ NTSTATUS status);
+void send_cmd_unlink(_In_ UDECXUSBDEVICE device, _In_ seqnum_t unlink_seqnum, _In_ seqnum_t target_seqnum);
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-inline void send_cmd_unlink_and_cancel(_In_ UDECXUSBDEVICE device, _In_ WDFREQUEST request)
-{
-        send_cmd_unlink_and_complete(device, request, STATUS_CANCELLED);
-}
+void send_cmd_unlink_and_complete(_In_ UDECXUSBDEVICE device, _In_ WDFREQUEST request, _In_ NTSTATUS status);
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
