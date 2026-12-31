@@ -75,6 +75,10 @@ int stop_attach_attempts(_Inout_ vhci_ctx &vhci, _In_ const stop_attach_options 
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
+PAGED void wait_reattach_requests_drained(_Inout_ vhci_ctx &vhci);
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
 PAGED NTSTATUS filter_persistent_devices(
         _In_reads_bytes_opt_(in_bytes) const wchar_t *in_buf, _In_ size_t in_bytes,
         _In_ const sid_blob &caller_sid,

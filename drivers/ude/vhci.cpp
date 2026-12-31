@@ -90,9 +90,8 @@ PAGED void vhci_cleanup(_In_ WDFOBJECT object)
         session::unregister_volume_notification(vhci); // stop_volume_notification is redundant
         session::unregister_session_notification(vhci);
 
-        if (auto t = ctx.target_self) {
-                WdfIoTargetClose(t);
-        }
+        NT_ASSERT(IsListEmpty(&ctx.reattach.requests));
+        NT_ASSERT(!ctx.reattach.active_cnt);
 
         unique_ptr{ctx.ports.devices}; // destroy
         ctx.ports.devices = nullptr;
@@ -409,6 +408,9 @@ PAGED auto init_context(_In_ WDFDEVICE vhci)
 
         InitializeListHead(&ctx.events.fileobjects);
         InitializeListHead(&ctx.ports.pending_attaches);
+        InitializeListHead(&ctx.reattach.requests);
+        KeInitializeSpinLock(&ctx.reattach.lock);
+        KeInitializeEvent(&ctx.reattach.drained_event, NotificationEvent, true);
         KeInitializeEvent(&ctx.removing_event, NotificationEvent, false);
         ExInitializeRundownProtection(&ctx.shutdown.rundown);
 
@@ -416,12 +418,10 @@ PAGED auto init_context(_In_ WDFDEVICE vhci)
         WDF_OBJECT_ATTRIBUTES_INIT(&attr);
         attr.ParentObject = vhci;
 
-        for (WDFSPINLOCK* v[] { &ctx.ports.lock, &ctx.reattach.lock }; auto lck: v) {
-                st = WdfSpinLockCreate(&attr, lck);
-                if (!NT_SUCCESS(st)) {
-                        Trace(TRACE_LEVEL_ERROR, "WdfSpinLockCreate %!STATUS!", st);
-                        return st;
-                }
+        st = WdfSpinLockCreate(&attr, &ctx.ports.lock);
+        if (!NT_SUCCESS(st)) {
+                Trace(TRACE_LEVEL_ERROR, "WdfSpinLockCreate %!STATUS!", st);
+                return st;
         }
 
         for (WDFWAITLOCK* v[] { &ctx.events.lock, &ctx.ude_lock }; auto lck: v) {
@@ -430,12 +430,6 @@ PAGED auto init_context(_In_ WDFDEVICE vhci)
                         Trace(TRACE_LEVEL_ERROR, "WdfWaitLockCreate %!STATUS!", st);
                         return st;
                 }
-        }
-
-        st = WdfCollectionCreate(&attr, &ctx.reattach.requests);
-        if (!NT_SUCCESS(st)) {
-                Trace(TRACE_LEVEL_ERROR, "WdfCollectionCreate %!STATUS!", st);
-                return st;
         }
 
         st = create_target_self(ctx.target_self, attr, vhci);
@@ -741,6 +735,11 @@ PAGED void vhci_self_managed_io_cleanup(_In_ WDFDEVICE vhci)
         stop_attach_attempts(ctx);
 
         close_all_devices(vhci, false);
+
+        if (auto t = ctx.target_self) {
+                WdfIoTargetClose(t);
+        }
+        wait_reattach_requests_drained(ctx);
 }
 
 _IRQL_requires_same_

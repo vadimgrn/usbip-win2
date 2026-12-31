@@ -60,8 +60,11 @@ struct vhci_ctx
                 unsigned int max_attempts; // constant
                 unsigned int first_delay; // constant
                 unsigned int max_delay; // constant
-                WDFCOLLECTION requests; // WDFREQUEST
-                WDFSPINLOCK lock;
+                LIST_ENTRY requests; // attach_ctx::entry, protected by lock
+                ULONG requests_cnt; // protected by lock
+                ULONG active_cnt; // live attach_request objects, protected by lock
+                KSPIN_LOCK lock; // embedded so callbacks remain valid during teardown
+                KEVENT drained_event; // signaled when active_cnt == 0
         } reattach;
 
         WDFWAITLOCK ude_lock; // serializes device create/plug-in against plugout_hardware

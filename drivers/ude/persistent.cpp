@@ -35,6 +35,8 @@ using namespace libdrv;
  */
 struct attach_ctx
 {
+        LIST_ENTRY entry; // head is vhci_ctx::reattach.requests, protected by reattach.lock
+
         WDFDEVICE vhci;
         WDFTIMER timer;
 
@@ -49,12 +51,33 @@ struct attach_ctx
 
         bool in_flight; // protected by reattach.lock
         bool delete_pending; // protected by reattach.lock
+        bool active_counted; // tracked in vhci_ctx::reattach.active_cnt
         ULONG cancel_refs; // protected by reattach.lock
 
         vhci::isolation_data iso; // isolation mode and owner of the device being (re)attached
         sid_blob caller_user_sid; // attaching user SID; iso.owner.sid is empty in isolation::session
 };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(attach_ctx, get_attach_ctx);
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+inline auto get_handle(_In_ attach_ctx *r)
+{
+        NT_ASSERT(r);
+        return static_cast<WDFREQUEST>(WdfObjectContextGetObject(r));
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void reattach_req_remove_locked(_Inout_ vhci_ctx &vhci, _Inout_ attach_ctx &r)
+{
+        if (!IsListEmpty(&r.entry)) {
+                RemoveEntryList(&r.entry);
+                InitializeListHead(&r.entry);
+                NT_ASSERT(vhci.reattach.requests_cnt);
+                --vhci.reattach.requests_cnt;
+        }
+}
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
@@ -65,9 +88,11 @@ void delete_attach_request(_In_ WDFREQUEST request)
         bool do_delete{};
 
         {
-                wdf::spinlock lck(vhci.reattach.lock);
+                wdm::spin_lock lck(vhci.reattach.lock);
                 NT_ASSERT(!r.in_flight);
                 NT_ASSERT(!r.delete_pending);
+
+                reattach_req_remove_locked(vhci, r);
 
                 if (r.cancel_refs) {
                         r.delete_pending = true;
@@ -90,7 +115,7 @@ void finish_cancel_ref(_In_ WDFREQUEST request)
         bool do_delete{};
 
         {
-                wdf::spinlock lck(vhci.reattach.lock);
+                wdm::spin_lock lck(vhci.reattach.lock);
                 NT_ASSERT(r.cancel_refs);
 
                 if (--r.cancel_refs == 0 && r.delete_pending) {
@@ -148,8 +173,8 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 auto reattach_req_count(_Inout_ vhci_ctx &vhci)
 {
-        wdf::spinlock lck(vhci.reattach.lock);
-        return WdfCollectionGetCount(vhci.reattach.requests);
+        wdm::spin_lock lck(vhci.reattach.lock);
+        return vhci.reattach.requests_cnt;
 }
 
 _IRQL_requires_same_
@@ -157,13 +182,11 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 auto reattach_req_count_user(_Inout_ vhci_ctx &vhci, _In_ const sid_blob &user_sid)
 {
         ULONG cnt = 0;
-        auto col = vhci.reattach.requests;
 
-        wdf::spinlock lck(vhci.reattach.lock);
+        wdm::spin_lock lck(vhci.reattach.lock);
 
-        for (auto n = WdfCollectionGetCount(col), i = 0UL; i < n; ++i) {
-                auto req = WdfCollectionGetItem(col, i);
-                auto &r = *get_attach_ctx(req);
+        for (auto e = vhci.reattach.requests.Flink; e != &vhci.reattach.requests; e = e->Flink) {
+                auto &r = *CONTAINING_RECORD(e, attach_ctx, entry);
                 if (is_valid(r.caller_user_sid) && r.caller_user_sid == user_sid) {
                         ++cnt;
                 }
@@ -174,37 +197,34 @@ auto reattach_req_count_user(_Inout_ vhci_ctx &vhci, _In_ const sid_blob &user_s
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-auto reattach_req_add(_Inout_ vhci_ctx &vhci, _In_ WDFOBJECT request)
+auto reattach_req_add(_Inout_ vhci_ctx &vhci, _Inout_ attach_ctx &r)
 {
-        wdf::spinlock lck(vhci.reattach.lock);
+        wdm::spin_lock lck(vhci.reattach.lock);
 
-        auto st = WdfCollectionAdd(vhci.reattach.requests, request);
-        if (!NT_SUCCESS(st)) {
-                Trace(TRACE_LEVEL_ERROR, "%04x, WdfCollectionAdd %!STATUS!", ptr04x(request), st);
+        if (get_flag(vhci.removing)) {
                 return false;
+        }
+
+        NT_ASSERT(IsListEmpty(&r.entry));
+        NT_ASSERT(!r.active_counted);
+
+        InsertTailList(&vhci.reattach.requests, &r.entry);
+        ++vhci.reattach.requests_cnt;
+
+        r.active_counted = true;
+        if (++vhci.reattach.active_cnt == 1) {
+                KeClearEvent(&vhci.reattach.drained_event);
         }
 
         return true;
 }
 
-/*
- * WdfCollectionRemove issues bugcheck if object is not found in collection.
- * imp_WdfCollectionRemove:WDFOBJECT XXX not in WDFCOLLECTION XXX, 0xc0000225(STATUS_NOT_FOUND)
- */
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-void reattach_req_remove(_Inout_ vhci_ctx &vhci, _In_ WDFOBJECT request)
+void reattach_req_remove(_Inout_ vhci_ctx &vhci, _Inout_ attach_ctx &r)
 {
-        auto col = vhci.reattach.requests;
-        wdf::spinlock lck(vhci.reattach.lock);
-
-        for (auto n = WdfCollectionGetCount(col), i = 0UL; i < n; ++i) {
-
-                if (WdfCollectionGetItem(col, i) == request) {
-                        WdfCollectionRemoveItem(col, i);
-                        break;
-                }
-        }
+        wdm::spin_lock lck(vhci.reattach.lock);
+        reattach_req_remove_locked(vhci, r);
 }
 
 _IRQL_requires_same_
@@ -291,16 +311,14 @@ auto reattach_req_remove(
         _Out_ bool &timer_stopped, _Out_ bool &cancel_sent)
 {
         wdf::ObjectRef ref;
-        auto col = vhci.reattach.requests;
         timer_stopped = false;
         cancel_sent = false;
 
-        wdf::spinlock lck(vhci.reattach.lock);
+        wdm::spin_lock lck(vhci.reattach.lock);
 
-        for (auto n = WdfCollectionGetCount(col), i = 0UL; i < n; ++i) {
+        for (auto e = vhci.reattach.requests.Flink; e != &vhci.reattach.requests; e = e->Flink) {
 
-                auto req = WdfCollectionGetItem(col, i);
-                auto &r = *get_attach_ctx(req);
+                auto &r = *CONTAINING_RECORD(e, attach_ctx, entry);
 
                 if (opt.location_hash && opt.location_hash != r.location_hash) {
                         continue;
@@ -317,8 +335,8 @@ auto reattach_req_remove(
                 if (cancel_sent) {
                         ++r.cancel_refs;
                 }
-                ref.reset(req);
-                WdfCollectionRemoveItem(col, i);
+                ref.reset(get_handle(&r));
+                reattach_req_remove_locked(vhci, r);
                 break;
         }
 
@@ -611,7 +629,7 @@ void on_plugin_hardware(
         auto &vhci = *get_vhci_ctx(req.vhci);
 
         {
-                wdf::spinlock lck(vhci.reattach.lock);
+                wdm::spin_lock lck(vhci.reattach.lock);
                 req.in_flight = false;
         }
 
@@ -641,7 +659,7 @@ void on_plugin_hardware(
         }
 
         {
-                wdf::spinlock lck(vhci.reattach.lock);
+                wdm::spin_lock lck(vhci.reattach.lock);
 
                 if (auto reason = cancel_reason(req, vhci)) {
                         TraceDbg("req %04x, %s before timer arm", ptr04x(request), reason);
@@ -685,7 +703,7 @@ void send_plugin_hardware(
         auto &vhci = *get_vhci_ctx(r.vhci);
 
         {
-                wdf::spinlock lck(vhci.reattach.lock);
+                wdm::spin_lock lck(vhci.reattach.lock);
                 if (auto reason = cancel_reason(r, vhci)) {
                         TraceDbg("req %04x, %s before send", ptr04x(request), reason);
                         return;
@@ -702,7 +720,7 @@ void send_plugin_hardware(
                 Trace(TRACE_LEVEL_ERROR, "WdfRequestSend %!STATUS!", err);
 
                 {
-                        wdf::spinlock lck(vhci.reattach.lock);
+                        wdm::spin_lock lck(vhci.reattach.lock);
                         r.in_flight = false;
                 }
                 delete_attach_request(request);
@@ -712,7 +730,7 @@ void send_plugin_hardware(
 
         bool cancel_now{};
         {
-                wdf::spinlock lck(vhci.reattach.lock);
+                wdm::spin_lock lck(vhci.reattach.lock);
                 if (r.in_flight && cancel_reason(r, vhci)) {
                         cancel_now = true;
                 }
@@ -801,7 +819,30 @@ void cleanup_attach_request(_In_ WDFOBJECT obj)
         auto r = get_attach_ctx(obj);
         auto vhci = get_vhci_ctx(r->vhci);
 
-        reattach_req_remove(*vhci, obj);
+        reattach_req_remove(*vhci, *r);
+}
+
+/*
+ * Not PAGED: EvtDestroyCallback on a WDFREQUEST can run at DISPATCH_LEVEL.
+ */
+_Function_class_(EVT_WDF_OBJECT_CONTEXT_DESTROY)
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void destroy_attach_request(_In_ WDFOBJECT obj)
+{
+        auto &r = *get_attach_ctx(obj);
+        if (!r.active_counted) {
+                return;
+        }
+
+        auto &vhci = *get_vhci_ctx(r.vhci);
+        wdm::spin_lock lck(vhci.reattach.lock);
+
+        r.active_counted = false;
+        NT_ASSERT(vhci.reattach.active_cnt);
+        if (--vhci.reattach.active_cnt == 0) {
+                KeSetEvent(&vhci.reattach.drained_event, IO_NO_INCREMENT, false);
+        }
 }
 
 _IRQL_requires_same_
@@ -813,6 +854,7 @@ PAGED auto create_attach_request(_In_ WDFDEVICE vhci, _In_ vhci_ctx &ctx, _In_ c
         WDF_OBJECT_ATTRIBUTES attr;
         WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, attach_ctx);
         attr.EvtCleanupCallback = cleanup_attach_request;
+        attr.EvtDestroyCallback = destroy_attach_request;
         attr.ParentObject = vhci;
 
         auto req = create_request(ctx.target_self, attr);
@@ -825,6 +867,7 @@ PAGED auto create_attach_request(_In_ WDFDEVICE vhci, _In_ vhci_ctx &ctx, _In_ c
                                         &dev.busid, dev.location_hash, dev.config.iso.owner.session_id);
 
         auto &r = *get_attach_ctx(req.get());
+        InitializeListHead(&r.entry);
         r.vhci = vhci;
         r.iso = dev.config.iso; // preserve isolation mode and owner across (re)attach
         r.caller_user_sid = dev.caller.user_sid;
@@ -838,7 +881,7 @@ PAGED auto create_attach_request(_In_ WDFDEVICE vhci, _In_ vhci_ctx &ctx, _In_ c
                   create_outbuf(r.outbuf, buf, attr) &&
                   create_timer(r.timer, attr) &&
                   init_attach_ctx(ctx, r, dev) &&
-                  reattach_req_add(ctx, req.get());
+                  reattach_req_add(ctx, r);
 
         if (!ok) {
                 req.reset();
@@ -1013,7 +1056,7 @@ PAGED void usbip::start_attach_attempts(
                 ++r.retry_cnt;
 
                 {
-                        wdf::spinlock lck(ctx.reattach.lock);
+                        wdm::spin_lock lck(ctx.reattach.lock);
                         if (auto reason = cancel_reason(r, ctx)) {
                                 TraceDbg("req %04x, %s before timer arm", ptr04x(req.get()), reason);
                                 return;
@@ -1072,6 +1115,15 @@ int usbip::stop_attach_attempts(_Inout_ vhci_ctx &vhci, _In_ const stop_attach_o
         }
 
         return cnt;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED void usbip::wait_reattach_requests_drained(_Inout_ vhci_ctx &vhci)
+{
+        PAGED_CODE();
+        auto st = KeWaitForSingleObject(&vhci.reattach.drained_event, Executive, KernelMode, false, nullptr);
+        NT_VERIFY(st == STATUS_SUCCESS);
 }
 
 _IRQL_requires_same_
