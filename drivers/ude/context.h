@@ -66,7 +66,11 @@ struct vhci_ctx
 
         WDFWAITLOCK ude_lock; // serializes device create/plug-in against plugout_hardware
         WDFIOTARGET target_self;
-        WDFDEVICE shutdown_device; // handles WdfDeviceShutdown
+
+        struct {
+                WDFDEVICE device; // handles WdfDeviceShutdown
+                EX_RUNDOWN_REF rundown;
+        } shutdown;
 
         LONG source_id_counter; // monotonic generator for non-zero device_attributes::source_id
         LONG removing; // use set_flag/get_flag

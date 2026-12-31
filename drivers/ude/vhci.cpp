@@ -14,6 +14,7 @@
 #include "volume_isolation.h"
 
 #include <libdrv/irp.h>
+#include <libdrv/rundown.h>
 #include <libdrv/wdm_cpp.h>
 #include <libdrv/utils.h>
 #include <libdrv/security.h>
@@ -39,6 +40,35 @@ struct shutdown_ctx
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(shutdown_ctx, get_shutdown_ctx)
 
 /*
+ * Not PAGED: EvtDestroyCallback on a WDFDEVICE can run at DISPATCH_LEVEL.
+ */
+_Function_class_(EVT_WDF_OBJECT_CONTEXT_DESTROY)
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void shutdown_device_destroy(_In_ WDFOBJECT object)
+{
+        auto &sctx = *get_shutdown_ctx(object);
+        if (auto &vhci = sctx.vhci) {
+                WdfObjectDereference(vhci);
+                vhci = WDF_NO_HANDLE;
+        }
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED void delete_shutdown_device(_In_ WDFDEVICE vhci)
+{
+        PAGED_CODE();
+        auto &ctx = *get_vhci_ctx(vhci);
+
+        if (auto dev = static_cast<WDFDEVICE>(InterlockedExchangePointer(
+                        reinterpret_cast<void* volatile*>(&ctx.shutdown.device), nullptr))) {
+                WdfObjectDelete(dev);
+                ExWaitForRundownProtectionRelease(&ctx.shutdown.rundown);
+        }
+}
+
+/*
  * WDF calls the callback at PASSIVE_LEVEL if object's handle type is WDFDEVICE.
  */
 _Function_class_(EVT_WDF_DEVICE_CONTEXT_CLEANUP)
@@ -55,10 +85,7 @@ PAGED void vhci_cleanup(_In_ WDFOBJECT object)
         set_flag(ctx.removing); // used to set earlier
         KeSetEvent(&ctx.removing_event, IO_NO_INCREMENT, false);
 
-        if (auto &dev = ctx.shutdown_device) {
-                WdfObjectDelete(dev);
-                dev = WDF_NO_HANDLE;
-        }
+        delete_shutdown_device(vhci);
 
         session::unregister_volume_notification(vhci); // stop_volume_notification is redundant
         session::unregister_session_notification(vhci);
@@ -383,6 +410,7 @@ PAGED auto init_context(_In_ WDFDEVICE vhci)
         InitializeListHead(&ctx.events.fileobjects);
         InitializeListHead(&ctx.ports.pending_attaches);
         KeInitializeEvent(&ctx.removing_event, NotificationEvent, false);
+        ExInitializeRundownProtection(&ctx.shutdown.rundown);
 
         WDF_OBJECT_ATTRIBUTES attr;
         WDF_OBJECT_ATTRIBUTES_INIT(&attr);
@@ -585,20 +613,6 @@ PAGED void vhci_cancel_remove(
         WdfIoQueueStart(ctx.events.reads);
 }
 
-_Function_class_(EVT_WDF_DEVICE_SELF_MANAGED_IO_INIT)
-_IRQL_requires_same_
-_IRQL_requires_(PASSIVE_LEVEL)
-PAGED NTSTATUS vhci_self_managed_io_init(_In_ WDFDEVICE vhci)
-{
-        PAGED_CODE();
-        TraceDbg("%04x", ptr04x(vhci));
-
-        plugin_persistent_devices(vhci, persistent_filter::non_isolated_only);
-        session::start_isolated_persistent_devices(vhci);
-
-        return STATUS_SUCCESS;
-}
-
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED void close_all_devices(_In_ WDFDEVICE vhci, _In_ bool abortive)
@@ -628,9 +642,15 @@ PAGED void vhci_shutdown(_In_ WDFDEVICE control_device)
         PAGED_CODE();
 
         auto vhci = get_shutdown_ctx(control_device)->vhci;
+        auto &ctx = *get_vhci_ctx(vhci);
+
+        rundown_guard guard(ctx.shutdown.rundown);
+        if (!guard) {
+                return;
+        }
+
         Trace(TRACE_LEVEL_INFORMATION, "vhci %04x", ptr04x(vhci));
 
-        auto &ctx = *get_vhci_ctx(vhci);
         set_flag(ctx.removing);
         KeSetEvent(&ctx.removing_event, IO_NO_INCREMENT, false);
 
@@ -644,7 +664,6 @@ PAGED void vhci_shutdown(_In_ WDFDEVICE control_device)
         close_all_devices(vhci, true);
 }
 
-_Function_class_(init_func_t)
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED auto create_shutdown_device(_In_ WDFDEVICE vhci)
@@ -662,6 +681,7 @@ PAGED auto create_shutdown_device(_In_ WDFDEVICE vhci)
 
         WDF_OBJECT_ATTRIBUTES attr; // parent must remain NULL (WDFDRIVER) for control devices
         WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, shutdown_ctx);
+        attr.EvtDestroyCallback = shutdown_device_destroy;
 
         WDFDEVICE dev{};
         auto st = WdfDeviceCreate(&init, &attr, &dev);
@@ -673,12 +693,32 @@ PAGED auto create_shutdown_device(_In_ WDFDEVICE vhci)
                 return st;
         }
 
+        WdfObjectReference(vhci);
         get_shutdown_ctx(dev)->vhci = vhci;
-        get_vhci_ctx(vhci)->shutdown_device = dev;
+        get_vhci_ctx(vhci)->shutdown.device = dev;
 
         WdfControlFinishInitializing(dev);
 
         TraceDbg("vhci %04x, shutdown_device %04x", ptr04x(vhci), ptr04x(dev));
+        return STATUS_SUCCESS;
+}
+
+_Function_class_(EVT_WDF_DEVICE_SELF_MANAGED_IO_INIT)
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED NTSTATUS vhci_self_managed_io_init(_In_ WDFDEVICE vhci)
+{
+        PAGED_CODE();
+        TraceDbg("%04x", ptr04x(vhci));
+
+        auto st = create_shutdown_device(vhci);
+        if (!NT_SUCCESS(st)) {
+                return st;
+        }
+
+        plugin_persistent_devices(vhci, persistent_filter::non_isolated_only);
+        session::start_isolated_persistent_devices(vhci);
+
         return STATUS_SUCCESS;
 }
 
@@ -694,6 +734,7 @@ PAGED void vhci_self_managed_io_cleanup(_In_ WDFDEVICE vhci)
         set_flag(ctx.removing);
         KeSetEvent(&ctx.removing_event, IO_NO_INCREMENT, false);
 
+        delete_shutdown_device(vhci);
         session::unregister_volume_notification(vhci);
         vhci::abort_pending_attaches(vhci);
         stop_attach_attempts(ctx);
@@ -930,7 +971,6 @@ PAGED auto create_vhci(_Out_ WDFDEVICE &vhci, _In_ WDFDEVICE_INIT *init)
                 add_usbdevice_emulation, vhci::create_queues,
                 session::register_volume_notification,
                 session::register_session_notification,
-                create_shutdown_device,
         };
 
         for (auto f: functions) {
