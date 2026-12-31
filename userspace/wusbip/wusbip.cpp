@@ -1759,7 +1759,7 @@ std::expected<std::vector<device_config>, DWORD> MainFrame::collect_persistent_d
         auto &tree = *m_treeListCtrl;
         std::vector<device_config> persistent;
 
-        for (auto &dev: get_devices(tree)) {
+        for (auto &dev: get_devices(tree, is_server)) {
                 if (!is_checked(dev, COL_PERSISTENT)) {
                         continue;
                 }
