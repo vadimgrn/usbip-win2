@@ -1,4 +1,4 @@
-﻿<p align="center">
+<p align="center">
   <img src="userspace/wusbip/resources/USBip.svg" width="256" alt="USBip logo"/>
 </p>
 

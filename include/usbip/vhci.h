@@ -20,7 +20,7 @@
 #include "offsetof_ex.h"
 
 /*
- * Strings encoding is UTF8. 
+ * Strings encoding is UTF8.
  */
 
 namespace usbip
@@ -215,7 +215,7 @@ namespace usbip::vhci::ioctl
 
 enum class function { // 12 bit
         plugin_hardware = 0x800, // values of less than 0x800 are reserved for Microsoft
-        plugout_hardware, 
+        plugout_hardware,
         get_imported_devices,
         set_persistent,
         get_persistent,
