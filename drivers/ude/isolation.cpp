@@ -11,6 +11,7 @@
 #include "device.h"
 #include "persistent.h"
 
+#include <libdrv/rundown.h>
 #include <libdrv/security.h>
 
 using namespace usbip;
@@ -22,6 +23,7 @@ namespace
 struct vhci_session_ctx
 {
         void *session_notification; // IoRegisterContainerNotification(IoSessionStateNotification)
+        EX_RUNDOWN_REF rundown;
         LONG filter_attached; // set when ude_filter attaches to ROOT_HUB30
         LONG isolated_persistent_started; // set once isolated boot-time persistent attaches are launched
 };
@@ -134,6 +136,16 @@ PAGED NTSTATUS NTAPI session_notification_cb(
 
         auto vhci_dev = static_cast<WDFDEVICE>(context);
         NT_ASSERT(vhci_dev);
+
+        auto sctx = get_vhci_session_ctx(vhci_dev);
+        if (!sctx) {
+                return STATUS_SUCCESS;
+        }
+
+        rundown_guard guard(sctx->rundown);
+        if (!guard) {
+                return STATUS_SUCCESS;
+        }
 
         auto &vhci = *get_vhci_ctx(vhci_dev);
         if (get_flag(vhci.removing)) {
@@ -434,6 +446,8 @@ PAGED NTSTATUS usbip::session::register_session_notification(_In_ WDFDEVICE vhci
                 return st;
         }
 
+        ExInitializeRundownProtection(&ctx->rundown);
+
         IO_SESSION_STATE_NOTIFICATION note {
                 .Size = sizeof(note),
                 .IoObject = WdfDeviceWdmGetDeviceObject(vhci),
@@ -464,9 +478,9 @@ PAGED void usbip::session::unregister_session_notification(_In_ WDFDEVICE vhci)
                 return;
         }
 
-        if (auto &p = ctx->session_notification) {
+        if (auto p = InterlockedExchangePointer(&ctx->session_notification, nullptr)) {
                 IoUnregisterContainerNotification(p);
-                p = nullptr;
+                ExWaitForRundownProtectionRelease(&ctx->rundown);
         }
 }
 

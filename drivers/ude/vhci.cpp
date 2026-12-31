@@ -736,6 +736,7 @@ PAGED void vhci_self_managed_io_cleanup(_In_ WDFDEVICE vhci)
 
         delete_shutdown_device(vhci);
         session::unregister_volume_notification(vhci);
+        session::unregister_session_notification(vhci);
         vhci::abort_pending_attaches(vhci);
         stop_attach_attempts(ctx);
 
