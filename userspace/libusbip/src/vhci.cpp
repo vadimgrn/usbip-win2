@@ -136,7 +136,7 @@ constexpr bool is_valid(_In_ vhci::state st) noexcept
         return false;
 }
 
-DWORD assign(_Inout_ vhci::imported_device_config &dst, _In_ const device_config &src)
+DWORD assign(_Inout_ vhci::imported_device_params &dst, _In_ const device_config &src)
 {
         switch (src.recv_mode) {
         case receive_mode::zero_copy:
@@ -156,7 +156,12 @@ DWORD assign(_Inout_ vhci::imported_device_config &dst, _In_ const device_config
                 return err;
         }
 
-        if (auto err = assign(dst.serial, src.serial)) {
+        return assign(dst.serial, src.serial);
+}
+
+DWORD assign(_Inout_ vhci::imported_device_config &dst, _In_ const device_config &src)
+{
+        if (auto err = assign(dst.params, src)) {
                 return err;
         }
 
@@ -188,21 +193,22 @@ std::optional<device_config> make_device_config(_In_ const vhci::imported_device
                 return std::nullopt;
         }
 
-        auto serial = to_string_view(cfg.serial);
-        if (serial.empty() && *cfg.serial) {
-                libusbip::output("unterminated imported_device_config::serial");
+        auto &p = cfg.params;
+        auto serial = to_string_view(p.serial);
+        if (serial.empty() && *p.serial) {
+                libusbip::output("unterminated imported_device_params::serial");
                 return std::nullopt;
         }
 
-        auto &iso = cfg.iso;
+        auto &iso = p.iso;
 
         if (!vhci::is_valid(iso.mode)) {
-                libusbip::output("invalid imported_device_config::iso.mode {}", static_cast<int>(iso.mode));
+                libusbip::output("invalid imported_device_params::iso.mode {}", static_cast<int>(iso.mode));
                 return std::nullopt;
         }
 
         if (iso.mode != isolation::user && iso.owner.has_sid()) {
-                libusbip::output("unexpected SID in imported_device_config::iso.mode {}", static_cast<int>(iso.mode));
+                libusbip::output("unexpected SID in imported_device_params::iso.mode {}", static_cast<int>(iso.mode));
                 return std::nullopt;
         }
 
@@ -219,10 +225,10 @@ std::optional<device_config> make_device_config(_In_ const vhci::imported_device
         return device_config {
                 .location = std::move(*loc),
                 .serial{serial},
-                .recv_mode = cfg.wsk_events ? receive_mode::low_latency : receive_mode::zero_copy,
+                .recv_mode = p.wsk_events ? receive_mode::low_latency : receive_mode::zero_copy,
                 .iso_mode = iso.mode,
                 .user = std::move(user),
-                .reconnect = cfg.reconnect,
+                .reconnect = p.reconnect,
         };
 }
 

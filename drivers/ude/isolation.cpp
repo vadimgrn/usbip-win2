@@ -243,7 +243,7 @@ PAGED NTSTATUS usbip::session::get_caller_owner(
 
 /*
  * Evaluation order does not matter: session and user isolation modes are
- * mutually exclusive based on config.iso.mode, so checking session isolation
+ * mutually exclusive based on params.iso.mode, so checking session isolation
  * first cannot bypass user isolation.
  */
 _IRQL_requires_same_
@@ -277,7 +277,7 @@ PAGED bool usbip::session::is_session_owner(_In_ const device_ctx &dev, _In_ con
 
 /*
  * Evaluation order does not matter: session and user isolation modes are
- * mutually exclusive based on config.iso.mode, so checking session isolation
+ * mutually exclusive based on params.iso.mode, so checking session isolation
  * first cannot bypass user isolation.
  */
 _IRQL_requires_same_
@@ -323,7 +323,7 @@ PAGED bool usbip::session::is_access_denied(
         PAGED_CODE();
 
         NT_ASSERT(!fobj.is_admin);
-        auto &owner = attr.config.iso.owner;
+        auto &owner = attr.params.iso.owner;
 
         if (owner.has_sid()) {
                 return owner.sid != fobj.owner.sid;
@@ -369,7 +369,7 @@ PAGED bool usbip::session::is_access_denied(_In_ const fileobject_ctx &fobj, _In
 }
 
 /*
- * attr.config.iso is mandatory for USB device isolation; caller.user_sid is also
+ * attr.params.iso is mandatory for USB device isolation; caller.user_sid is also
  * captured for user-mode isolation::none attaches (per-user port quota accounting)
  * and caller.logon_sid is stored for volume DACL hardening (logon SIDs may be absent
  * and empty SIDs are handled by volume isolation).
@@ -381,12 +381,12 @@ PAGED NTSTATUS usbip::session::init_requestor_isolation(
 {
         PAGED_CODE();
 
-        auto st = init_requestor_isolation(request, attr.config.iso);
+        auto st = init_requestor_isolation(request, attr.params.iso);
         if (!NT_SUCCESS(st)) {
                 return st;
         }
 
-        auto &iso = attr.config.iso;
+        auto &iso = attr.params.iso;
         auto &caller = attr.caller;
 
         if (WdfRequestGetRequestorMode(request) == KernelMode) {

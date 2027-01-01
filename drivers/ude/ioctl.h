@@ -15,8 +15,8 @@ namespace usbip
  * (libdrv::set_volume_dacl), session-isolation checks, and per-user port quotas.
  *
  * - user_sid: User Account SID (TokenUser, S-1-5-21-...).
- *   In isolation::user mode this equals config.iso.owner.sid.
- *   In isolation::session mode config.iso.owner.sid must remain empty
+ *   In isolation::user mode this equals params.iso.owner.sid.
+ *   In isolation::session mode params.iso.owner.sid must remain empty
  *   (owner.has_sid() == false), so the attaching caller's User SID is stored here.
  *   Also recorded for user-mode isolation::none attaches for per-user port quota accounting.
  * - logon_sid: Logon Session SID (TokenGroups SE_GROUP_LOGON_ID, S-1-5-5-X-Y)
@@ -66,7 +66,7 @@ namespace usbip::vhci::ioctl
  * Kernel-only extension for self-sent reattach requests (target_self, KernelMode).
  * Preserves the original attaching caller's SIDs across reconnects when the
  * IOCTL arrives in KernelMode with no user-mode token (needed for session
- * isolation and per-user quota/DACL tracking, where config.iso.owner.sid is empty).
+ * isolation and per-user quota/DACL tracking, where params.iso.owner.sid is empty).
  */
 struct plugin_hardware_ex : plugin_hardware
 {

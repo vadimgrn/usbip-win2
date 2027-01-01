@@ -1559,7 +1559,7 @@ int usbip::vhci::abort_pending_attaches(_In_ WDFDEVICE vhci, _In_ ULONG session_
                                         continue;
                                 }
 
-                                auto &iso = ext.attr.config.iso;
+                                auto &iso = ext.attr.params.iso;
                                 auto match = session_id == session::invalid ||
                                              (iso.mode == vhci::isolation::session &&
                                               iso.owner.has_session() &&
@@ -1708,7 +1708,7 @@ PAGED NTSTATUS usbip::vhci::fill(_Out_ imported_device &dev, _In_ const device_a
         dev = {};
         dev.port = port;
         dev.location_hash = r.location_hash;
-        dev.config = r.config;
+        dev.config.params = r.params;
         dev.hw = r.hw;
 
         return fill_location(dev.config.location, r);
@@ -1787,7 +1787,7 @@ PAGED void usbip::vhci::device_state_changed(
 
         TraceDbg("%!USTR!:%!USTR!/%!USTR!, port %d, %!vhci_state!, session %lu, subscribers %d",
                   &attr.node_name, &attr.service_name, &attr.busid, port, int(state),
-                  attr.config.iso.owner.session_id, subscribers);
+                  attr.params.iso.owner.session_id, subscribers);
 
         if (auto evt = make_device_state(vhci, attr, port, state)) {
                 broadcast_event(ctx, evt.get<WDFMEMORY>(), attr);

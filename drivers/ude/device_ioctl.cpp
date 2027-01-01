@@ -254,7 +254,7 @@ _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 auto fill_usb_device_serial(
         _In_ WDFREQUEST request, _Inout_ _URB_CONTROL_TRANSFER_EX &r,
-        _In_ const vhci::imported_device_config &config, _In_ ULONG buf_len)
+        _In_ const vhci::imported_device_params &params, _In_ ULONG buf_len)
 {
         const UCHAR hdr_sz = usb_string_descr_size(0);
 
@@ -264,9 +264,9 @@ auto fill_usb_device_serial(
         }
 
         size_t serial_cch;
-        auto st = RtlStringCchLengthA(config.serial, ARRAYSIZE(config.serial), &serial_cch);
+        auto st = RtlStringCchLengthA(params.serial, ARRAYSIZE(params.serial), &serial_cch);
         if (!NT_SUCCESS(st)) {
-                Trace(TRACE_LEVEL_ERROR, "RtlStringCchLengthA('%.15s') %!STATUS!", config.serial, st);
+                Trace(TRACE_LEVEL_ERROR, "RtlStringCchLengthA('%.15s') %!STATUS!", params.serial, st);
                 return st;
         }
 
@@ -289,7 +289,7 @@ auto fill_usb_device_serial(
         auto cch = min(buf_cch, serial_cch);
 
         for (size_t i{}; i < cch; ++i) {
-                UCHAR ch = config.serial[i];
+                UCHAR ch = params.serial[i];
                 NT_ASSERT(is_ascii(ch));
                 sd->bString[i] = ch;
         }
@@ -371,7 +371,7 @@ auto control_transfer(
         if (auto idx = get_device_string_descr(pkt); !idx) {
                 // not a string descriptor request or get list of supported languages
         } else if (auto &attr = dev.attributes(); idx == attr.hw.iserial) { // iSerialNumber
-                return fill_usb_device_serial(request, r, attr.config, buf_len);
+                return fill_usb_device_serial(request, r, attr.params, buf_len);
         }
 
         wsk_context_ptr ctx(&dev, request);

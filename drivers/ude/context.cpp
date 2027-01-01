@@ -157,14 +157,13 @@ PAGED NTSTATUS usbip::create_device_ctx_ext(
         while (!(id = static_cast<ULONG>(InterlockedIncrement(&counter))));
         ext.attr.source_id = id;
 
-        auto &config = ext.attr.config;
-        config.wsk_events = cfg.wsk_events;
-        config.reconnect = cfg.reconnect;
-        config.iso = cfg.iso;
+        ext.attr.params = cfg.params;
 
-        st = RtlStringCbCopyNA(config.serial, sizeof(config.serial), cfg.serial, sizeof(cfg.serial));
+        st = RtlStringCbCopyNExA(ext.attr.params.serial, sizeof(ext.attr.params.serial),
+                                 cfg.params.serial, sizeof(cfg.params.serial),
+                                 nullptr, nullptr, STRSAFE_FILL_BEHIND_NULL);
         if (!NT_SUCCESS(st)) {
-                Trace(TRACE_LEVEL_ERROR, "RtlStringCbCopyNA(serial) %!STATUS!", st);
+                Trace(TRACE_LEVEL_ERROR, "RtlStringCbCopyNExA(serial) %!STATUS!", st);
                 return st;
         }
 
@@ -220,13 +219,13 @@ void usbip::free(_Inout_ device_attributes &r)
 
 bool usbip::device_ctx::is_session_isolated() const
 {
-        auto &data = attributes().config.iso;
+        auto &data = attributes().params.iso;
         return data.mode == vhci::isolation::session && data.owner.has_session();
 }
 
 bool usbip::device_ctx::is_user_isolated() const
 {
-        auto &data = attributes().config.iso;
+        auto &data = attributes().params.iso;
         return data.mode == vhci::isolation::user && data.owner.has_sid();
 }
 

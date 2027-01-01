@@ -76,7 +76,7 @@ struct device_owner
 };
 
 /*
- * In imported_device_config::iso (PLUGIN_HARDWARE, GET_IMPORTED_DEVICES),
+ * In imported_device_params::iso (PLUGIN_HARDWARE, GET_IMPORTED_DEVICES),
  * owner.sid is populated only for isolation::user and must be empty otherwise.
  * Internal get_port_isolation::data also populates owner.sid for isolation::session.
  */
@@ -98,13 +98,18 @@ struct imported_device_location
         char host[1025];  // NI_MAXHOST in ws2def.h
 };
 
-struct imported_device_config
+struct imported_device_params
 {
-        imported_device_location location;
+        isolation_data iso;
         char serial[SERIAL_BUFSZ];
         bool wsk_events;
         bool reconnect; // reconnect on initial attach failure and later disconnect
-        isolation_data iso;
+};
+
+struct imported_device_config
+{
+        imported_device_params params;
+        imported_device_location location;
 };
 
 /**

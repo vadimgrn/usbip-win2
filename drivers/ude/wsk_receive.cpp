@@ -590,7 +590,7 @@ void post_process(_Inout_ device_ctx &dev, _Inout_ USB_DEVICE_DESCRIPTOR &d)
                 add_storage_flags(attr.hw.storage_flags, vhci::imported_device_hardware::flag_maybe_storage);
         }
 
-        if (*attr.config.serial) {
+        if (*attr.params.serial) {
                 if (!d.iSerialNumber) {
                         d.iSerialNumber = MAXUCHAR; // max possible
                 }

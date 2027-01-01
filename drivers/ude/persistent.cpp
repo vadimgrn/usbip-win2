@@ -407,13 +407,13 @@ PAGED auto validate(_In_ const device_attributes &r)
                 return STATUS_INVALID_PARAMETER;
         }
 
-        auto st = validate_serial_number(r.config.serial);
+        auto st = validate_serial_number(r.params.serial);
         if (!NT_SUCCESS(st)) {
-                Trace(TRACE_LEVEL_ERROR, "bad serial '%s'", r.config.serial);
+                Trace(TRACE_LEVEL_ERROR, "bad serial '%s'", r.params.serial);
                 return st;
         }
 
-        if (auto &iso = r.config.iso; iso.mode == vhci::isolation::user) {
+        if (auto &iso = r.params.iso; iso.mode == vhci::isolation::user) {
                 if (!is_user_sid(iso.owner.sid)) {
                         Trace(TRACE_LEVEL_ERROR, "valid user SID is required for user isolation");
                         return STATUS_INVALID_SID;
@@ -423,7 +423,7 @@ PAGED auto validate(_In_ const device_attributes &r)
                 return STATUS_INVALID_PARAMETER;
         }
 
-        if (!r.config.reconnect) {
+        if (!r.params.reconnect) {
                 Trace(TRACE_LEVEL_ERROR, "reconnect must be enabled for persistent devices");
                 return STATUS_INVALID_PARAMETER;
         }
@@ -531,13 +531,13 @@ PAGED auto parse_token(_Inout_ device_attributes &r, _In_ const UNICODE_STRING &
         } else if (equal(key, L"busid", true)) {
                 r.busid = val;
         } else if (equal(key, L"serial", true)) {
-                return parse_serial(r.config.serial, val);
+                return parse_serial(r.params.serial, val);
         } else if (equal(key, L"recv_mode", true)) {
-                return parse_recv_mode(r.config.wsk_events, val);
+                return parse_recv_mode(r.params.wsk_events, val);
         } else if (equal(key, L"isolate", true)) {
-                return parse_isolation_mode(r.config.iso.mode, val);
+                return parse_isolation_mode(r.params.iso.mode, val);
         } else if (equal(key, L"user_sid", true)) {
-                return parse_sid(r.config.iso.owner.sid, val);
+                return parse_sid(r.params.iso.owner.sid, val);
         }
 
         return STATUS_SUCCESS; // unknown keys are ignored for forward compatibility
@@ -553,7 +553,7 @@ PAGED auto parse_device_str(_Out_ device_attributes &r, _In_ const UNICODE_STRIN
 {
         PAGED_CODE();
         r = {
-                .config{ .reconnect = true }
+                .params{ .reconnect = true }
         };
 
         if (!has_text(device_str)) {
@@ -810,7 +810,7 @@ PAGED bool init_attach_ctx(_Inout_ vhci_ctx &vhci, _Inout_ attach_ctx &r, _In_ c
 
         req = {};
         req.size = sizeof(req);
-        req.config = attr.config;
+        req.config.params = attr.params;
         req.caller = attr.caller;
 
         return NT_SUCCESS(fill_location(req.config.location, attr));
@@ -871,12 +871,12 @@ PAGED auto create_attach_request(_In_ WDFDEVICE vhci, _In_ vhci_ctx &ctx, _In_ c
 
         Trace(TRACE_LEVEL_INFORMATION, "%04x, %!USTR!:%!USTR!/%!USTR!, hash %lx, session %lu",
                                         ptr04x(req.get()), &dev.node_name, &dev.service_name,
-                                        &dev.busid, dev.location_hash, dev.config.iso.owner.session_id);
+                                        &dev.busid, dev.location_hash, dev.params.iso.owner.session_id);
 
         auto &r = *get_attach_ctx(req.get());
         InitializeListHead(&r.entry);
         r.vhci = vhci;
-        r.iso = dev.config.iso; // preserve isolation mode and owner across (re)attach
+        r.iso = dev.params.iso; // preserve isolation mode and owner across (re)attach
         r.caller_user_sid = dev.caller.user_sid;
 
         vhci::ioctl::plugin_hardware_ex *buf{};
@@ -1046,9 +1046,9 @@ PAGED void usbip::start_attach_attempts(
 
         if (get_flag(ctx.removing)) {
                 TraceDbg("vhci is being removing");
-        } else if (delayed && !(attr.config.reconnect && ctx.reattach.max_attempts)) {
+        } else if (delayed && !(attr.params.reconnect && ctx.reattach.max_attempts)) {
                 TraceDbg("reattach disabled (reconnect %!bool!, max_attempts %u)",
-                         attr.config.reconnect, ctx.reattach.max_attempts);
+                         attr.params.reconnect, ctx.reattach.max_attempts);
         } else if (!attr.caller.is_admin && !libdrv::is_valid(attr.caller.user_sid)) {
                 Trace(TRACE_LEVEL_ERROR, "non-admin reattach missing caller SID");
         } else if (!attr.caller.is_admin &&
@@ -1158,15 +1158,15 @@ PAGED void usbip::plugin_persistent_devices(_In_ WDFDEVICE vhci, _In_ persistent
                         continue;
                 }
 
-                auto isolated = attr.config.iso.mode != vhci::isolation::none;
+                auto isolated = attr.params.iso.mode != vhci::isolation::none;
 
                 if ((filter == persistent_filter::non_isolated_only && isolated) ||
                     (filter == persistent_filter::isolated_only && !isolated)) {
                         continue;
                 }
 
-                if (attr.config.iso.mode == vhci::isolation::user) {
-                        attr.caller.user_sid = attr.config.iso.owner.sid;
+                if (attr.params.iso.mode == vhci::isolation::user) {
+                        attr.caller.user_sid = attr.params.iso.owner.sid;
                 }
 
                 attr.caller.is_admin = true;
@@ -1289,7 +1289,7 @@ PAGED NTSTATUS usbip::filter_persistent_devices(
                         continue;
                 }
 
-                auto &iso = attr.config.iso;
+                auto &iso = attr.params.iso;
                 auto visible = iso.mode == vhci::isolation::none ||
                                (iso.mode == vhci::isolation::user && iso.owner.sid == caller_sid);
 

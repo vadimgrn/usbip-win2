@@ -501,7 +501,7 @@ PAGED auto connected(
                 return STATUS_CANCELLED;
         }
 
-        if (ext.attr.config.iso.mode != vhci::isolation::none && !is_filter_attached(ctx.vhci)) {
+        if (ext.attr.params.iso.mode != vhci::isolation::none && !is_filter_attached(ctx.vhci)) {
                 vhci::unregister_pending_attach(ctx.vhci, ext);
                 Trace(TRACE_LEVEL_ERROR, "usbip2_filter is not attached to root hub; refusing isolated plug-in");
                 return STATUS_DEVICE_NOT_READY;
@@ -725,11 +725,11 @@ PAGED void update_attach_attempts(
         auto hash = attr.location_hash;
         bool reattach = !NT_SUCCESS(st);
 
-        if (reattach && !(attr.config.reconnect && can_reattach(vhci_dev, hash, st))) {
+        if (reattach && !(attr.params.reconnect && can_reattach(vhci_dev, hash, st))) {
                 return;
         }
 
-        auto filter = attr.config.iso;
+        auto filter = attr.params.iso;
 
         if (filter.mode == vhci::isolation::session && libdrv::is_valid(attr.caller.user_sid)) {
                 filter.owner.sid = attr.caller.user_sid; // scope session-isolated cancellation to the attaching user
@@ -911,8 +911,8 @@ PAGED auto plugin_hardware(
 {
         PAGED_CODE();
 
-        auto &cfg = r.config;
-        NT_ASSERT(is_valid(cfg.iso.mode));
+        auto &p = r.config.params;
+        NT_ASSERT(is_valid(p.iso.mode));
 
         auto vhci = get_vhci(request);
         if (get_flag(get_vhci_ctx(vhci)->removing)) {
@@ -940,8 +940,8 @@ PAGED auto plugin_hardware(
 
         Trace(TRACE_LEVEL_INFORMATION, "%!USTR!:%!USTR!/%!USTR!, serial '%s', internal %d, reconnect %d, wsk events %d, %!vhci_isolation!",
                                         &ext.attr.node_name, &ext.attr.service_name, &ext.attr.busid,
-                                        ext.attr.config.serial, internal, cfg.reconnect,
-                                        cfg.wsk_events, int(cfg.iso.mode));
+                                        ext.attr.params.serial, internal, p.reconnect,
+                                        p.wsk_events, int(p.iso.mode));
 
         if (is_ex) {
                 auto &ex = static_cast<const vhci::ioctl::plugin_hardware_ex&>(r);
@@ -955,7 +955,7 @@ PAGED auto plugin_hardware(
                 return st;
         }
 
-        if (ext.attr.config.iso.mode != vhci::isolation::none && !is_filter_attached(vhci)) {
+        if (ext.attr.params.iso.mode != vhci::isolation::none && !is_filter_attached(vhci)) {
                 Trace(TRACE_LEVEL_ERROR, "usbip2_filter is not attached to root hub; refusing isolated attach");
                 return STATUS_DEVICE_NOT_READY;
         }
@@ -1016,14 +1016,14 @@ PAGED NTSTATUS plugin_hardware(_In_ WDFREQUEST request, _In_ bool internal)
                 return USBIP_ERROR_ABI;
         }
 
-        st = validate_serial_number(in->config.serial);
+        st = validate_serial_number(in->config.params.serial);
         if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "validate_serial_number %!STATUS!", st);
                 return st;
         }
 
-        if (!is_valid(in->config.iso.mode)) {
-                Trace(TRACE_LEVEL_ERROR, "invalid isolation mode %d", int(in->config.iso.mode));
+        if (!is_valid(in->config.params.iso.mode)) {
+                Trace(TRACE_LEVEL_ERROR, "invalid isolation mode %d", int(in->config.params.iso.mode));
                 return STATUS_INVALID_PARAMETER;
         }
 
@@ -1661,7 +1661,7 @@ PAGED auto get_port_isolation(_In_ WDFQUEUE queue, _In_ WDFREQUEST request)
         out->port = in->port;
         out->pdo = nullptr;
         out->device_id = dev.id;
-        out->data = attr.config.iso;
+        out->data = attr.params.iso;
 
         if (out->data.mode == vhci::isolation::session) {
                 out->data.owner.sid = attr.caller.user_sid;

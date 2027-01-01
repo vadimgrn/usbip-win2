@@ -115,7 +115,7 @@ struct device_attributes
         ULONG source_id;
         //
         vhci::imported_device_hardware hw;
-        vhci::imported_device_config config; // for ioctl::get_imported_devices
+        vhci::imported_device_params params; // for ioctl::get_imported_devices
 
         caller_security caller;
 };
@@ -208,8 +208,8 @@ struct device_ctx
         auto& attributes() const { return ext().attr; }
 
         auto speed() const { return attributes().hw.speed; }
-        auto wsk_events() const { return attributes().config.wsk_events; }
-        auto&& owner(this auto&& self) { return self.attributes().config.iso.owner; }
+        auto wsk_events() const { return attributes().params.wsk_events; }
+        auto&& owner(this auto&& self) { return self.attributes().params.iso.owner; }
 
         bool is_session_isolated() const;
         bool is_user_isolated() const;
