@@ -42,7 +42,6 @@ namespace
 
 using namespace usbip;
 
-const auto g_persistent_mark = L'\u2713'; // CHECK MARK, 2714 HEAVY CHECK MARK
 auto &g_key_devices = L"/devices";
 auto &g_key_url = L"url";
 
@@ -76,6 +75,7 @@ consteval auto get_saved_keys()
                 { L"serial", COL_SERIAL },
                 { L"receive_mode", COL_RECEIVE_MODE },
                 { L"isolation", COL_ISOLATION },
+                { L"reconnect", COL_RECONNECT },
                 { L"notes", COL_NOTES },
         });
 }
@@ -123,10 +123,10 @@ void log(_In_ const device_state &st)
         wxString recv_mode = to_config_string(d.config.recv_mode);
         wxString iso_mode = to_config_string(d.config.iso_mode);
 
-        auto s = std::format("{}:{}/{} {}, port {}, devid {:x}, speed {}, vid {:x}, pid {:x}, serial '{}', {}, {}, source {:x}",
+        auto s = std::format("{}:{}/{} {}, port {}, devid {:x}, speed {}, vid {:x}, pid {:x}, serial '{}', {}, {}, reconnect {}, source {:x}",
                               loc.hostname, loc.service, loc.busid, vhci::get_state_str(st.state), d.port, d.devid,
                               static_cast<int>(d.speed), d.vendor, d.product, d.config.serial,
-                              recv_mode.utf8_string(), iso_mode.utf8_string(), st.source_id);
+                              recv_mode.utf8_string(), iso_mode.utf8_string(), d.config.reconnect, st.source_id);
 
         wxLogVerbose(L"%s", wxString::FromUTF8(s));
 }
@@ -138,7 +138,7 @@ void log(_In_ const wxTreeListCtrl &tree, _In_ wxTreeListItem dev, _In_ const wx
 
         auto s = wxString::Format(
                         L"%s:%s/%s, port '%s', devid '%s', speed '%s', vendor '%s', product '%s', "
-                        L"serial '%s', state '%s', auto '%s', mode '%s', iso '%s', notes '%s', source '%s'",
+                        L"serial '%s', state '%s', auto '%s', reconnect '%s', mode '%s', iso '%s', notes '%s', source '%s'",
                         prefix, url,
                         tree.GetItemText(dev, COL_BUSID),
                         tree.GetItemText(dev, COL_PORT),
@@ -149,6 +149,7 @@ void log(_In_ const wxTreeListCtrl &tree, _In_ wxTreeListItem dev, _In_ const wx
                         tree.GetItemText(dev, COL_SERIAL),
                         tree.GetItemText(dev, COL_STATE),
                         tree.GetItemText(dev, COL_PERSISTENT),
+                        tree.GetItemText(dev, COL_RECONNECT),
                         tree.GetItemText(dev, COL_RECEIVE_MODE),
                         tree.GetItemText(dev, COL_ISOLATION),
                         tree.GetItemText(dev, COL_NOTES),
@@ -170,11 +171,11 @@ auto load_license()
 }
 
 /*
- * COL_SERIAL, COL_RECEIVE_MODE, COL_ISOLATION are present in saved and persistent.
+ * COL_RECONNECT, COL_SERIAL, COL_RECEIVE_MODE, COL_ISOLATION are present in saved and persistent.
  */
-constexpr auto g_saved_rw_flags = mkflags({COL_NOTES, COL_SERIAL, COL_RECEIVE_MODE, COL_ISOLATION});
+constexpr auto g_saved_rw_flags = mkflags({COL_RECONNECT, COL_NOTES, COL_SERIAL, COL_RECEIVE_MODE, COL_ISOLATION});
 constexpr auto g_saved_ro_flags = get_saved_flags() & ~g_saved_rw_flags;
-constexpr auto g_pers_all_flags = mkflags({COL_PERSISTENT, COL_SERIAL, COL_RECEIVE_MODE, COL_ISOLATION});
+constexpr auto g_pers_all_flags = mkflags({COL_PERSISTENT, COL_RECONNECT, COL_SERIAL, COL_RECEIVE_MODE, COL_ISOLATION});
 
 static_assert(!(get_saved_flags() & mkflag(COL_PERSISTENT)));
 
@@ -211,9 +212,14 @@ auto update_from_persistent(
         if (auto pd = persistent.find(key); pd != persistent.end()) {
 
                 if (mask & mkflag(COL_PERSISTENT)) {
-                        dc[COL_PERSISTENT] = g_persistent_mark;
+                        dc[COL_PERSISTENT] = to_check_string(true);
                         wxASSERT(!(flags & mkflag(COL_PERSISTENT)));
                         flags |= mkflag(COL_PERSISTENT);
+                }
+
+                if (mask & mkflag(COL_RECONNECT)) {
+                        dc[COL_RECONNECT] = to_check_string(pd->reconnect);
+                        wxASSERT(flags & mkflag(COL_RECONNECT));
                 }
 
                 if (mask & mkflag(COL_SERIAL)) {
@@ -286,13 +292,14 @@ auto get_selected_devices(
 auto make_device_config(
         _In_ const wxTreeListCtrl &tree, _In_ wxTreeListItem server, _In_ wxTreeListItem device)
 {
-        auto &url = tree.GetItemText(server);
-        auto &busid = tree.GetItemText(device);
+        device_columns dc;
+        get_url(dc) = tree.GetItemText(server);
 
-        return usbip::make_device_config(url, busid,
-                        tree.GetItemText(device, COL_SERIAL),
-                        tree.GetItemText(device, COL_RECEIVE_MODE),
-                        tree.GetItemText(device, COL_ISOLATION));
+        for (auto col: { COL_BUSID, COL_SERIAL, COL_RECEIVE_MODE, COL_ISOLATION, COL_RECONNECT }) {
+                dc[col] = tree.GetItemText(device, col);
+        }
+
+        return usbip::make_device_config(dc);
 }
 
 /*
@@ -341,7 +348,12 @@ auto get_saved()
                 }
 
                 for (auto [key, col] : get_saved_keys()) {
-                        dev[col] = cfg.Read(key);
+                        if (col == COL_RECONNECT) {
+                                auto reconnect = cfg.ReadBool(key, true);
+                                dev[col] = to_check_string(reconnect);
+                        } else {
+                                dev[col] = cfg.Read(key);
+                        }
                 }
 
                 if (dev[COL_BUSID].empty()) {
@@ -1006,7 +1018,7 @@ bool MainFrame::is_checked(_In_ wxTreeListItem device, _In_ column_pos_t col)
         wxASSERT(!tree.GetFirstChild(device).IsOk());
 
         auto &s = tree.GetItemText(device, col);
-        return !s.empty();
+        return from_check_string(s);
 }
 
 void MainFrame::set_checked(_In_ wxTreeListItem device, _In_ column_pos_t col, _In_ bool checked)
@@ -1016,12 +1028,7 @@ void MainFrame::set_checked(_In_ wxTreeListItem device, _In_ column_pos_t col, _
         wxASSERT(tree.GetItemParent(device).IsOk()); // server
         wxASSERT(!tree.GetFirstChild(device).IsOk());
 
-        wxString val;
-        if (checked) {
-                val = g_persistent_mark; // CHECK MARK, 2714 HEAVY CHECK MARK
-        }
-
-        tree.SetItemText(device, col, val);
+        tree.SetItemText(device, col, to_check_string(checked));
 }
 
 void MainFrame::on_log_show_update_ui(wxUpdateUIEvent &event)
@@ -1147,29 +1154,11 @@ std::string MainFrame::resolve_isolation_user(
         return {};
 }
 
-DWORD MainFrame::attach(
-        _In_ const wxString &url, _In_ const wxString &busid,
-        _In_ const wxString &serial, _In_ const wxString &recv_mode,
-        _In_ const wxString &iso_mode, _In_ bool once)
+DWORD MainFrame::attach(_In_ device_config cfg)
 {
-        wxString hostname;
-        wxString service;
-
-        if (!split_server_url(url, hostname, service)) {
+        if (cfg.location.hostname.empty() || cfg.location.service.empty()) {
                 return ERROR_INVALID_PARAMETER;
         }
-
-        device_config cfg {
-                .location {
-                        .hostname = hostname.utf8_string(),
-                        .service = service.utf8_string(),
-                        .busid = busid.utf8_string(),
-                },
-                .serial = serial.utf8_string(),
-                .recv_mode = to_receive_mode(recv_mode),
-                .iso_mode = to_isolation(iso_mode),
-                .reconnect = !once,
-        };
 
         if (cfg.iso_mode == isolation::user) {
                 if (auto user = find_cached_isolation_user(cfg.location)) {
@@ -1179,6 +1168,7 @@ DWORD MainFrame::attach(
                 }
         }
 
+        auto msg = make_device_url(cfg.location);
         DWORD err = ERROR_CAN_NOT_COMPLETE;
         auto f = [this, &err, cfg = std::move(cfg), vhci = get_vhci().get()] (std::stop_token stoken)
         {
@@ -1190,7 +1180,6 @@ DWORD MainFrame::attach(
                 }
         };
 
-        auto msg = wxString::Format(L"%s/%s", url, busid);
         if (!run_cancellable(this, msg, _("Attaching"), std::move(f), cancel_vhci_io)) {
                 return ERROR_CANCELLED;
         }
@@ -1198,41 +1187,23 @@ DWORD MainFrame::attach(
         return err;
 }
 
-void MainFrame::on_attach_once(wxCommandEvent&)
+void MainFrame::on_attach(wxCommandEvent&)
 {
-        attach(true);
-}
+        wxLogVerbose(wxString::FromAscii(__func__));
 
-void MainFrame::attach(_In_ bool once)
-{
-        wxLogVerbose(L"%s, once %d", wxString::FromAscii(__func__), once);
-
-        struct attach_item
-        {
-                wxString url;
-                wxString busid;
-                wxString serial;
-                wxString recv_mode;
-                wxString iso_mode;
-        };
-
-        std::vector<attach_item> items;
+        std::vector<device_config> items;
 
         for (auto &tree = *m_treeListCtrl; auto &dev: get_selected_devices(tree, is_server)) {
                 auto server = tree.GetItemParent(dev);
-                items.emplace_back(
-                        tree.GetItemText(server),
-                        tree.GetItemText(dev),
-                        tree.GetItemText(dev, COL_SERIAL),
-                        tree.GetItemText(dev, COL_RECEIVE_MODE),
-                        tree.GetItemText(dev, COL_ISOLATION));
+                items.push_back(make_device_config(tree, server, dev));
         }
 
-        for (const auto &item: items) {
-                if (auto err = attach(item.url, item.busid, item.serial, item.recv_mode, item.iso_mode, once)) {
+        for (auto &item: items) {
+                auto url = make_device_url(item.location);
+                if (auto err = attach(std::move(item))) {
                         if (!(err == ERROR_OPERATION_ABORTED || err == ERROR_CANCELLED)) {
-                                wxLogError(_("Could not attach %s/%s\nError %lu\n%s"),
-                                              item.url, item.busid, err, get_last_error_msg(err));
+                                wxLogError(_("Could not attach %s\nError %lu\n%s"),
+                                              url, err, get_last_error_msg(err));
                         }
                         break;
                 }
@@ -1484,6 +1455,10 @@ void MainFrame::add_devices(
                 wxASSERT(flags & mkflag(COL_ISOLATION));
                 wxASSERT(dc[COL_ISOLATION] == to_string(isolation::none));
 
+                wxASSERT(state.device.config.reconnect);
+                wxASSERT(flags & mkflag(COL_RECONNECT));
+                wxASSERT(dc[COL_RECONNECT] == to_check_string(true));
+
                 auto [item, added] = find_or_add_device(dc);
 
                 if (added) {
@@ -1496,7 +1471,7 @@ void MainFrame::add_devices(
                                 m_device_isolation.erase(state.device.config.location);
                         }
                 } else {
-                        flags &= ~mkflags({COL_STATE, COL_RECEIVE_MODE, COL_ISOLATION, COL_SOURCE_ID}); // clear
+                        flags &= ~mkflags({COL_STATE, COL_RECONNECT, COL_RECEIVE_MODE, COL_ISOLATION, COL_SOURCE_ID}); // clear
                 }
 
                 update_device(item, dc, flags);
@@ -1607,31 +1582,51 @@ int MainFrame::get_port(_In_ wxTreeListItem dev) const
         return str.ToInt(&port) ? port : 0;
 }
 
-void MainFrame::on_persistent_update_ui(wxUpdateUIEvent &event)
+void MainFrame::update_check_ui(_Inout_ wxUpdateUIEvent &event, _In_ column_pos_t col)
 {
         auto v = get_selected_devices(*m_treeListCtrl);
         auto enabled = !v.empty();
 
         event.Enable(enabled);
-        event.Check(enabled && std::all_of(v.begin(), v.end(), [this] (const auto &dev) {
-                return is_checked(dev, COL_PERSISTENT);
+        event.Check(enabled && std::all_of(v.begin(), v.end(), [this, col] (const auto &dev) {
+                return is_checked(dev, col);
         }));
 }
 
-void MainFrame::on_persistent(wxCommandEvent&)
+void MainFrame::toggle_check(_In_ column_pos_t col)
 {
         auto v = get_selected_devices(*m_treeListCtrl);
         if (v.empty()) {
                 return;
         }
 
-        auto check = !std::all_of(v.begin(), v.end(), [this] (const auto &dev) {
-                return is_checked(dev, COL_PERSISTENT);
+        auto check = !std::all_of(v.begin(), v.end(), [this, col] (const auto &dev) {
+                return is_checked(dev, col);
         });
 
         for (auto &dev: v) {
-                set_checked(dev, COL_PERSISTENT, check);
+                set_checked(dev, col, check);
         }
+}
+
+void MainFrame::on_persistent_update_ui(wxUpdateUIEvent &event)
+{
+        update_check_ui(event, COL_PERSISTENT);
+}
+
+void MainFrame::on_persistent(wxCommandEvent&)
+{
+        toggle_check(COL_PERSISTENT);
+}
+
+void MainFrame::on_reconnect_update_ui(wxUpdateUIEvent &event)
+{
+        update_check_ui(event, COL_RECONNECT);
+}
+
+void MainFrame::on_reconnect(wxCommandEvent&)
+{
+        toggle_check(COL_RECONNECT);
 }
 
 receive_mode MainFrame::get_receive_mode(_In_ int item_id) noexcept
@@ -1720,6 +1715,9 @@ void MainFrame::save(_In_ const wxTreeListItems &devices)
                                 auto m = to_isolation(value);
                                 auto s = to_config_string(m);
                                 cfg.Write(key, s);
+                        } else if (col == COL_RECONNECT) {
+                                auto r = from_check_string(value);
+                                cfg.Write(key, r);
                         } else {
                                 cfg.Write(key, value);
                         }
@@ -1769,6 +1767,12 @@ std::expected<std::vector<device_config>, DWORD> MainFrame::collect_persistent_d
 
                 if (dc.iso_mode == isolation::session) {
                         wxLogWarning(_("Device %s/%s is session-isolated and cannot be saved as persistent."),
+                                     url, tree.GetItemText(dev));
+                        continue;
+                }
+
+                if (!dc.reconnect) {
+                        wxLogWarning(_("Device %s/%s has reconnect disabled and cannot be saved as persistent."),
                                      url, tree.GetItemText(dev));
                         continue;
                 }
@@ -1970,6 +1974,7 @@ std::unique_ptr<wxMenu> MainFrame::create_tree_popup_menu()
                 separator,
                 { ID_EDIT_NOTES, m_menu_edit, &MainFrame::on_edit_notes },
                 { ID_PERSISTENT, m_menu_edit, &MainFrame::on_persistent },
+                { ID_RECONNECT, m_menu_edit, &MainFrame::on_reconnect },
                 separator,
                 { ID_RECV_ZERO_COPY, m_menu_edit, &MainFrame::on_receive_mode },
                 { ID_RECV_LOW_LATENCY, m_menu_edit, &MainFrame::on_receive_mode },

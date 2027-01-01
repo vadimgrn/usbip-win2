@@ -43,6 +43,7 @@ class Frame : public wxFrame
 		{
 			ID_EDIT_NOTES = 6000,
 			ID_PERSISTENT,
+			ID_RECONNECT,
 			ID_RECV_ZERO_COPY,
 			ID_RECV_LOW_LATENCY,
 			ID_ISOLATION_NONE,
@@ -51,7 +52,6 @@ class Frame : public wxFrame
 			ID_EDIT_SERIAL,
 			ID_EDIT_GEN_SERIAL,
 			ID_ATTACH,
-			ID_ATTACH_ONCE,
 			ID_ATTACH_STOP,
 			ID_ATTACH_STOP_ALL,
 			ID_TOGGLE_LOG_WINDOW,
@@ -104,6 +104,8 @@ class Frame : public wxFrame
 		virtual void on_edit_device_update_ui( wxUpdateUIEvent& event ) = 0;
 		virtual void on_persistent( wxCommandEvent& event ) = 0;
 		virtual void on_persistent_update_ui( wxUpdateUIEvent& event ) = 0;
+		virtual void on_reconnect( wxCommandEvent& event ) = 0;
+		virtual void on_reconnect_update_ui( wxUpdateUIEvent& event ) = 0;
 		virtual void on_receive_mode( wxCommandEvent& event ) = 0;
 		virtual void on_receive_mode_update_ui( wxUpdateUIEvent& event ) = 0;
 		virtual void on_isolation( wxCommandEvent& event ) = 0;
@@ -124,7 +126,6 @@ class Frame : public wxFrame
 		virtual void on_reload( wxCommandEvent& event ) = 0;
 		virtual void add_exported_devices( wxCommandEvent& event ) = 0;
 		virtual void on_attach( wxCommandEvent& event ) = 0;
-		virtual void on_attach_once( wxCommandEvent& event ) = 0;
 		virtual void on_attach_stop( wxCommandEvent& event ) = 0;
 		virtual void on_attach_stop_all( wxCommandEvent& event ) = 0;
 		virtual void on_detach( wxCommandEvent& event ) = 0;

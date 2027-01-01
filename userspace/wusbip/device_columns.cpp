@@ -67,6 +67,16 @@ bool usbip::is_empty(_In_ const imported_device &d) noexcept
         return !d.devid;
 }
 
+const wchar_t* usbip::to_check_string(_In_ bool checked) noexcept
+{
+        return checked ? L"\u2713" : wxEmptyString; // CHECK MARK, 2714 HEAVY CHECK MARK
+}
+
+bool usbip::from_check_string(_In_ const wxString &s) noexcept
+{
+        return !s.empty();
+}
+
 const wxString& usbip::to_string(_In_ receive_mode mode)
 {
         static const wxString zero_copy(_("zero-copy"));
@@ -127,31 +137,23 @@ auto usbip::to_isolation(_In_ const wxString &mode) -> isolation
         return isolation::none;
 }
 
-auto usbip::make_device_config(
-        _In_ const wxString &url, _In_ const wxString &busid,
-        _In_ const wxString &serial, _In_ const wxString &recv_mode,
-        _In_ const wxString &iso_mode) -> device_config
+auto usbip::make_device_config(_In_ const device_columns &dc) -> device_config
 {
         wxString hostname;
         wxString service;
-        split_server_url(url, hostname, service);
+        split_server_url(get_url(dc), hostname, service);
 
         return device_config {
                 .location {
                         .hostname = hostname.utf8_string(),
                         .service = service.utf8_string(),
-                        .busid = busid.utf8_string()
+                        .busid = dc[COL_BUSID].utf8_string()
                 },
-                .serial = serial.utf8_string(),
-                .recv_mode = to_receive_mode(recv_mode),
-                .iso_mode = to_isolation(iso_mode)
+                .serial = dc[COL_SERIAL].utf8_string(),
+                .recv_mode = to_receive_mode(dc[COL_RECEIVE_MODE]),
+                .iso_mode = to_isolation(dc[COL_ISOLATION]),
+                .reconnect = from_check_string(dc[COL_RECONNECT])
         };
-}
-
-auto usbip::make_device_config(_In_ const device_columns &dc) -> device_config
-{
-        auto &url = get_url(dc);
-        return make_device_config(url, dc[COL_BUSID], dc[COL_SERIAL], dc[COL_RECEIVE_MODE], dc[COL_ISOLATION]);
 }
 
 auto usbip::make_device_columns(_In_ const imported_device &dev) ->
@@ -160,9 +162,10 @@ auto usbip::make_device_columns(_In_ const imported_device &dev) ->
         auto res = std::make_pair(make_cmp_key(dev.config.location), 0U);
         auto& [dc, flags] = res;
 
+        dc[COL_RECONNECT] = to_check_string(dev.config.reconnect);
         dc[COL_RECEIVE_MODE] = to_string(dev.config.recv_mode);
         dc[COL_ISOLATION] = to_string(dev.config.iso_mode);
-        flags |= mkflags({COL_RECEIVE_MODE, COL_ISOLATION});
+        flags |= mkflags({COL_RECONNECT, COL_RECEIVE_MODE, COL_ISOLATION});
 
         if (!dev.config.serial.empty()) {
                 dc[COL_SERIAL] = wxString::FromUTF8(dev.config.serial);

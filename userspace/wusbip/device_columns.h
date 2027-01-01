@@ -31,6 +31,7 @@ enum column_pos_t { // columns order in the tree
         COL_PRODUCT,
         COL_STATE,
         COL_PERSISTENT,
+        COL_RECONNECT,
         COL_NOTES,
         COL_DEVID,
         COL_SERIAL,
@@ -77,6 +78,9 @@ constexpr auto mkflags(_In_ std::initializer_list<column_pos_t> columns) noexcep
 }
 static_assert(mkflags({COL_PORT, COL_SPEED, COL_VENDOR}) == 0b1110);
 
+const wchar_t* to_check_string(_In_ bool checked) noexcept;
+bool from_check_string(_In_ const wxString &s) noexcept;
+
 const wxString& to_string(_In_ receive_mode mode);
 const wchar_t* to_config_string(_In_ receive_mode mode) noexcept;
 receive_mode to_receive_mode(_In_ const wxString &mode);
@@ -86,10 +90,6 @@ const wchar_t* to_config_string(_In_ isolation mode) noexcept;
 isolation to_isolation(_In_ const wxString &mode);
 
 device_config make_device_config(_In_ const device_columns &dc);
-
-device_config make_device_config(
-        _In_ const wxString &url, _In_ const wxString &busid, _In_ const wxString &serial,
-        _In_ const wxString &recv_mode, _In_ const wxString &iso_mode);
 
 std::pair<device_columns, unsigned int> make_device_columns(_In_ const imported_device &dev);
 std::pair<device_columns, unsigned int> make_device_columns(_In_ const device_state &st);

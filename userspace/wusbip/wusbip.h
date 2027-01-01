@@ -104,6 +104,8 @@ private:
         void on_has_any_selected_devices_update_ui(wxUpdateUIEvent &event) override;
         void on_persistent(wxCommandEvent &event) override;
         void on_persistent_update_ui(wxUpdateUIEvent &event) override;
+        void on_reconnect(wxCommandEvent &event) override;
+        void on_reconnect_update_ui(wxUpdateUIEvent &event) override;
         void on_receive_mode(wxCommandEvent &event) override;
         void on_receive_mode_update_ui(wxUpdateUIEvent &event) override;
         void on_isolation(wxCommandEvent &event) override;
@@ -112,8 +114,7 @@ private:
         void on_view_reset(wxCommandEvent &event) override;
         void on_help_about_lib(wxCommandEvent&) override;
         void on_copy_rows(wxCommandEvent &event) override;
-        void on_attach(wxCommandEvent&) override { attach(false); }
-        void on_attach_once(wxCommandEvent&) override;
+        void on_attach(wxCommandEvent &event) override;
         void on_attach_stop(wxCommandEvent &event) override;
 
         void on_save(wxCommandEvent &event) override;
@@ -200,17 +201,15 @@ private:
         void remove_device(_In_ wxTreeListItem dev);
 
         DWORD detach(_In_ int port);
-        void attach(_In_ bool once);
-
-        DWORD attach(_In_ const wxString &url, _In_ const wxString &busid,
-                     _In_ const wxString &serial, _In_ const wxString &recv_mode,
-                     _In_ const wxString &iso_mode, _In_ bool once);
+        DWORD attach(_In_ usbip::device_config cfg);
 
         void post_refresh();
         void post_exit();
 
         bool is_checked(_In_ wxTreeListItem device, _In_ usbip::column_pos_t col);
         void set_checked(_In_ wxTreeListItem device, _In_ usbip::column_pos_t col, _In_ bool checked);
+        void update_check_ui(_Inout_ wxUpdateUIEvent &event, _In_ usbip::column_pos_t col);
+        void toggle_check(_In_ usbip::column_pos_t col);
 
         void update_device(_In_ wxTreeListItem device, _In_ const usbip::device_columns &dc, _In_ unsigned int flags);
         void add_devices(
