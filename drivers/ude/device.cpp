@@ -937,10 +937,14 @@ PAGED wdm::object_reference usbip::device::detach(
                 }
         }
 
-        if (reattach) {
+        if (!reattach) {
+                //
+        } else if (ext.attr.config.reconnect) {
                 auto ctx = get_vhci_ctx(vhci);
                 auto delayed = plugout_and_delete && was_plugged;
                 start_attach_attempts(vhci, *ctx, ext.attr, delayed); // keep the same owner across reattach
+        } else {
+                TraceDbg("port %d, reattach disabled", port);
         }
 
         return thread;

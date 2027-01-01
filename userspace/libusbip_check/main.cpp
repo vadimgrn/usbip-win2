@@ -97,23 +97,25 @@ int main(int argc, char*[])
                 [[maybe_unused]] auto imp_speed = imp.speed;
                 [[maybe_unused]] auto imp_vendor = imp.vendor;
                 [[maybe_unused]] auto imp_product = imp.product;
+                [[maybe_unused]] auto imp_reconnect = imp.config.reconnect;
         }
 
-        vhci::attach_args args{};
-        args.config.location.hostname = "localhost";
-        args.config.location.service = "3240";
-        args.config.location.busid = "1-1";
-        args.config.serial = "test";
-        args.config.recv_mode = receive_mode::low_latency;
-        args.config.recv_mode = receive_mode::zero_copy;
-        args.once = true;
-        args.config.iso_mode = isolation::none;
-        args.config.iso_mode = isolation::session;
-        args.config.iso_mode = isolation::user;
-        args.config.user = "S-1-5-21-0-0-0-1000";
+        device_config cfg{};
+        cfg.location.hostname = "localhost";
+        cfg.location.service = "3240";
+        cfg.location.busid = "1-1";
+        cfg.serial = "test";
+        cfg.recv_mode = receive_mode::low_latency;
+        cfg.recv_mode = receive_mode::zero_copy;
+        cfg.reconnect = false;
+        cfg.reconnect = true;
+        cfg.iso_mode = isolation::none;
+        cfg.iso_mode = isolation::session;
+        cfg.iso_mode = isolation::user;
+        cfg.user = "S-1-5-21-0-0-0-1000";
 
-        [[maybe_unused]] auto attached_port = vhci::attach(dev.get(), args);
-        [[maybe_unused]] auto stopped_cnt = vhci::stop_attach_attempts(dev.get(), &args.config.location);
+        [[maybe_unused]] auto attached_port = vhci::attach(dev.get(), cfg);
+        [[maybe_unused]] auto stopped_cnt = vhci::stop_attach_attempts(dev.get(), &cfg.location);
         [[maybe_unused]] auto stopped_all = vhci::stop_attach_attempts(dev.get(), nullptr);
         [[maybe_unused]] auto detached = vhci::detach(dev.get(), 1);
         [[maybe_unused]] auto detached_all = vhci::detach(dev.get(), vhci::port_all);
@@ -131,7 +133,7 @@ int main(int argc, char*[])
         [[maybe_unused]] auto read_state = vhci::read_device_state(dev.get());
 
         // persistent.h
-        std::vector<device_config> pdevs{ args.config };
+        std::vector<device_config> pdevs{ cfg };
         [[maybe_unused]] auto set_pers = vhci::set_persistent(dev.get(), pdevs);
         [[maybe_unused]] auto get_pers = vhci::get_persistent(dev.get());
 

@@ -54,6 +54,9 @@ struct std::formatter<usbip::device_config> : std::formatter<std::string_view>
                 auto s = std::format("{}:{}/{}, serial:{}, mode:{}, isolation:{}",
                                 d.location.hostname, d.location.service, d.location.busid,
                                 d.serial, usbip::to_string(d.recv_mode), usbip::get_isolation_str(d));
+                if (!d.reconnect) {
+                        s += ", reconnect:no";
+                }
                 return std::formatter<std::string_view>::format(s, ctx);
         }
 };

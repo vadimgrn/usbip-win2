@@ -150,6 +150,8 @@ DWORD assign(_Inout_ vhci::imported_device_config &dst, _In_ const device_config
                 return ERROR_INVALID_PARAMETER;
         }
 
+        dst.reconnect = src.reconnect;
+
         if (auto err = assign(dst.iso, src)) {
                 return err;
         }
@@ -220,6 +222,7 @@ std::optional<device_config> make_device_config(_In_ const vhci::imported_device
                 .recv_mode = cfg.wsk_events ? receive_mode::low_latency : receive_mode::zero_copy,
                 .iso_mode = iso.mode,
                 .user = std::move(user),
+                .reconnect = cfg.reconnect,
         };
 }
 
@@ -531,21 +534,20 @@ auto usbip::vhci::get_port_storage(_In_ HANDLE dev, _In_ int port)
  * enumerated asynchronously by Windows PnP and MountMgr, requiring polling,
  * timeouts, and cancellation tokens handled by the caller (e.g. CLI or GUI).
  */
-int usbip::vhci::attach(_In_ HANDLE dev, _In_ const attach_args &args)
+int usbip::vhci::attach(_In_ HANDLE dev, _In_ const device_config &config)
 {
         ioctl::plugin_hardware r{};
         r.size = sizeof(r);
 
-        if (auto err = assign(r.config, args.config)) {
+        if (auto err = assign(r.config, config)) {
                 SetLastError(err);
                 return 0;
         }
 
-        auto ctl = args.once ? ioctl::PLUGIN_HARDWARE_ONCE : ioctl::PLUGIN_HARDWARE;
         constexpr auto outlen = r.output_size();
 
         if (DWORD bytes_returned; // must be set if the last arg is NULL
-            DeviceIoControl(dev, ctl, &r, sizeof(r), &r, outlen, &bytes_returned, nullptr)) {
+            DeviceIoControl(dev, ioctl::PLUGIN_HARDWARE, &r, sizeof(r), &r, outlen, &bytes_returned, nullptr)) {
 
                 if (!(bytes_returned == outlen && r.port > 0)) [[unlikely]] {
                         SetLastError(USBIP_ERROR_DRIVER_RESPONSE);

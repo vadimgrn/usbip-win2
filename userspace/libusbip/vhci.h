@@ -78,6 +78,7 @@ struct device_config
         receive_mode recv_mode = receive_mode::zero_copy; ///< how to optimize data reception over the network
         isolation iso_mode = isolation::none; ///< device isolation mode
         std::string user; ///< optional string SID for isolation::user
+        bool reconnect = true; ///< reconnect on initial attach failure and later disconnect
 };
 
 struct imported_device
@@ -164,15 +165,9 @@ USBIP_API Handle open(_In_ bool overlapped = false);
  */
 USBIP_API std::optional<std::vector<imported_device>> get_imported_devices(_In_ HANDLE dev);
 
-struct attach_args
-{
-        device_config config;
-        bool once{}; ///< do not start automatic attach attempts if cannot connect
-};
-
 /**
  * @param dev handle of the driver device opened for serialized (non-overlapped) I/O
- * @param args arguments
+ * @param config device configuration
  * @return hub port number, >= 1. Call GetLastError() if zero is returned.
  * @note Does not call isolate_port_volumes(). Attach only triggers virtual hardware
  *       plug-in and returns immediately; storage volumes are enumerated asynchronously
@@ -184,7 +179,7 @@ struct attach_args
  *       calling session/user or is non-storage.
  * @see isolate_port_volumes
  */
-USBIP_API int attach(_In_ HANDLE dev, _In_ const attach_args &args);
+USBIP_API int attach(_In_ HANDLE dev, _In_ const device_config &config);
 
 /**
  * @param dev handle of the driver device opened for serialized (non-overlapped) I/O

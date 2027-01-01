@@ -97,7 +97,7 @@ bool attach_persistent_devices(_In_ HANDLE dev, _In_ std::stop_token stoken)
                         break;
                 }
 
-                if (auto port = vhci::attach(dev, { .config = cfg })) {
+                if (auto port = vhci::attach(dev, cfg)) {
                         if (auto vols = isolate_volumes_for_attach(dev, port, stoken)) {
                                 print_isolated_volumes(*vols, false);
                         } else {
@@ -142,22 +142,20 @@ bool attach_device(_In_ HANDLE dev, const attach_args &args, _In_ std::stop_toke
                 return false;
         }
 
-        vhci::attach_args cmd_args {
-                .config = {
-                        .location = {
-                                .hostname = args.remote,
-                                .service = global_args.tcp_port,
-                                .busid = args.busid,
-                        },
-                        .serial = args.serial,
-                        .recv_mode = args.recv_mode,
-                        .iso_mode = args.iso_mode,
-                        .user = std::move(*user_sid),
+        device_config cfg {
+                .location = {
+                        .hostname = args.remote,
+                        .service = global_args.tcp_port,
+                        .busid = args.busid,
                 },
-                .once = args.once,
+                .serial = args.serial,
+                .recv_mode = args.recv_mode,
+                .iso_mode = args.iso_mode,
+                .user = std::move(*user_sid),
+                .reconnect = !args.once,
         };
 
-        auto port = vhci::attach(dev, cmd_args);
+        auto port = vhci::attach(dev, cfg);
         if (!port) {
                 auto err = stoken.stop_requested() ? ERROR_CANCELLED : GetLastError();
                 log::error(get_last_error_msg(err));

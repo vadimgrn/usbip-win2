@@ -101,8 +101,9 @@ struct imported_device_location
 struct imported_device_config
 {
         imported_device_location location;
-        bool wsk_events;
         char serial[SERIAL_BUFSZ];
+        bool wsk_events;
+        bool reconnect; // reconnect on initial attach failure and later disconnect
         isolation_data iso;
 };
 
@@ -183,30 +184,6 @@ constexpr auto is_valid(isolation mode) noexcept
         return false;
 }
 
-constexpr auto pack_attach_flags(bool once, bool wsk_events, isolation iso = isolation::none) noexcept
-{
-        return  (static_cast<ULONG>(iso)  << 2) |
-                (static_cast<ULONG>(once) << 1) |
-                 static_cast<ULONG>(wsk_events);
-}
-
-/*
- * Unknown flags are ignored.
- */
-constexpr void unpack_attach_flags(
-        _Inout_ bool &once, _Inout_ bool &wsk_events, _Inout_ isolation &iso, ULONG flags) noexcept
-{
-        wsk_events = flags & 1;
-        once = flags & 2;
-        iso = static_cast<isolation>((flags >> 2) & 0x3);
-}
-
-constexpr void unpack_attach_flags(_Inout_ bool &once, _Inout_ bool &wsk_events, ULONG flags) noexcept
-{
-        isolation iso;
-        unpack_attach_flags(once, wsk_events, iso, flags);
-}
-
 } // namespace usbip::vhci
 
 
@@ -239,7 +216,7 @@ enum {
         SET_PERSISTENT = make(function::set_persistent),
         GET_PERSISTENT = make(function::get_persistent),
         STOP_ATTACH_ATTEMPTS = make(function::stop_attach_attempts),
-        PLUGIN_HARDWARE_ONCE = make(function::plugin_hardware_once),
+        PLUGIN_HARDWARE_ONCE = make(function::plugin_hardware_once), // for internal use only
         PLUGOUT_HARDWARE_AND_REATTACH = make(function::plugout_hardware_and_reattach), // for internal use only
         INTERNAL_GET_PORT_ISOLATION = make(function::internal_get_port_isolation, FILE_ANY_ACCESS),
         INTERNAL_FILTER_USB_REQUEST = make(function::internal_filter_usb_request, FILE_ANY_ACCESS),

@@ -130,7 +130,7 @@ void add_cmd_attach(CLI::App &app)
                 ->excludes(stop);
 
         rem->add_flag("-t,--terse", r->terse, "Show port number as a result")->excludes(stop);
-        rem->add_flag("--once", r->once, "Do not start automatic attach attempts if cannot connect")->excludes(stop);
+        rem->add_flag("--once", r->once, "Do not reconnect on failure or disconnect")->excludes(stop);
 
         add_receive_mode_option(*rem, r->recv_mode)->excludes(stop);
 

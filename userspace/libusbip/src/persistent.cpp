@@ -72,7 +72,8 @@ constexpr auto is_malformed(_In_ const device_config &d, _In_ bool check_user = 
         return  is_malformed(d.location) ||
                 is_malformed(d.recv_mode) ||
                 is_malformed_isolation(d, check_user) ||
-                is_malformed_serial(d.serial);
+                is_malformed_serial(d.serial) ||
+                !d.reconnect;
 }
 
 auto config_to_str(_In_ const device_config &dev, _In_ const std::optional<sid_blob> &user_sid)
@@ -101,10 +102,10 @@ std::expected<std::wstring, DWORD> to_wstring(_In_ const device_config &dev)
         if (is_malformed(dev, false)) { // empty dev.user is OK
                 auto &dl = dev.location;
                 libusbip::output("malformed device_config( hostname='{}', port='{}', "
-                                 "busid='{}', serial='{}', recv_mode={}, iso_mode={}, user='{}' )",
+                                 "busid='{}', serial='{}', recv_mode={}, iso_mode={}, user='{}', reconnect={} )",
                                  dl.hostname, dl.service, dl.busid, dev.serial,
                                  static_cast<int>(dev.recv_mode),
-                                 static_cast<int>(dev.iso_mode), dev.user);
+                                 static_cast<int>(dev.iso_mode), dev.user, dev.reconnect);
 
                 return std::unexpected(ERROR_INVALID_PARAMETER);
         }

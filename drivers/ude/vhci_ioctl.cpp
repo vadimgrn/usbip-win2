@@ -60,7 +60,7 @@ struct workitem_ctx
 
         ADDRINFOEXW *addrinfo; // list head
         irp_args args;
-        bool one_attempt;
+        bool internal;
         bool connecting_emitted;
         bool request_cancelable;
 
@@ -82,7 +82,7 @@ workitem_ctx& workitem_ctx::operator=(workitem_ctx &&src)
 
         vhci = src.vhci;
         args = src.args;
-        one_attempt = src.one_attempt;
+        internal = src.internal;
         connecting_emitted = src.connecting_emitted;
         src.connecting_emitted = false;
         request_cancelable = src.request_cancelable;
@@ -725,7 +725,7 @@ PAGED void update_attach_attempts(
         auto hash = attr.location_hash;
         bool reattach = !NT_SUCCESS(st);
 
-        if (reattach && !can_reattach(vhci_dev, hash, st)) {
+        if (reattach && !(attr.config.reconnect && can_reattach(vhci_dev, hash, st))) {
                 return;
         }
 
@@ -783,7 +783,7 @@ PAGED void NTAPI complete(_In_ WDFWORKITEM wi)
         }
 
         auto vhci_dev = ctx.vhci;
-        auto one_attempt = ctx.one_attempt;
+        auto internal = ctx.internal;
         auto canceled = unmark_request_cancelable(request, ctx);
 
         vhci::unregister_pending_attach(vhci_dev, ext);
@@ -793,7 +793,7 @@ PAGED void NTAPI complete(_In_ WDFWORKITEM wi)
                 st = STATUS_CANCELLED;
         }
 
-        if (!one_attempt) {
+        if (!internal) {
                 update_attach_attempts(vhci_dev, vhci, ext.attr, st);
         }
 
@@ -907,7 +907,7 @@ _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED auto plugin_hardware(
         _In_ WDFREQUEST request, _In_ const vhci::ioctl::plugin_hardware &r,
-        _In_ bool is_ex, _In_ bool once)
+        _In_ bool is_ex, _In_ bool internal)
 {
         PAGED_CODE();
 
@@ -930,7 +930,7 @@ PAGED auto plugin_hardware(
         auto &ctx = *get_workitem_ctx(wi);
         ctx.vhci = vhci;
         ctx.request = request;
-        ctx.one_attempt = once;
+        ctx.internal = internal;
 
         st = create_device_ctx_ext(ctx.ctx_ext, vhci, r);
         if (!NT_SUCCESS(st)) {
@@ -938,9 +938,10 @@ PAGED auto plugin_hardware(
         }
         auto &ext = ctx.ext();
 
-        Trace(TRACE_LEVEL_INFORMATION, "%!USTR!:%!USTR!/%!USTR!, serial '%s', once %d, wsk events %d, %!vhci_isolation!",
+        Trace(TRACE_LEVEL_INFORMATION, "%!USTR!:%!USTR!/%!USTR!, serial '%s', internal %d, reconnect %d, wsk events %d, %!vhci_isolation!",
                                         &ext.attr.node_name, &ext.attr.service_name, &ext.attr.busid,
-                                        ext.attr.config.serial, once, cfg.wsk_events, int(cfg.iso.mode));
+                                        ext.attr.config.serial, internal, cfg.reconnect,
+                                        cfg.wsk_events, int(cfg.iso.mode));
 
         if (is_ex) {
                 auto &ex = static_cast<const vhci::ioctl::plugin_hardware_ex&>(r);
@@ -988,10 +989,14 @@ PAGED auto plugin_hardware(
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED NTSTATUS plugin_hardware(_In_ WDFREQUEST request, _In_ bool once)
+PAGED NTSTATUS plugin_hardware(_In_ WDFREQUEST request, _In_ bool internal)
 {
         PAGED_CODE();
         WdfRequestSetInformation(request, 0);
+
+        if (internal && WdfRequestGetRequestorMode(request) != KernelMode) {
+                return STATUS_ACCESS_DENIED;
+        }
 
         size_t in_sz;
         const vhci::ioctl::plugin_hardware *in;
@@ -1034,7 +1039,7 @@ PAGED NTSTATUS plugin_hardware(_In_ WDFREQUEST request, _In_ bool once)
                 out->port = 0;
         }
 
-        return plugin_hardware(request, *in, is_ex, once);
+        return plugin_hardware(request, *in, is_ex, internal);
 }
 
 _IRQL_requires_same_

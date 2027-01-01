@@ -23,6 +23,7 @@ namespace usbip::vhci
 
 /**
  * Persistent devices will be attached each time the driver is loaded.
+ * Persistent devices must have reconnect enabled and cannot use isolation::session.
  * Requires administrator privileges; fails with ERROR_ACCESS_DENIED otherwise.
  * @param dev handle of the driver device opened for serialized (non-overlapped) I/O
  * @param devices to stash

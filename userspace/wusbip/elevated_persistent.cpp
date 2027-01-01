@@ -105,7 +105,8 @@ bool append_device_line(_Inout_ std::string &out, _In_ const device_config &dev)
         if (loc.hostname.empty() || has_invalid_chars(loc.hostname) ||
             loc.service.empty() || has_invalid_chars(loc.service) ||
             loc.busid.empty() || has_invalid_chars(loc.busid) ||
-            has_invalid_chars(dev.serial) || has_invalid_chars(dev.user)) {
+            has_invalid_chars(dev.serial) || has_invalid_chars(dev.user) ||
+            !dev.reconnect) {
                 return false;
         }
 
@@ -547,6 +548,10 @@ std::expected<std::vector<device_config>, DWORD> merge_persistent_devices(
 
                 if (foreign_locations.contains(d.location)) {
                         return std::unexpected(ERROR_ACCESS_DENIED);
+                }
+
+                if (!d.reconnect) {
+                        return std::unexpected(ERROR_INVALID_DATA);
                 }
 
                 if (!desired_locations.insert(d.location).second) {

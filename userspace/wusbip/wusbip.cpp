@@ -461,7 +461,8 @@ bool equal_persistent(_In_ const std::vector<device_config> &a, _In_ const std::
                         x.serial == y.serial &&
                         x.recv_mode == y.recv_mode &&
                         x.iso_mode == y.iso_mode &&
-                        x.user == y.user;
+                        x.user == y.user &&
+                        x.reconnect == y.reconnect;
         };
 
         return std::equal(sa.begin(), sa.end(), sb.begin(), full_eq);
@@ -1158,32 +1159,30 @@ DWORD MainFrame::attach(
                 return ERROR_INVALID_PARAMETER;
         }
 
-        vhci::attach_args args {
-                .config = {
-                        .location {
-                                .hostname = hostname.utf8_string(),
-                                .service = service.utf8_string(),
-                                .busid = busid.utf8_string(),
-                        },
-                        .serial = serial.utf8_string(),
-                        .recv_mode = to_receive_mode(recv_mode),
-                        .iso_mode = to_isolation(iso_mode),
+        device_config cfg {
+                .location {
+                        .hostname = hostname.utf8_string(),
+                        .service = service.utf8_string(),
+                        .busid = busid.utf8_string(),
                 },
-                .once = once
+                .serial = serial.utf8_string(),
+                .recv_mode = to_receive_mode(recv_mode),
+                .iso_mode = to_isolation(iso_mode),
+                .reconnect = !once,
         };
 
-        if (args.config.iso_mode == isolation::user) {
-                if (auto user = find_cached_isolation_user(args.config.location)) {
-                        args.config.user = std::move(*user);
+        if (cfg.iso_mode == isolation::user) {
+                if (auto user = find_cached_isolation_user(cfg.location)) {
+                        cfg.user = std::move(*user);
                 } else if (auto persistent = get_persistent(); !persistent.empty()) {
-                        args.config.user = resolve_isolation_user(args.config, nullptr, &persistent);
+                        cfg.user = resolve_isolation_user(cfg, nullptr, &persistent);
                 }
         }
 
         DWORD err = ERROR_CAN_NOT_COMPLETE;
-        auto f = [this, &err, args = std::move(args), vhci = get_vhci().get()] (std::stop_token stoken)
+        auto f = [this, &err, cfg = std::move(cfg), vhci = get_vhci().get()] (std::stop_token stoken)
         {
-                auto port = vhci::attach(vhci, args);
+                auto port = vhci::attach(vhci, cfg);
                 err = port > 0 ? ERROR_SUCCESS : GetLastError();
 
                 if (!err) {

@@ -145,8 +145,9 @@ PAGED NTSTATUS usbip::create_device_ctx_ext(
         wdf::object_delete mem_ptr(mem);
 
         auto &ext = get_device_ctx_ext(mem);
+        auto &cfg = r.config;
 
-        st = init_device_attributes(ext.attr, r.config.location);
+        st = init_device_attributes(ext.attr, cfg.location);
         if (!NT_SUCCESS(st)) {
                 return st;
         }
@@ -157,10 +158,11 @@ PAGED NTSTATUS usbip::create_device_ctx_ext(
         ext.attr.source_id = id;
 
         auto &config = ext.attr.config;
-        config.wsk_events = r.config.wsk_events;
-        config.iso = r.config.iso;
+        config.wsk_events = cfg.wsk_events;
+        config.reconnect = cfg.reconnect;
+        config.iso = cfg.iso;
 
-        st = RtlStringCbCopyNA(config.serial, sizeof(config.serial), r.config.serial, sizeof(r.config.serial));
+        st = RtlStringCbCopyNA(config.serial, sizeof(config.serial), cfg.serial, sizeof(cfg.serial));
         if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "RtlStringCbCopyNA(serial) %!STATUS!", st);
                 return st;

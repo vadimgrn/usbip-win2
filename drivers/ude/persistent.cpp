@@ -423,6 +423,11 @@ PAGED auto validate(_In_ const device_attributes &r)
                 return STATUS_INVALID_PARAMETER;
         }
 
+        if (!r.config.reconnect) {
+                Trace(TRACE_LEVEL_ERROR, "reconnect must be enabled for persistent devices");
+                return STATUS_INVALID_PARAMETER;
+        }
+
         return STATUS_SUCCESS;
 }
 
@@ -547,7 +552,9 @@ _IRQL_requires_(PASSIVE_LEVEL)
 PAGED auto parse_device_str(_Out_ device_attributes &r, _In_ const UNICODE_STRING &device_str)
 {
         PAGED_CODE();
-        r = {};
+        r = {
+                .config{ .reconnect = true }
+        };
 
         if (!has_text(device_str)) {
                 return STATUS_INVALID_PARAMETER;
@@ -1039,8 +1046,9 @@ PAGED void usbip::start_attach_attempts(
 
         if (get_flag(ctx.removing)) {
                 TraceDbg("vhci is being removing");
-        } else if (delayed && !ctx.reattach.max_attempts) {
-                TraceDbg("reattach disabled (reattach.max_attempts == 0)");
+        } else if (delayed && !(attr.config.reconnect && ctx.reattach.max_attempts)) {
+                TraceDbg("reattach disabled (reconnect %!bool!, max_attempts %u)",
+                         attr.config.reconnect, ctx.reattach.max_attempts);
         } else if (!attr.caller.is_admin && !libdrv::is_valid(attr.caller.user_sid)) {
                 Trace(TRACE_LEVEL_ERROR, "non-admin reattach missing caller SID");
         } else if (!attr.caller.is_admin &&
