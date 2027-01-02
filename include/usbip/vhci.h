@@ -146,9 +146,14 @@ struct imported_device_hardware
         };
         UCHAR storage_flags;
 
+        static constexpr bool is_non_storage(UCHAR flags) noexcept
+        {
+                return (flags & (flag_config_seen | flag_maybe_storage)) == flag_config_seen;
+        }
+
         constexpr bool is_non_storage() const noexcept
         {
-                return (storage_flags & (flag_config_seen | flag_maybe_storage)) == flag_config_seen;
+                return is_non_storage(storage_flags);
         }
 };
 

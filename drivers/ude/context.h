@@ -215,6 +215,14 @@ struct device_ctx
         bool is_user_isolated() const;
         bool is_isolated() const { return iso; }
 
+        _IRQL_requires_same_
+        _IRQL_requires_max_(DISPATCH_LEVEL)
+        UCHAR storage_flags() const;
+
+        _IRQL_requires_same_
+        _IRQL_requires_max_(DISPATCH_LEVEL)
+        bool is_non_storage() const;
+
         WDFDEVICE vhci; // parent, virtual (emulated) host controller interface
         device_isolation_ctx *iso; // non-null if isolated, WDF context on UDECXUSBDEVICE
 
@@ -401,9 +409,37 @@ void free(_Inout_ device_attributes &r);
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-inline void add_storage_flags(_Inout_ UCHAR &storage_flags, _In_ UCHAR flags)
+inline void add_storage_flags(_Inout_ vhci::imported_device_hardware &hw, _In_ UCHAR flags)
 {
-        _InterlockedOr8(reinterpret_cast<volatile char*>(&storage_flags), static_cast<char>(flags));
+        _InterlockedOr8(reinterpret_cast<volatile char*>(&hw.storage_flags), static_cast<char>(flags));
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+inline void add_storage_flags(_Inout_ device_ctx &dev, _In_ UCHAR flags)
+{
+        add_storage_flags(dev.attributes().hw, flags);
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+inline UCHAR get_storage_flags(_In_ const vhci::imported_device_hardware &hw)
+{
+        return ReadUCharAcquire(&hw.storage_flags);
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+inline UCHAR device_ctx::storage_flags() const
+{
+        return get_storage_flags(attributes().hw);
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+inline bool device_ctx::is_non_storage() const
+{
+        return vhci::imported_device_hardware::is_non_storage(storage_flags());
 }
 
 _IRQL_requires_same_

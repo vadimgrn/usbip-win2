@@ -903,7 +903,7 @@ PAGED wdf::ObjectRef find_volume_device(
                 transient_error |= port_transient;
 
                 if (res != volume_match::none) {
-                        add_storage_flags(dev.attributes().hw.storage_flags,
+                        add_storage_flags(dev,
                                           vhci::imported_device_hardware::flag_maybe_storage);
                         match_kind = res;
                         return device;
@@ -1332,7 +1332,7 @@ PAGED NTSTATUS find_device_by_pdo_link(
                 copy_pdo_props(*dev.iso, snap);
 
                 if (is_disk_pdo_on_device(child_pdo.get<DEVICE_OBJECT>(), snap)) {
-                        add_storage_flags(dev.attributes().hw.storage_flags,
+                        add_storage_flags(dev,
                                           vhci::imported_device_hardware::flag_maybe_storage);
                         matched_dev = static_cast<wdf::ObjectRef&&>(device);
                         return STATUS_SUCCESS;
@@ -1865,7 +1865,7 @@ PAGED NTSTATUS usbip::session::isolate_device_volume(
                         return STATUS_ACCESS_DENIED;
                 }
 
-                add_storage_flags(dev.attributes().hw.storage_flags,
+                add_storage_flags(dev,
                                   vhci::imported_device_hardware::flag_maybe_storage);
 
                 remove_or_lookup_drive_letter(*iso, vol_id, nt_device, drive_letter);
@@ -1904,7 +1904,7 @@ PAGED NTSTATUS usbip::session::isolate_device_volume(
                 return harden_st;
         }
 
-        add_storage_flags(dev.attributes().hw.storage_flags,
+        add_storage_flags(dev,
                           vhci::imported_device_hardware::flag_maybe_storage);
 
         remove_or_lookup_drive_letter(*iso, vol_id, nt_device, drive_letter);

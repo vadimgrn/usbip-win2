@@ -1296,6 +1296,13 @@ void execute_irp_cancel(_Inout_ vhci_ctx &ctx, _In_ const pending_irp_cancel &it
         WdfObjectDereference(item.ext_mem);
 }
 
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+bool is_isolated_storage_device(_Inout_ device_ctx &dev)
+{
+        return !get_flag(dev.unplugged) && dev.is_isolated() && !dev.is_non_storage();
+}
+
 } // namespace
 
 
@@ -1614,7 +1621,7 @@ bool usbip::vhci::has_isolated_storage_device(_In_ WDFDEVICE vhci)
                 if (auto device = ctx.ports.devices[i]) {
                         auto &dev = *get_device_ctx(device);
 
-                        if (!get_flag(dev.unplugged) && dev.is_isolated()) {
+                        if (is_isolated_storage_device(dev)) {
                                 return true;
                         }
                 }
@@ -1634,7 +1641,7 @@ void usbip::vhci::detach_isolated_storage_devices(_In_ WDFDEVICE vhci)
                 if (auto device = get_device(vhci, port)) {
                         auto &dev = *get_device_ctx(device.get());
 
-                        if (!get_flag(dev.unplugged) && dev.is_isolated()) {
+                        if (is_isolated_storage_device(dev)) {
                                 device::async_detach_and_delete(device.get<UDECXUSBDEVICE>(), false);
                         }
                 }
@@ -1710,6 +1717,7 @@ PAGED NTSTATUS usbip::vhci::fill(_Out_ imported_device &dev, _In_ const device_a
         dev.location_hash = r.location_hash;
         dev.config.params = r.params;
         dev.hw = r.hw;
+        dev.hw.storage_flags = get_storage_flags(r.hw);
 
         return fill_location(dev.config.location, r);
 }

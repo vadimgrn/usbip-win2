@@ -536,10 +536,10 @@ constexpr auto is_maybe_storage_class(_In_ UCHAR cls)
  */
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-void update_storage_flags(_Inout_ UCHAR &storage_flags, _In_ const USB_CONFIGURATION_DESCRIPTOR &cd)
+void update_storage_flags(_Inout_ device_ctx &dev, _In_ const USB_CONFIGURATION_DESCRIPTOR &cd)
 {
         if (!is_valid(cd)) {
-                add_storage_flags(storage_flags, vhci::imported_device_hardware::flag_maybe_storage);
+                add_storage_flags(dev, vhci::imported_device_hardware::flag_maybe_storage);
                 return;
         }
 
@@ -554,13 +554,13 @@ void update_storage_flags(_Inout_ UCHAR &storage_flags, _In_ const USB_CONFIGURA
 
                 auto remaining = static_cast<size_t>(end_bytes - reinterpret_cast<const char*>(cur));
                 if (remaining < sizeof(*cur) || !is_valid(*cur) || cur->bLength > remaining) [[unlikely]] {
-                        add_storage_flags(storage_flags, vhci::imported_device_hardware::flag_maybe_storage);
+                        add_storage_flags(dev, vhci::imported_device_hardware::flag_maybe_storage);
                         return;
                 }
 
                 if (cur->bDescriptorType == USB_INTERFACE_DESCRIPTOR_TYPE) {
                         if (cur->bLength != sizeof(USB_INTERFACE_DESCRIPTOR)) [[unlikely]] {
-                                add_storage_flags(storage_flags, vhci::imported_device_hardware::flag_maybe_storage);
+                                add_storage_flags(dev, vhci::imported_device_hardware::flag_maybe_storage);
                                 return;
                         }
                         has_iface = true;
@@ -572,7 +572,7 @@ void update_storage_flags(_Inout_ UCHAR &storage_flags, _In_ const USB_CONFIGURA
         }
 
         if (has_iface) {
-                add_storage_flags(storage_flags, flags);
+                add_storage_flags(dev, flags);
         }
 }
 
@@ -587,7 +587,7 @@ void post_process(_Inout_ device_ctx &dev, _Inout_ USB_DEVICE_DESCRIPTOR &d)
         auto &attr = dev.attributes();
 
         if (d.bNumConfigurations != 1 || is_maybe_storage_class(d.bDeviceClass)) {
-                add_storage_flags(attr.hw.storage_flags, vhci::imported_device_hardware::flag_maybe_storage);
+                add_storage_flags(attr.hw, vhci::imported_device_hardware::flag_maybe_storage);
         }
 
         if (*attr.params.serial) {
@@ -600,12 +600,12 @@ void post_process(_Inout_ device_ctx &dev, _Inout_ USB_DEVICE_DESCRIPTOR &d)
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-void post_process(_In_ const device_ctx &dev, _Inout_ USB_CONFIGURATION_DESCRIPTOR &d)
+void post_process(_Inout_ device_ctx &dev, _Inout_ USB_CONFIGURATION_DESCRIPTOR &d)
 {
         NT_ASSERT(is_valid(d));
         log(d);
 
-        update_storage_flags(dev.attributes().hw.storage_flags, d);
+        update_storage_flags(dev, d);
 
         if (dev.speed() < USB_SPEED_HIGH) {
                 patch_ls_fs_config(&d, dev.bcdUSB);
@@ -636,7 +636,7 @@ void post_control_transfer(_Inout_ device_ctx &dev, _In_ const _URB_CONTROL_TRAN
         if (!dsc) {
                 if (pkt.wValue.HiByte == USB_DEVICE_DESCRIPTOR_TYPE ||
                     pkt.wValue.HiByte == USB_CONFIGURATION_DESCRIPTOR_TYPE) {
-                        add_storage_flags(dev.attributes().hw.storage_flags,
+                        add_storage_flags(dev,
                                           vhci::imported_device_hardware::flag_maybe_storage);
                 }
                 return;
