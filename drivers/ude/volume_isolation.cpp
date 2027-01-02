@@ -364,6 +364,24 @@ PAGED auto open_for_query(_Out_ zw_handle &handle, _In_ const UNICODE_STRING &pa
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
+PAGED auto query_object_name(_In_ DEVICE_OBJECT *devobj, _Inout_ UNICODE_STRING &name)
+{
+        PAGED_CODE();
+
+        alignas(OBJECT_NAME_INFORMATION) UCHAR buf[sizeof(OBJECT_NAME_INFORMATION) + MAX_PATH*sizeof(wchar_t)]{};
+        auto info = reinterpret_cast<OBJECT_NAME_INFORMATION*>(buf);
+
+        ULONG actual_sz{};
+        auto st = ObQueryNameString(devobj, info, sizeof(buf), &actual_sz);
+        if (!NT_SUCCESS(st)) {
+                return st;
+        }
+
+        return RtlUnicodeStringCopy(&name, &info->Name);
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
 PAGED auto query_device_object_name(_In_ HANDLE file_handle, _Inout_ UNICODE_STRING &name)
 {
         PAGED_CODE();
@@ -380,16 +398,44 @@ PAGED auto query_device_object_name(_In_ HANDLE file_handle, _Inout_ UNICODE_STR
                 return STATUS_NO_SUCH_DEVICE;
         }
 
-        alignas(OBJECT_NAME_INFORMATION) UCHAR buf[sizeof(OBJECT_NAME_INFORMATION) + MAX_PATH*sizeof(wchar_t)]{};
-        auto info = reinterpret_cast<OBJECT_NAME_INFORMATION*>(buf);
+        return query_object_name(fobj->DeviceObject, name);
+}
 
-        ULONG actual_sz{};
-        st = ObQueryNameString(fobj->DeviceObject, info, sizeof(buf), &actual_sz);
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED bool query_cdrom_nt_device(
+        _In_ const UNICODE_STRING &link, _Inout_ UNICODE_STRING &nt_device, _Out_ LONG &vol_id)
+{
+        PAGED_CODE();
+        vol_id = 0;
+
+        wdm::object_reference file_ref;
+        wdm::object_reference base_pdo;
+        wdm::object_reference top_dev;
+
+        auto st = open_storage_stack(link, file_ref, base_pdo, &top_dev);
         if (!NT_SUCCESS(st)) {
-                return st;
+                return false;
         }
 
-        return RtlUnicodeStringCopy(&name, &info->Name);
+        for (auto cur = static_cast<DEVICE_OBJECT*>(top_dev.release()); cur; ) {
+                wdm::object_reference cur_ref(cur, false);
+                auto lower = IoGetLowerDeviceObject(cur);
+
+                nt_device.Length = 0;
+                bool is_cd{};
+                if (NT_SUCCESS(query_object_name(cur, nt_device)) &&
+                    parse_volume_or_cdrom_id(nt_device, vol_id, is_cd) && is_cd) {
+                        if (lower) {
+                                ObDereferenceObject(lower);
+                        }
+                        return true;
+                }
+
+                cur = lower;
+        }
+
+        return false;
 }
 
 _IRQL_requires_same_
@@ -1416,12 +1462,7 @@ PAGED void handle_disk_or_cdrom_arrival(
                                 vol_id = dev_num < MAXLONG ? -static_cast<LONG>(dev_num + 1) : 0;
                                 ok = true;
                         } else {
-                                auto qst = query_symbolic_link_target(link, nt_device);
-                                if (NT_SUCCESS(qst) && has_text(nt_device)) {
-                                        bool dummy_cd{};
-                                        parse_volume_or_cdrom_id(nt_device, vol_id, dummy_cd);
-                                        ok = true;
-                                }
+                                ok = query_cdrom_nt_device(link, nt_device, vol_id);
                         }
 
                         if (!ok) {
