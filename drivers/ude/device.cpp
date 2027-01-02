@@ -65,13 +65,8 @@ void device_cleanup(_In_ WDFOBJECT object)
 {
         auto &dev = *get_device_ctx(object); // is a UDECXUSBDEVICE
 
-        Trace(TRACE_LEVEL_INFORMATION, "dev %04x, cancelable(%I64u) / sent(%I64d) requests",
+        Trace(TRACE_LEVEL_INFORMATION, "%04x, cancelable(%I64u) / sent(%I64d) requests",
                 ptr04x(object), dev.requests.cancelable_cnt, dev.sends.sent_cnt);
-
-        if (auto &h = dev.ctx_ext) { // the parent is vhci controller
-                WdfObjectDelete(h);
-                h = WDF_NO_HANDLE;
-        }
 
         // all resources must be freed
         NT_ASSERT(IsListEmpty(&dev.endpoints.list));
@@ -84,6 +79,28 @@ void device_cleanup(_In_ WDFOBJECT object)
         NT_ASSERT(!dev.port);
         NT_ASSERT(!dev.recv.thread);
         NT_ASSERT(!dev.recv.buf);
+}
+
+/*
+ * Not PAGED: EvtDestroyCallback on a UDECXUSBDEVICE can be invoked at DISPATCH_LEVEL.
+ * Keep ctx_ext alive until all WdfObjectReference(device) holders have dropped their
+ * references so concurrent callers (e.g. volume isolation, IOCTLs) can safely read
+ * dev.attributes() after UdecxUsbDevicePlugOutAndDelete runs device_cleanup.
+ */
+_Function_class_(EVT_WDF_OBJECT_CONTEXT_DESTROY)
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void device_destroy(_In_ WDFOBJECT object)
+{
+        Trace(TRACE_LEVEL_INFORMATION, "%04x", ptr04x(object));
+        auto &dev = *get_device_ctx(object);
+
+        if (auto &h = dev.ctx_ext) { // the parent is vhci controller
+                get_device_ctx_ext(h).ctx = nullptr;
+                WdfObjectDelete(h);
+                WdfObjectDereference(h);
+                h = WDF_NO_HANDLE;
+        }
 }
 
 /*
@@ -795,6 +812,7 @@ PAGED NTSTATUS usbip::device::create(_Out_ UDECXUSBDEVICE &device, _In_ WDFDEVIC
         WDF_OBJECT_ATTRIBUTES attr;
         WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, device_ctx);
         attr.EvtCleanupCallback = device_cleanup;
+        attr.EvtDestroyCallback = device_destroy;
         attr.ParentObject = vhci;
 
         st = UdecxUsbDeviceCreate(&init.ptr, &attr, &device);
@@ -817,10 +835,12 @@ PAGED NTSTATUS usbip::device::create(_Out_ UDECXUSBDEVICE &device, _In_ WDFDEVIC
         }
 
         if (NT_SUCCESS(st)) {
+                WdfObjectReference(ctx_ext); // owned by device until device_destroy
                 Trace(TRACE_LEVEL_INFORMATION, "dev %04x", ptr04x(device));
                 dev_ptr.release();
         } else {
                 device = WDF_NO_HANDLE;
+                ext.ctx = nullptr;
                 ctx.ctx_ext = WDF_NO_HANDLE; // the work item still owns it
                 set_flag(ctx.unplugged);
         }
