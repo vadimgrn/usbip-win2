@@ -126,6 +126,10 @@ PAGED void replay_plugged_devices(_In_ WDFDEVICE vhci, _Inout_ fileobject_ctx &f
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
+PAGED void device_plugged(_Inout_ device_ctx &dev);
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
 PAGED void device_state_changed(
         _In_ WDFDEVICE vhci, _In_ const device_attributes &attr, _In_ int port, _In_ state state);
 

@@ -365,7 +365,7 @@ PAGED NTSTATUS plugin(_In_ UDECXUSBDEVICE device, _Inout_ int &port)
         auto f = dev.wsk_events() ? events::start_receive_data : start_receive_data_irp;
         st = f(device);
         if (NT_SUCCESS(st)) {
-                device_state_changed(dev, vhci::state::plugged);
+                vhci::device_plugged(dev);
         }
         return st;
 }

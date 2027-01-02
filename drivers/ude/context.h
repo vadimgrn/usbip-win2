@@ -270,6 +270,7 @@ struct device_ctx
         WDFWAITLOCK state_lock; // serializes plug-in/receive startup against detach
         LONG unplugged; // initiated detach that may still be ongoing, use set_flag/get_flag
         bool plugged; // protected by state_lock
+        bool plugged_notified; // protected by vhci_ctx::events.lock
 };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(device_ctx, get_device_ctx)
 

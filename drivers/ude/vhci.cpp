@@ -1162,16 +1162,17 @@ PAGED void process_event(
         }
 }
 
+/*
+ * vhci_ctx::events.lock must be acquired.
+ */
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED void broadcast_event(_In_ vhci_ctx &vhci, _In_ WDFMEMORY evt, _In_ const device_attributes &attr)
+PAGED void broadcast_event_locked(_In_ vhci_ctx &vhci, _In_ WDFMEMORY evt, _In_ const device_attributes &attr)
 {
         PAGED_CODE();
 
         auto max_events = get_max_events(vhci.ports.total);
         int cnt = 0;
-
-        wdf::waitlock lck(vhci.events.lock);
 
         for (auto head = &vhci.events.fileobjects, entry = head->Flink; entry != head; entry = entry->Flink) {
                 auto &fobj = *CONTAINING_RECORD(entry, fileobject_ctx, entry);
@@ -1182,6 +1183,16 @@ PAGED void broadcast_event(_In_ vhci_ctx &vhci, _In_ WDFMEMORY evt, _In_ const d
         }
 
         NT_ASSERT(cnt == vhci.events.subscribers);
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED void broadcast_event(_In_ vhci_ctx &vhci, _In_ WDFMEMORY evt, _In_ const device_attributes &attr)
+{
+        PAGED_CODE();
+
+        wdf::waitlock lck(vhci.events.lock);
+        broadcast_event_locked(vhci, evt, attr);
 }
 
 /*
@@ -1753,7 +1764,7 @@ PAGED void usbip::vhci::replay_plugged_devices(_In_ WDFDEVICE vhci, _Inout_ file
                 if (auto device = get_device(vhci, port)) {
                         auto &dev = *get_device_ctx(device.get());
 
-                        if (get_flag(dev.unplugged)) {
+                        if (!dev.plugged_notified || get_flag(dev.unplugged)) {
                                 continue;
                         }
 
@@ -1769,6 +1780,33 @@ PAGED void usbip::vhci::replay_plugged_devices(_In_ WDFDEVICE vhci, _Inout_ file
                                 }
                         }
                 }
+        }
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED void usbip::vhci::device_plugged(_Inout_ device_ctx &dev)
+{
+        PAGED_CODE();
+
+        auto &ctx = *get_vhci_ctx(dev.vhci);
+        auto &attr = dev.attributes();
+
+        wdf::waitlock lck(ctx.events.lock);
+        dev.plugged_notified = true;
+
+        if (!ctx.events.subscribers) {
+                return;
+        }
+
+        TraceDbg("%!USTR!:%!USTR!/%!USTR!, port %d, %!vhci_state!, session %lu, subscribers %d",
+                  &attr.node_name, &attr.service_name, &attr.busid, dev.port, int(state::plugged),
+                  attr.params.iso.owner.session_id, ctx.events.subscribers);
+
+        if (auto evt = make_device_state(dev.vhci, attr, dev.port, state::plugged)) {
+                broadcast_event_locked(ctx, evt.get<WDFMEMORY>(), attr);
+        } else {
+                Trace(TRACE_LEVEL_ERROR, "Failed to create state '%!vhci_state!'", int(state::plugged));
         }
 }
 
