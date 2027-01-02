@@ -5,7 +5,6 @@
 #include "../vhci.h"
 #include "../persistent.h"
 
-#include "volume_isolation.h"
 #include "strconv.h"
 #include "output.h"
 #include "device_speed.h"
@@ -380,21 +379,6 @@ auto read_imported_devices(_In_ HANDLE dev, _Inout_ std::vector<char> &buf)
         return std::span(r.devices, devices_size/sizeof(*r.devices));
 }
 
-void cleanup_attached_volumes(_In_ HANDLE dev, _In_ int port)
-{
-        std::vector<char> buf;
-        auto devices = read_imported_devices(dev, buf);
-        if (!devices) {
-                return;
-        }
-
-        for (auto &d: *devices) {
-                if ((port == vhci::port_all || d.port == port) && d.caller_owned && !d.hw.is_non_storage()) {
-                        cleanup_port_volumes(d.port);
-                }
-        }
-}
-
 auto make_rng()
 {
         std::random_device rd;
@@ -513,33 +497,6 @@ auto usbip::vhci::get_imported_devices(_In_ HANDLE dev)
         return devices;
 }
 
-auto usbip::vhci::get_port_storage(_In_ HANDLE dev, _In_ int port)
-        -> std::expected<port_storage, DWORD>
-{
-        std::vector<char> buf;
-        auto devs = read_imported_devices(dev, buf);
-        if (!devs) {
-                return std::unexpected(devs.error());
-        }
-
-        for (const auto &d: *devs) {
-                if (d.port == port) {
-                        if (!d.caller_owned) {
-                                return port_storage::not_isolated;
-                        }
-                        return d.hw.is_non_storage() ? port_storage::non_storage : port_storage::maybe_storage;
-                }
-        }
-
-        return port_storage::detached;
-}
-
-/*
- * Note: attach does not call isolate_port_volumes(). The IOCTL only initiates
- * virtual hardware plug-in and returns immediately. Storage volumes are
- * enumerated asynchronously by Windows PnP and MountMgr, requiring polling,
- * timeouts, and cancellation tokens handled by the caller (e.g. CLI or GUI).
- */
 int usbip::vhci::attach(_In_ HANDLE dev, _In_ const device_config &config)
 {
         ioctl::plugin_hardware r{};
@@ -596,21 +553,12 @@ int usbip::vhci::stop_attach_attempts(_In_ HANDLE dev, _In_opt_ const device_loc
         }
 }
 
-/*
- * Clean up session-isolated drive letters before hardware plugout.
- * Unlike \GLOBAL??, session DosDevices links are not removed automatically
- * by MountMgr/PnP when the PDO is removed. Furthermore, DevNode
- * traversal requires the device tree to still be intact.
- * The query is instantaneous (no waiting) as the devices already exist.
- */
 bool usbip::vhci::detach(_In_ HANDLE dev, _In_ int port)
 {
         if (!(port > 0 || port == port_all)) {
                 SetLastError(ERROR_INVALID_PARAMETER);
                 return false;
         }
-
-        cleanup_attached_volumes(dev, port);
 
         ioctl::plugout_hardware r { .port = port };
         r.size = sizeof(r);

@@ -203,12 +203,8 @@ void add_cmd_port(CLI::App &app)
         auto cmd = app.add_subcommand("port", "Show/stash imported USB devices")
                 ->callback(pack(cmd_port, r));
 
-        auto stash = cmd->add_flag("-s,--stash,--persistent", r->persistent,
+        cmd->add_flag("-s,--stash,--persistent", r->persistent,
                       "Devices listed by the command will be attached every time the driver is loaded (aka persistent devices)");
-
-        cmd->add_flag("-v,--map-volumes", r->map_volumes,
-                      "Map session-local drive letters for isolated storage devices")
-                ->excludes(stash);
 
         cmd->add_option("number", r->ports, "Hub port number")
                 ->check(CLI::Range(1, MAX_HUB_PORTS))

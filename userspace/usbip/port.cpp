@@ -3,7 +3,6 @@
  */
 
 #include "usbip.h"
-#include "ctrl_c_guard.h"
 #include "strings.h"
 #include "log.h"
 
@@ -122,27 +121,6 @@ bool stash_persistent(
         return true;
 }
 
-bool map_volumes(_In_ HANDLE dev, _In_ const std::vector<imported_device> &devices)
-{
-        ctrl_c_guard guard(dev);
-        bool ok = true;
-
-        for (const auto &d: devices) {
-                if (guard.token().stop_requested()) {
-                        ok = false;
-                        break;
-                }
-                if (!isolate_and_print_volumes(dev, d.port, false, guard.token())) {
-                        if (!guard.token().stop_requested()) {
-                                vhci::detach(dev, d.port);
-                        }
-                        ok = false;
-                }
-        }
-
-        return ok;
-}
-
 } // namespace
 
 
@@ -169,12 +147,7 @@ bool usbip::cmd_port(const port_args &args)
         print(*devices);
 
         if (args.persistent) {
-                assert(!args.map_volumes);
                 return stash_persistent(dev.get(), *devices, !args.ports.empty());
-        }
-
-        if (args.map_volumes) {
-                return map_volumes(dev.get(), *devices);
         }
 
         return true;

@@ -370,9 +370,7 @@ PAGED bool usbip::session::is_access_denied(_In_ const fileobject_ctx &fobj, _In
 
 /*
  * attr.params.iso is mandatory for USB device isolation; caller.user_sid is also
- * captured for user-mode isolation::none attaches (per-user port quota accounting)
- * and caller.logon_sid is stored for volume DACL hardening (logon SIDs may be absent
- * and empty SIDs are handled by volume isolation).
+ * captured for user-mode isolation::none attaches (per-user port quota accounting).
  */
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -397,22 +395,17 @@ PAGED NTSTATUS usbip::session::init_requestor_isolation(
         }
 
         caller.user_sid = {};
-        caller.logon_sid = {};
 
         auto irp = WdfRequestWdmGetIrp(request);
 
         if (iso.mode == vhci::isolation::user) {
                 caller.user_sid = iso.owner.sid;
-                if (is_caller_sid(irp, caller.user_sid)) {
-                        get_requestor_logon_sid(irp, caller.logon_sid);
-                }
         } else if (iso.mode == vhci::isolation::session) {
                 st = get_requestor_sid(irp, caller.user_sid);
                 if (!NT_SUCCESS(st)) {
                         Trace(TRACE_LEVEL_ERROR, "get_requestor_sid %!STATUS!", st);
                         return STATUS_ACCESS_DENIED;
                 }
-                get_requestor_logon_sid(irp, caller.logon_sid);
         } else {
                 st = get_requestor_sid(irp, caller.user_sid);
                 if (!NT_SUCCESS(st) && !caller.is_admin) {
@@ -422,6 +415,20 @@ PAGED NTSTATUS usbip::session::init_requestor_isolation(
         }
 
         return STATUS_SUCCESS;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void usbip::session::set_filter_verified(_Inout_ device_ctx &dev)
+{
+        set_flag(dev.filter_verified);
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+bool usbip::session::is_filter_unverified(_In_ const device_ctx &dev)
+{
+        return dev.is_isolated() && !get_flag(const_cast<LONG&>(dev.filter_verified));
 }
 
 /*

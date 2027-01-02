@@ -38,12 +38,20 @@ _IRQL_requires_(PASSIVE_LEVEL)
 PAGED NTSTATUS init_requestor_isolation(_In_ WDFREQUEST request, _Inout_ vhci::isolation_data &iso);
 
 /*
- * Validates and initializes device isolation ownership and captures caller user/logon SIDs
- * for volume DACL hardening.
+ * Validates and initializes device isolation ownership and captures caller user SID
+ * for session-isolation checks and per-user port quota accounting.
  */
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED NTSTATUS init_requestor_isolation(_In_ WDFREQUEST request, _Inout_ device_attributes &attr);
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+void set_filter_verified(_Inout_ device_ctx &dev);
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+bool is_filter_unverified(_In_ const device_ctx &dev);
 
 /*
  * Registers session state notification to stop attach attempts and detach

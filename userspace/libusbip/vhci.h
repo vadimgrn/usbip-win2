@@ -169,15 +169,6 @@ USBIP_API std::optional<std::vector<imported_device>> get_imported_devices(_In_ 
  * @param dev handle of the driver device opened for serialized (non-overlapped) I/O
  * @param config device configuration
  * @return hub port number, >= 1. Call GetLastError() if zero is returned.
- * @note Does not call isolate_port_volumes(). Attach only triggers virtual hardware
- *       plug-in and returns immediately; storage volumes are enumerated asynchronously
- *       by Windows PnP and MountMgr over several seconds (the VHCI driver automatically
- *       hardens arriving volume DACLs in kernel mode). Callers can invoke
- *       isolate_port_volumes() unconditionally after attach() succeeds to migrate any global
- *       drive letter into their session DosDevices namespace and finish root ACL setup;
- *       it returns immediately with an empty vector if the device is not isolated for the
- *       calling session/user or is non-storage.
- * @see isolate_port_volumes
  */
 USBIP_API int attach(_In_ HANDLE dev, _In_ const device_config &config);
 
@@ -191,15 +182,10 @@ USBIP_API int stop_attach_attempts(_In_ HANDLE dev, _In_opt_ const device_locati
 enum { port_all = -1 };
 
 /**
- * Detaches a port. Automatically cleans up any session-isolated volumes before detaching.
- *
  * @param dev handle of the driver device opened for serialized (non-overlapped) I/O
  * @param port hub port number starting from 1
  *        port_all - detach all ports
  * @return call GetLastError() if false is returned
- * @note Unlike global drive letters, session DosDevices links are not removed automatically
- *       by Windows PnP on device teardown. They are cleaned up before hardware plugout
- *       while the DevNode hierarchy is still intact to avoid orphan drive letters in the user session.
  */
 USBIP_API bool detach(_In_ HANDLE dev, _In_ int port);
 

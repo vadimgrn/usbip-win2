@@ -287,7 +287,6 @@ const char* libdrv::device_control_name(_In_ ULONG ioctl_code)
         case vhci::ioctl::PLUGOUT_HARDWARE_AND_REATTACH: return "vhci_plugout_hardware_and_reattach";
         case vhci::ioctl::INTERNAL_GET_PORT_ISOLATION: return "vhci_get_port_isolation";
         case vhci::ioctl::INTERNAL_FILTER_USB_REQUEST: return "vhci_filter_usb_request";
-        case vhci::ioctl::ISOLATE_PORT_VOLUME: return "vhci_isolate_port_volume";
 
         case IOCTL_USB_DIAG_IGNORE_HUBS_ON: return "USB_DIAG_IGNORE_HUBS_ON";
         case IOCTL_USB_DIAG_IGNORE_HUBS_OFF: return "USB_DIAG_IGNORE_HUBS_OFF";

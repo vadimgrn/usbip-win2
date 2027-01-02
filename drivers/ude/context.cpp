@@ -217,12 +217,16 @@ void usbip::free(_Inout_ device_attributes &r)
         FreeUnicodeString(r.busid, unique_ptr::pooltag);
 }
 
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
 bool usbip::device_ctx::is_session_isolated() const
 {
         auto &data = attributes().params.iso;
         return data.mode == vhci::isolation::session && data.owner.has_session();
 }
 
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
 bool usbip::device_ctx::is_user_isolated() const
 {
         auto &data = attributes().params.iso;

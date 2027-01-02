@@ -94,7 +94,6 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 bool is_valid_port(_In_ const vhci_ctx &ctx, _In_ int port);
 
 struct device_ctx;
-struct device_isolation_ctx;
 struct ring_buffer_data;
 
 /*
@@ -211,20 +210,20 @@ struct device_ctx
         auto wsk_events() const { return attributes().params.wsk_events; }
         auto&& owner(this auto&& self) { return self.attributes().params.iso.owner; }
 
+        _IRQL_requires_same_
+        _IRQL_requires_max_(DISPATCH_LEVEL)
         bool is_session_isolated() const;
+
+        _IRQL_requires_same_
+        _IRQL_requires_max_(DISPATCH_LEVEL)
         bool is_user_isolated() const;
-        bool is_isolated() const { return iso; }
 
         _IRQL_requires_same_
         _IRQL_requires_max_(DISPATCH_LEVEL)
-        UCHAR storage_flags() const;
-
-        _IRQL_requires_same_
-        _IRQL_requires_max_(DISPATCH_LEVEL)
-        bool is_non_storage() const;
+        bool is_isolated() const { return is_session_isolated() || is_user_isolated(); }
 
         WDFDEVICE vhci; // parent, virtual (emulated) host controller interface
-        device_isolation_ctx *iso; // non-null if isolated, WDF context on UDECXUSBDEVICE
+        LONG filter_verified; // ude_filter verified port & PDO via INTERNAL_GET_PORT_ISOLATION
 
         UINT64 id; // monotonic non-zero per-device id for ude_filter -> vhci requests
         int port; // vhci_ctx::ports.devices[port - 1]
@@ -407,41 +406,6 @@ PAGED NTSTATUS init_device_attributes(_Out_ device_attributes &attr, _In_ const 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 void free(_Inout_ device_attributes &r);
-
-_IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
-inline void add_storage_flags(_Inout_ vhci::imported_device_hardware &hw, _In_ UCHAR flags)
-{
-        _InterlockedOr8(reinterpret_cast<volatile char*>(&hw.storage_flags), static_cast<char>(flags));
-}
-
-_IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
-inline void add_storage_flags(_Inout_ device_ctx &dev, _In_ UCHAR flags)
-{
-        add_storage_flags(dev.attributes().hw, flags);
-}
-
-_IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
-inline UCHAR get_storage_flags(_In_ const vhci::imported_device_hardware &hw)
-{
-        return ReadUCharAcquire(&hw.storage_flags);
-}
-
-_IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
-inline UCHAR device_ctx::storage_flags() const
-{
-        return get_storage_flags(attributes().hw);
-}
-
-_IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
-inline bool device_ctx::is_non_storage() const
-{
-        return vhci::imported_device_hardware::is_non_storage(storage_flags());
-}
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)

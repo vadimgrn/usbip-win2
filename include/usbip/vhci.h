@@ -112,21 +112,6 @@ struct imported_device_config
         imported_device_location location;
 };
 
-/**
- * storage_flags - monotonic bitmask populated in driver from
- * USB_DEVICE_DESCRIPTOR and full USB_CONFIGURATION_DESCRIPTOR
- * during enumeration.
- *
- * Starts at 0 until asynchronous USB enumeration delivers the full
- * configuration descriptor (and remains 0 with older drivers), so
- * flag_config_seen is needed to distinguish "unknown" (0, keep polling)
- * from "inspected and conclusively non-storage" (flag_config_seen alone).
- *
- * Using two monotonic |= bits ensures flag_maybe_storage (from
- * bDeviceClass or any configuration/interface descriptor) permanently
- * overrides flag_config_seen regardless of descriptor order or multiple
- * configurations.
- */
 struct imported_device_hardware
 {
         UINT32 devid;
@@ -139,22 +124,6 @@ struct imported_device_hardware
         UINT16 product;
 
         UCHAR iserial; // USB_DEVICE_DESCRIPTOR.iSerialNumber
-
-        enum : UCHAR {
-                flag_config_seen = 1, // full USB_CONFIGURATION_DESCRIPTOR inspected
-                flag_maybe_storage = 2, // bDeviceClass or any bInterfaceClass is Storage (0x08) or Vendor-Specific (0xFF)
-        };
-        UCHAR storage_flags;
-
-        static constexpr bool is_non_storage(UCHAR flags) noexcept
-        {
-                return (flags & (flag_config_seen | flag_maybe_storage)) == flag_config_seen;
-        }
-
-        constexpr bool is_non_storage() const noexcept
-        {
-                return is_non_storage(storage_flags);
-        }
 };
 
 struct imported_device
@@ -164,7 +133,6 @@ struct imported_device
 
         imported_device_config config;
         imported_device_hardware hw;
-        bool caller_owned; // OUT, GET_IMPORTED_DEVICES only: true if isolated and owned by the caller
 };
 static_assert(!offsetof(imported_device, port)); // must be the first member
 static_assert(offsetof(imported_device, location_hash) == sizeof(imported_device::port));
@@ -211,7 +179,6 @@ enum class function { // 12 bit
         plugout_hardware_and_reattach,
         internal_get_port_isolation,
         internal_filter_usb_request,
-        isolate_port_volume,
 };
 
 constexpr auto make(function id, ULONG access = FILE_READ_DATA | FILE_WRITE_DATA)
@@ -230,7 +197,6 @@ enum {
         PLUGOUT_HARDWARE_AND_REATTACH = make(function::plugout_hardware_and_reattach), // for internal use only
         INTERNAL_GET_PORT_ISOLATION = make(function::internal_get_port_isolation, FILE_ANY_ACCESS),
         INTERNAL_FILTER_USB_REQUEST = make(function::internal_filter_usb_request, FILE_ANY_ACCESS),
-        ISOLATE_PORT_VOLUME = make(function::isolate_port_volume),
 };
 
 inline constexpr size_t persistent_max_bytes = 64*1024; // SET_PERSISTENT / GET_PERSISTENT buffer limit
@@ -350,27 +316,6 @@ constexpr auto filter_usb_request_size(_In_ ULONG pipe_count) noexcept
 {
         return offsetof_ex(filter_usb_request, pipes) + pipe_count*sizeof(*filter_usb_request::pipes);
 }
-
-/*
- * drive_letter:
- * - IN:  L'A'-L'Z' (or L'a'-L'z') to remove that specific \GLOBAL??\<drive_letter>: link if its
- *        target matches nt_device; or L'\0' to look up a letter already removed by on_volume_arrival
- *        (or scan \GLOBAL??\A:..Z: for nt_device and remove it).
- * - OUT: the global drive letter (L'A'-L'Z') removed from \GLOBAL?? so userspace can map it in
- *        the caller's session DosDevices, or L'\0' if none was assigned yet.
- */
-struct isolate_port_volume : base
-{
-        wchar_t drive_letter; // IN/OUT
-        int port; // IN, >= 1
-        wchar_t nt_device[MAX_PATH]; // IN, e.g. \Device\HarddiskVolumeN
-
-        static constexpr auto output_size() noexcept
-        {
-                return offset_plus_size(isolate_port_volume, drive_letter);
-        }
-};
-static_assert(offsetof_ex(isolate_port_volume, drive_letter) == sizeof(base)); // must be the first member
 
 } // namespace usbip::vhci::ioctl
 

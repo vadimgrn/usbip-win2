@@ -79,14 +79,6 @@ bool has_isolated_device(_In_ WDFDEVICE vhci);
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-bool has_isolated_storage_device(_In_ WDFDEVICE vhci);
-
-_IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
-void detach_isolated_storage_devices(_In_ WDFDEVICE vhci);
-
-_IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS get_device(_In_ WDFDEVICE vhci, _In_ int port, _Out_ wdf::ObjectRef &device);
 
 _IRQL_requires_same_

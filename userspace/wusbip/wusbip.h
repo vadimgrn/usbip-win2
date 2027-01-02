@@ -8,7 +8,6 @@
 #include "device_columns.h"
 #include "device_state_reader.h"
 #include "tree_comparator.h"
-#include "volume_isolator.h"
 
 #include <libusbip/vhci.h>
 #include <libusbip/remote.h>
@@ -81,7 +80,6 @@ private:
         };
 
         DeviceStateReader m_state_reader;
-        VolumeIsolator m_volume_isolator;
         std::map<usbip::device_location, saved_isolation, location_less> m_device_isolation;
         std::chrono::steady_clock::time_point m_start_time{std::chrono::steady_clock::now()};
 

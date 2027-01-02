@@ -399,7 +399,8 @@ PAGED attach_state usbip::get_attach_state(_In_ const DRIVER_OBJECT *drvobj, _In
  * - \Driver\HidUsb: HID child/grandchild collection PDOs (HID\...)
  * Attaching FiDOs to these PDOs propagates DEVPKEY_Device_SessionId, stack-wide
  * device DACLs (set_device_dacl), and IRP_MJ_CREATE isolation down to individual
- * interfaces/collections, while unrelated child PDOs (e.g. USBSTOR disk PDOs) are excluded.
+ * interfaces/collections, while unrelated child PDOs (e.g. USBSTOR disk PDOs) are excluded
+ * (USB storage PDOs are denied directly in isolated modes during IRP_MN_START_DEVICE).
  */
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)

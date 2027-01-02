@@ -31,11 +31,13 @@ When attaching a remote USB device via `usbip attach`, the client supports `-i, 
 6. **Event Stream Isolation (`IRP_MJ_READ` / GUI notifications)**:
    Driver notifications for device connection and disconnection are delivered only to subscribers matching the device owner's session/user.
 7. **Administrative Separation (Management vs. Data Plane)**:
-   Local administrators (`is_admin_request`) retain control-plane override to list and detach orphaned devices across all sessions/users, **but foreign administrators are denied data-plane access** (`IRP_MJ_CREATE`, `USB\ROOT_HUB30` port IOCTLs, `ISOLATE_PORT_VOLUME`, and storage volume/disk/CD-ROM DACLs omit `Administrators`).
-8. **Automatic Session Logoff Cleanup (`IoRegisterContainerNotification`)**:
+   Local administrators (`is_admin_request`) retain control-plane override to list and detach orphaned devices across all sessions/users, **but foreign administrators are denied data-plane access** (`IRP_MJ_CREATE`, `USB\ROOT_HUB30` port IOCTLs, and stack-wide device DACLs omit `Administrators`).
+8. **USB Mass Storage Denial in Isolated Modes**:
+   `usbip2_filter.sys` fails `IRP_MN_START_DEVICE` with `STATUS_ACCESS_DENIED` for USB storage PDOs (`USB\Class_08`, `USBSTOR`/`UASPStor`/`sfloppy`, and storage setup classes) in both `-i session` and `-i user`. Use `-i none` (or RDP drive redirection) for storage.
+9. **Automatic Session Logoff Cleanup (`IoRegisterContainerNotification`)**:
    When an interactive session logs off or terminates, `usbip2_ude.sys` automatically cancels pending attach attempts and detaches all `isolation::session` devices belonging to that `SessionId` (leaving `isolation::user` and `isolation::none` untouched).
-9. **Per-User Port Quota (`MaxPortsPerUser`)**:
-   Non-admin callers are limited to `MaxPortsPerUser` ports simultaneously (default `8`, configurable under `Parameters`), preventing a single non-admin user from exhausting the shared roothub across all modes.
+10. **Per-User Port Quota (`MaxPortsPerUser`)**:
+    Non-admin callers are limited to `MaxPortsPerUser` ports simultaneously (default `8`, configurable under `Parameters`), preventing a single non-admin user from exhausting the shared roothub across all modes.
 
 ---
 
@@ -417,53 +419,42 @@ query user
 
 ---
 
-### Test Case 11: Storage Volume Drive Letter & DACL Access Isolation
-**Goal:** Verify that USB mass storage devices (and USB CD-ROMs / unpartitioned disks) have their drive letters redirected to the owner's session and that foreign sessions (including Administrators) are denied data read/write access.
+### Test Case 11: USB Mass Storage Denial in Isolated Modes (`-i session` & `-i user`)
+**Goal:** Verify that USB Mass Storage PDOs are denied fail-closed (`STATUS_ACCESS_DENIED` at `IRP_MN_START_DEVICE`) in both `isolation::session` and `isolation::user`, that composite devices keep non-storage interfaces working, and that `-i none` remains unrestricted.
 
-> [!NOTE]
-> **No Elevation Required:** Standard (non-admin) users can run step 1 directly. `usbip2_ude.sys` handles `\GLOBAL??\X:` unlinking and in-memory kernel DACL hardening in kernel mode (automatically upon `GUID_DEVINTERFACE_VOLUME`, `GUID_DEVINTERFACE_DISK`, and `GUID_DEVINTERFACE_CDROM` PnP arrival and via the owner-gated `ISOLATE_PORT_VOLUME` IOCTL after verifying device ownership via `DEVPKEY_Device_Parent` / `usb_pdo`), while `libusbip` creates the session-local `X:` mapping inside `\Sessions\<Id>\DosDevices\<LogonId>\`.
->
-> **Kernel-Only In-Memory DACLs (All Filesystems):** Both `\Device\HarddiskVolumeN` and the underlying `GUID_DEVINTERFACE_DISK` / `GUID_DEVINTERFACE_CDROM` device objects are hardened in memory via `ObOpenObjectByPointer` (`IopSetDeviceSecurityDescriptors`) across NTFS, FAT32, exFAT, raw/unpartitioned disks, and CD-ROMs without ever mutating on-disk NTFS ACLs.
-
-1. In **Session A (User A)**, attach a USB flash drive with `-i session`:
+1. In **Session A (User A)**, attach a standalone USB flash drive with `-i session`:
    ```cmd
    usbip attach -r <server_ip> -b 1-1 -i session
    ```
-   **Output:**
-   ```text
-   successfully attached to port 1
-   storage volume E: isolated to current session (DACL restricted)
-   ```
-2. **Drive Letter Visibility Check**:
-   - In **Session A**, open File Explorer or run `dir E:\`.
-   - **Expected:** Drive `E:` exists, directories/files can be read and written normally.
-   - In **Session B (User B or Administrator)**, open File Explorer or run `dir E:\`.
-   - **Expected:** Drive `E:` does not exist in `This PC`, and `dir E:\` returns `The system cannot find the drive specified.`
-3. **Direct Volume & Raw Disk Access Check**:
-   - In **Session B**, as an elevated **Administrator**, attempt to inspect or open the raw volume `\\.\HarddiskVolumeX` or physical disk `\\.\PhysicalDriveN`:
-     ```cmd
-     dir \\.\HarddiskVolumeX
-     ```
-   - **Expected:** Fails with `Access is denied.` (in-memory kernel DACL grants access strictly to `SYSTEM`, User A's User SID, and Session A's Logon SID; foreign users and foreign Administrators are omitted).
-4. In **Session A (User A)**, detach the device:
+   **Expected:** `usbip2_filter.sys` fails `IRP_MN_START_DEVICE` on the storage PDO (`STATUS_ACCESS_DENIED`). Device Manager shows a failed start (Code 10), and **no disk, volume, or drive letter** (`E:\`, `PhysicalDriveN`) is created in any session.
+2. Detach Port 1 and repeat with `-i user`:
    ```cmd
    usbip detach -p 1
+   usbip attach -r <server_ip> -b 1-1 -i user
    ```
-   **Expected:** Drive `E:` session mapping is cleanly removed.
+   **Expected:** Same fail-closed denial; no disk, volume, or drive letter is created.
+3. *(Optional)* Attach a composite device containing both a Mass Storage interface (`MI_xx`, e.g., virtual CD-ROM) and a non-storage interface (e.g., dongle or serial port) with `-i session` or `-i user`:
+   **Expected:** Only the storage `MI_xx` interface fails start; the non-storage interface starts and remains accessible to the owner.
+4. Detach Port 1 and attach the flash drive with `-i none`:
+   ```cmd
+   usbip detach -p 1
+   usbip attach -r <server_ip> -b 1-1 -i none
+   ```
+   **Expected:** The USB flash drive enumerates, mounts, and exposes its drive letter normally across all sessions.
+5. Clean up: `usbip detach -p 1`.
 
 ---
 
 ### Test Case 12: User-Based Device Isolation (`-i user`) Across Accounts, HID Rules, & Reconnects
-**Goal:** Verify that a device attached with `-i user` is bound strictly to the owner's Windows User SID (`TokenUser`), denies USB HID system input PDOs, blocks foreign users and foreign administrators, and persists across RDP disconnect/reconnect cycles where `SessionId` may change.
+**Goal:** Verify that a non-storage device attached with `-i user` is bound strictly to the owner's Windows User SID (`TokenUser`), denies USB HID system input PDOs, blocks foreign users and foreign administrators, and persists across RDP disconnect/reconnect cycles where `SessionId` may change.
 
-1. **User A (Alice)** attaches a USB storage device with `-i user` (standard user, no elevation required; an Administrator can also attach on Alice's behalf with `-i user -u Alice`):
+1. **User A (Alice)** attaches a non-storage USB device (e.g., WinUSB, serial, or FIDO2/U2F token) with `-i user` (standard user, no elevation required; an Administrator can also attach on Alice's behalf with `-i user -u Alice`):
    ```cmd
    usbip attach -r <server_ip> -b 1-1 -i user
    ```
    **Output:**
    ```text
    successfully attached to port 1
-   storage volume E: isolated to current session (DACL restricted)
    ```
 2. **User B (Bob)** checks device list:
    ```cmd
@@ -478,21 +469,16 @@ query user
    ```text
    usbip: error: Access is denied.
    ```
-4. **User B (Bob)** attempts to access drive `E:\`:
-   ```cmd
-   dir E:\
-   ```
-   **Expected:** `The system cannot find the drive specified.`
-5. **Foreign Administrator** attempts to open the device PDO, `USB\ROOT_HUB30` port IOCTLs (e.g., `USBView`), `ISOLATE_PORT_VOLUME`, or the raw volume:
-   - `usbip2_filter.sys` (`IRP_MJ_CREATE` / `IRP_MJ_DEVICE_CONTROL`) and kernel volume/disk DACLs validate caller SID against Alice's SID.
+4. **Foreign Administrator** attempts to open the device PDO, class FDO symlink (e.g., `COMx`), or `USB\ROOT_HUB30` port IOCTLs (e.g., `USBView`):
+   - `usbip2_filter.sys` (`IRP_MJ_CREATE` / `IRP_MJ_DEVICE_CONTROL`) and stack-wide device DACLs validate caller SID against Alice's SID.
    - **Expected:** Access fails with `STATUS_ACCESS_DENIED` (`Access is denied.`).
-6. **HID System Input Denial Check (`-i user`)**:
+5. **HID System Input Denial Check (`-i user`)**:
    - Attach a USB keyboard or mouse with `-i user`.
    - **Expected:** `usbip2_filter.sys` denies start (`STATUS_ACCESS_DENIED`) on `\Driver\HidUsb` system input PDOs (`HID_DEVICE_SYSTEM_KEYBOARD` / `MOUSE` / digitizer) so `win32kbase.sys` cannot route input across console users (use `-i session` for keyboards/mice; non-system HID collections like FIDO2/U2F succeed).
-7. **Alice disconnects and reconnects** (session reconnect where RDP may assign a new `SessionId`):
-   - Alice runs `usbip port -v` (or launches `wusbip`).
-   - **Expected:** Port 1 remains listed and operational for Alice, and session drive letter `E:` is mapped in Alice's new session because ownership is bound to Alice's immutable User SID rather than ephemeral `SessionId`.
-8. **User A (Alice)** detaches the device:
+6. **Alice disconnects and reconnects** (session reconnect where RDP may assign a new `SessionId`):
+   - Alice runs `usbip port` (or launches `wusbip`).
+   - **Expected:** Port 1 remains listed and operational for Alice because ownership is bound to Alice's immutable User SID rather than ephemeral `SessionId`.
+7. **User A (Alice)** detaches the device:
    ```cmd
    usbip detach -p 1
    ```
@@ -519,14 +505,16 @@ query user
 ---
 
 ### Test Case 14: Boot-Time Persistent `-i user` & Auto-Reattach on TCP Drop
-**Goal:** Verify that boot-time persistent `-i user` devices attach cleanly at driver start without `\GLOBAL??\X:` leakage, and that TCP/IP connection drop auto-reattaches preserve ownership, DACLs, and drive letters.
+**Goal:** Verify that boot-time persistent `-i user` non-storage devices attach cleanly at driver start with isolation intact, that boot-time persistent `-i user` storage devices fail closed without leaking `\GLOBAL??\X:`, and that TCP/IP connection drop auto-reattaches preserve ownership and DACLs.
 
-1. Attach a USB storage device with `-i user` and stash as Administrator (`usbip port -s`). Test with both default `ReattachMaxAttempts` and `ReattachMaxAttempts = 0`.
-2. Reboot Windows, verify the device attaches immediately once `USB\ROOT_HUB30` starts (check `usbip port` as Administrator before user logon: no `\GLOBAL??\X:`, volume/disk DACLs restricted to `SYSTEM` + owner SID).
-3. Log in as the owning user and run `usbip port -v` (or launch `wusbip`):
-   **Expected:** Session drive letter `E:` is mapped cleanly in the owner's session.
+1. Attach a non-storage USB device (e.g., WinUSB/smartcard/serial) with `-i user` and stash as Administrator (`usbip port -s`). Test with both default `ReattachMaxAttempts` and `ReattachMaxAttempts = 0`.
+2. Reboot Windows, verify the device attaches immediately once `USB\ROOT_HUB30` starts (check `usbip port` as Administrator before user logon).
+3. Log in as the owning user and run `usbip port` (or launch `wusbip`):
+   **Expected:** The device is visible and accessible only to the owning user (foreign users and foreign admins get `Access is denied.`).
 4. Simulate a TCP/IP connection drop (briefly stop/restart `usbipd` on the Linux host) and wait for auto-reattach (30s):
-   **Expected:** After reattach, the device preserves its `-i user` owner, volume/disk DACL protection, and reclaims the same drive letter (`E:`) without leaking `F:`, `G:`... across reconnects.
+   **Expected:** After reattach, the device preserves its `-i user` owner and stack-wide device DACL protection.
+5. *(Fail-closed storage check)* Repeat with a USB flash drive stashed as `-i user`, reboot Windows, and inspect as Administrator:
+   **Expected:** `usbip2_filter.sys` denies start (`STATUS_ACCESS_DENIED`), and no `\GLOBAL??\X:` drive letter or disk device is created.
 
 ---
 
@@ -567,10 +555,10 @@ query user
 | | User A | `detach -p 1` | Port 1 | `Access is denied` (5) | Previous owner loses control |
 | **9. Event Filtering** | Subscribers | Attach/detach | Event stream | Events sent to owner only | No cross-session event leakage |
 | **10. Devnode & IRP Gate** | User B | `devmgmt.msc` / `CreateFile` | User A's Device | Hidden in devmgmt; `CreateFile` returns `Access is denied` | PnP and IRP isolation |
-| **11. Storage Plane Isolation** | User B / Admin B | Explorer / `dir E:\` / `PhysicalDriveN` | User A's USB Drive | Drive letter missing; volume/disk returns `Access is denied` | Storage volume, disk, & DACL isolation |
+| **11. Storage Denial** | User A | `attach -i session/user` vs `-i none` | USB Flash Drive / Composite | Denied in isolated modes (no disk/volume); non-storage `MI_xx` works; `-i none` mounts normally | Fail-closed storage denial |
 | **12. User-Based Isolation** | User B / Admin B | `port`, `detach`, `CreateFile`, `USBView` | User A's `-i user` Device | Hidden in `port`; data & port IOCTLs return `Access is denied`; HID kbd/mouse denied | SID-based device isolation |
 | **13. Logoff Cleanup** | User A | Sign out | `-i session` vs `-i user` | `-i session` auto-detaches; `-i user` stays attached | No session-ID recycling leak |
-| **14. Persistent & Auto-Reattach** | System / Owner | Reboot & TCP drop | Stashed `-i user` Drive | Attaches on boot without `\GLOBAL??\X:`; reclaims `E:` on reconnect | Fail-closed persistent & reattach |
+| **14. Persistent & Auto-Reattach** | System / Owner | Reboot & TCP drop | Stashed `-i user` Device / Drive | Non-storage preserves owner & DACL; storage fails closed without `\GLOBAL??\X:` | Fail-closed persistent & reattach |
 | **15. `none` Parity & Quota** | Standard User | `-i none` attach / `detach -a` / 9th port | Shared devices | Composite/HID work; `detach -a` spares `none` retries; 9th port denied | Backward parity + quota |
 
 ---
@@ -613,6 +601,8 @@ whoami /groups
   Expected behavior when attempting to detach a device owned by another session. If unexpected, verify that the caller's session ID matches the attaching session ID using `(Get-Process -Id $PID).SessionId`.
 - **`usbip: error: Device busy (already exported)` on server**:
   Benign race condition with Linux `usbipd` when reattaching immediately. Run `usbip port` on the client to confirm whether the device enumerated.
+- **USB Mass Storage fails to start under `-i session` or `-i user`**:
+  Expected behavior: `usbip2_filter.sys` denies start (`STATUS_ACCESS_DENIED`) on USB storage PDOs (`USB\Class_08`, `USBSTOR`/`UASPStor`/`sfloppy`, and storage setup classes) in isolated modes. Use `-i none` (shared mode) or RDP drive redirection for USB storage.
 - **USB HID keyboard/mouse fails to start under `-i user`**:
   Expected behavior: `usbip2_filter.sys` denies start (`STATUS_ACCESS_DENIED`) on `\Driver\HidUsb` system input PDOs in `-i user` mode because `win32kbase.sys` reads them globally in kernel mode. Attach keyboards, mice, and digitizers with `-i session` instead.
 - **Orphaned devices after user logoff or disconnect**:

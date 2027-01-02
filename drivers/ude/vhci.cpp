@@ -11,7 +11,6 @@
 #include "vhci_ioctl.h"
 #include "persistent.h"
 #include "isolation.h"
-#include "volume_isolation.h"
 
 #include <libdrv/irp.h>
 #include <libdrv/rundown.h>
@@ -87,7 +86,6 @@ PAGED void vhci_cleanup(_In_ WDFOBJECT object)
 
         delete_shutdown_device(vhci);
 
-        session::unregister_volume_notification(vhci); // stop_volume_notification is redundant
         session::unregister_session_notification(vhci);
 
         NT_ASSERT(IsListEmpty(&ctx.reattach.requests));
@@ -573,7 +571,6 @@ PAGED NTSTATUS vhci_query_remove(_In_ WDFDEVICE vhci)
         set_flag(ctx.removing);
         KeSetEvent(&ctx.removing_event, IO_NO_INCREMENT, false);
 
-        session::stop_volume_notification(vhci);
         vhci::abort_pending_attaches(vhci);
         stop_attach_attempts(ctx);
 
@@ -595,8 +592,6 @@ PAGED void vhci_cancel_remove(
         auto &ctx = *get_vhci_ctx(vhci);
         InterlockedExchange(&ctx.removing, false);
         KeClearEvent(&ctx.removing_event);
-
-        session::resume_volume_notification(vhci);
 
         wdf::waitlock lck(ctx.events.lock);
         WdfIoQueueStart(ctx.events.reads);
@@ -643,7 +638,6 @@ PAGED void vhci_shutdown(_In_ WDFDEVICE control_device)
         set_flag(ctx.removing);
         KeSetEvent(&ctx.removing_event, IO_NO_INCREMENT, false);
 
-        session::stop_volume_notification(vhci);
         vhci::abort_pending_attaches(vhci);
         stop_attach_attempts(ctx);
 
@@ -724,7 +718,6 @@ PAGED void vhci_self_managed_io_cleanup(_In_ WDFDEVICE vhci)
         KeSetEvent(&ctx.removing_event, IO_NO_INCREMENT, false);
 
         delete_shutdown_device(vhci);
-        session::unregister_volume_notification(vhci);
         session::unregister_session_notification(vhci);
         vhci::abort_pending_attaches(vhci);
         stop_attach_attempts(ctx);
@@ -964,7 +957,6 @@ PAGED auto create_vhci(_Out_ WDFDEVICE &vhci, _In_ WDFDEVICE_INIT *init)
         init_func_t* const functions[] {
                 init_context, configure, create_interfaces,
                 add_usbdevice_emulation, vhci::create_queues,
-                session::register_volume_notification,
                 session::register_session_notification,
         };
 
@@ -1302,13 +1294,6 @@ void execute_irp_cancel(_Inout_ vhci_ctx &ctx, _In_ const pending_irp_cancel &it
         WdfObjectDereference(item.ext_mem);
 }
 
-_IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
-bool is_isolated_storage_device(_Inout_ device_ctx &dev)
-{
-        return !get_flag(dev.unplugged) && dev.is_isolated() && !dev.is_non_storage();
-}
-
 } // namespace
 
 
@@ -1617,45 +1602,6 @@ bool usbip::vhci::has_isolated_device(_In_ WDFDEVICE vhci)
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
-bool usbip::vhci::has_isolated_storage_device(_In_ WDFDEVICE vhci)
-{
-        auto &ctx = *get_vhci_ctx(vhci);
-        wdm::spin_lock lck(ctx.ports.lock);
-
-        for (int i = 0; i < ctx.ports.total; ++i) {
-
-                if (auto device = ctx.ports.devices[i]) {
-                        auto &dev = *get_device_ctx(device);
-
-                        if (is_isolated_storage_device(dev)) {
-                                return true;
-                        }
-                }
-        }
-
-        return false;
-}
-
-_IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
-void usbip::vhci::detach_isolated_storage_devices(_In_ WDFDEVICE vhci)
-{
-        auto &ctx = *get_vhci_ctx(vhci);
-
-        for (int port = 1; port <= ctx.ports.total; ++port) {
-
-                if (auto device = get_device(vhci, port)) {
-                        auto &dev = *get_device_ctx(device.get());
-
-                        if (is_isolated_storage_device(dev)) {
-                                device::async_detach_and_delete(device.get<UDECXUSBDEVICE>(), false);
-                        }
-                }
-        }
-}
-
-_IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS usbip::vhci::get_device(_In_ WDFDEVICE vhci, _In_ int port, _Out_ wdf::ObjectRef &device)
 {
         device.reset();
@@ -1723,7 +1669,6 @@ PAGED NTSTATUS usbip::vhci::fill(_Out_ imported_device &dev, _In_ const device_a
         dev.location_hash = r.location_hash;
         dev.config.params = r.params;
         dev.hw = r.hw;
-        dev.hw.storage_flags = get_storage_flags(r.hw);
 
         return fill_location(dev.config.location, r);
 }

@@ -17,7 +17,6 @@
 #include "filter_request.h"
 #include "persistent.h"
 #include "isolation.h"
-#include "volume_isolation.h"
 #include "wsk_receive_irp.h"
 #include "wsk_receive_events.h"
 
@@ -1332,8 +1331,6 @@ PAGED NTSTATUS get_imported_devices(_In_ WDFREQUEST request)
                 if (!NT_SUCCESS(res)) {
                         return res;
                 }
-
-                out_dev.caller_owned = dev.is_isolated() && !denied;
         }
 
         TraceDbg("%lu device(s) reported", cnt);
@@ -1516,99 +1513,6 @@ PAGED auto get_persistent(_In_ WDFREQUEST request)
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED NTSTATUS check_isolate_port_volume(
-        _In_ WDFREQUEST request,
-        _Out_ const vhci::ioctl::isolate_port_volume* &in,
-        _Out_ UNICODE_STRING &nt_device)
-{
-        PAGED_CODE();
-
-        size_t in_sz;
-        auto st = retrieve_input_buffer(request, in, &in_sz);
-
-        if (!NT_SUCCESS(st)) {
-                return st;
-        } else if (in_sz != sizeof(*in)) {
-                return STATUS_INVALID_BUFFER_SIZE;
-        } else if (in->size != in_sz) {
-                Trace(TRACE_LEVEL_ERROR, "isolate_port_volume.size %lu != sizeof %Iu", in->size, in_sz);
-                return USBIP_ERROR_ABI;
-        } else if (in->port <= 0 || (in->drive_letter && !is_drive_letter(in->drive_letter))) {
-                return STATUS_INVALID_PARAMETER;
-        }
-
-        size_t cb;
-        st = RtlStringCbLengthW(in->nt_device, sizeof(in->nt_device), &cb);
-        if (!(NT_SUCCESS(st) && cb)) {
-                return STATUS_INVALID_PARAMETER;
-        }
-
-        nt_device = {
-                .Length = static_cast<USHORT>(cb),
-                .MaximumLength = static_cast<USHORT>(cb + sizeof(*nt_device.Buffer)),
-                .Buffer = const_cast<wchar_t*>(in->nt_device)
-        };
-
-        return STATUS_SUCCESS;
-}
-
-_IRQL_requires_same_
-_IRQL_requires_(PASSIVE_LEVEL)
-PAGED NTSTATUS isolate_port_volume(_In_ WDFREQUEST request)
-{
-        PAGED_CODE();
-        WdfRequestSetInformation(request, 0);
-
-        const vhci::ioctl::isolate_port_volume *in;
-        UNICODE_STRING nt_device;
-        auto st = check_isolate_port_volume(request, in, nt_device);
-        if (!NT_SUCCESS(st)) {
-                return st;
-        }
-
-        vhci::ioctl::isolate_port_volume *out;
-        constexpr auto out_sz = out->output_size();
-        st = retrieve_output_buffer(request, out, out_sz);
-        if (!NT_SUCCESS(st)) {
-                return st;
-        }
-
-        bool is_admin;
-        vhci::device_owner owner;
-        st = get_caller_owner(request, is_admin, owner);
-        if (!NT_SUCCESS(st)) {
-                return st;
-        }
-
-        auto vhci = get_vhci(request);
-
-        wdf::ObjectRef device;
-        st = vhci::get_device(vhci, in->port, device);
-        if (!NT_SUCCESS(st)) {
-                return st;
-        }
-        auto &dev = *get_device_ctx(device.get());
-
-        if (!dev.is_isolated()) {
-                return STATUS_INVALID_DEVICE_REQUEST;
-        }
-
-        if (is_access_denied(dev, owner)) {
-                return STATUS_ACCESS_DENIED;
-        }
-
-        auto letter = in->drive_letter;
-        st = session::isolate_device_volume(request, dev, nt_device, letter);
-        if (NT_SUCCESS(st)) {
-                out->size = sizeof(*out);
-                out->drive_letter = letter;
-                WdfRequestSetInformation(request, out_sz);
-        }
-        return st;
-}
-
-_IRQL_requires_same_
-_IRQL_requires_(PASSIVE_LEVEL)
 PAGED auto get_port_isolation(_In_ WDFQUEUE queue, _In_ WDFREQUEST request)
 {
         PAGED_CODE();
@@ -1652,9 +1556,7 @@ PAGED auto get_port_isolation(_In_ WDFQUEUE queue, _In_ WDFREQUEST request)
         auto &attr = dev.attributes();
 
         if (pdo && dev.is_isolated()) {
-                if (save_pdo_properties(dev, pdo)) {
-                        set_filter_verified(dev);
-                }
+                set_filter_verified(dev);
         }
 
         out->size = sizeof(*out);
@@ -1788,9 +1690,6 @@ PAGED void device_control(
                 break;
         case vhci::ioctl::STOP_ATTACH_ATTEMPTS:
                 st = stop_attach_attempts(request);
-                break;
-        case vhci::ioctl::ISOLATE_PORT_VOLUME:
-                st = isolate_port_volume(request);
                 break;
         default:
                 st = handle_controller_ioctl(WdfIoQueueGetDevice(queue), request, ioctl);

@@ -17,7 +17,6 @@ namespace
 
 using namespace usbip;
 
-static_assert(se_group_logon_id == SE_GROUP_LOGON_ID);
 static_assert(sizeof(sid_blob::data) == SECURITY_MAX_SID_SIZE);
 
 /**

@@ -310,7 +310,6 @@
     <ClCompile Include="taskbaricon.cpp" />
     <ClCompile Include="tree_comparator.cpp" />
     <ClCompile Include="utils.cpp" />
-    <ClCompile Include="volume_isolator.cpp" />
     <ClCompile Include="wusbip.cpp" />
     <ClCompile Include="font.cpp" />
     <ClCompile Include="wxutils.cpp" />
@@ -327,7 +326,6 @@
     <ClInclude Include="taskbaricon.h" />
     <ClInclude Include="tree_comparator.h" />
     <ClInclude Include="utils.h" />
-    <ClInclude Include="volume_isolator.h" />
     <ClInclude Include="wusbip.h" />
     <ClInclude Include="font.h" />
     <ClInclude Include="wxutils.h" />

@@ -28,6 +28,7 @@
 
 #include <strmini.h>
 #include <initguid.h>
+#include <devguid.h>
 #include <usbcamdi.h>
 #include <devpkey.h>
 #include <ntstrsafe.h>
@@ -527,20 +528,6 @@ PAGED auto harden_device_dacl(
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED bool is_usbccgp_driver(_In_opt_ const DRIVER_OBJECT *driver)
-{
-        PAGED_CODE();
-
-        if (!(driver && has_text(driver->DriverName))) {
-                return false;
-        }
-
-        DECLARE_CONST_UNICODE_STRING(name, L"\\Driver\\usbccgp");
-        return RtlEqualUnicodeString(&driver->DriverName, &name, true);
-}
-
-_IRQL_requires_same_
-_IRQL_requires_(PASSIVE_LEVEL)
 PAGED auto init_isolation_data(
         _Inout_ filter_ext &fltr, _Out_ ULONG &port, _Out_ vhci::isolation_data &iso, _Out_ UINT64 &device_id)
 {
@@ -553,15 +540,6 @@ PAGED auto init_isolation_data(
 
         if (fltr.is_function()) {
                 get_device_isolation(*fltr.parent, port, iso);
-                if (port && (iso.mode == vhci::isolation::session || iso.mode == vhci::isolation::user) &&
-                    is_usbccgp_driver(fltr.pdo->DriverObject)) {
-                        auto hub = fltr.parent;
-                        while (!hub->is_hub()) {
-                                hub = hub->parent;
-                        }
-                        vhci::isolation_data dummy;
-                        query_port_isolation(*hub, static_cast<int>(port), fltr.pdo, dummy);
-                }
                 return STATUS_SUCCESS;
         }
 
@@ -638,9 +616,11 @@ constexpr bool is_valid_string_list_probe(_In_ NTSTATUS st, _In_ ULONG req_sz)
         return st == STATUS_BUFFER_TOO_SMALL && is_valid_string_list_size(req_sz, max_bytes);
 }
 
+template<typename Pred>
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED bool check_hid_id_list(_In_ DEVICE_OBJECT *pdo, _In_ const DEVPROPKEY &key, _Out_ bool &query_failed)
+PAGED bool check_id_list(
+        _In_ DEVICE_OBJECT *pdo, _In_ const DEVPROPKEY &key, Pred pred, _Out_ bool &query_failed)
 {
         PAGED_CODE();
         query_failed = false;
@@ -682,7 +662,7 @@ PAGED bool check_hid_id_list(_In_ DEVICE_OBJECT *pdo, _In_ const DEVPROPKEY &key
                         return false;
                 }
 
-                if (is_hid_system_input_id(cur)) {
+                if (pred(cur)) {
                         return true;
                 }
 
@@ -699,14 +679,171 @@ PAGED bool is_hid_system_input_pdo(_In_ DEVICE_OBJECT *pdo, _Out_ bool &query_fa
         PAGED_CODE();
         query_failed = false;
 
-        if (check_hid_id_list(pdo, DEVPKEY_Device_CompatibleIds, query_failed)) {
+        if (check_id_list(pdo, DEVPKEY_Device_CompatibleIds, is_hid_system_input_id, query_failed)) {
                 return true;
         }
         if (query_failed) {
                 return false;
         }
 
-        return check_hid_id_list(pdo, DEVPKEY_Device_HardwareIds, query_failed);
+        return check_id_list(pdo, DEVPKEY_Device_HardwareIds, is_hid_system_input_id, query_failed);
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED bool is_storage_id(_In_ const UNICODE_STRING &id)
+{
+        PAGED_CODE();
+
+        DECLARE_CONST_UNICODE_STRING(class_id, L"USB\\Class_08");
+        DECLARE_CONST_UNICODE_STRING(class_prefix, L"USB\\Class_08&");
+
+        return RtlEqualUnicodeString(&id, &class_id, true) ||
+               RtlPrefixUnicodeString(&class_prefix, &id, true);
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED bool is_storage_service(_In_ DEVICE_OBJECT *pdo, _Out_ bool &query_failed)
+{
+        PAGED_CODE();
+        query_failed = false;
+
+        ULONG req_sz{};
+        DEVPROPTYPE prop_type{};
+        auto st = IoGetDevicePropertyData(pdo, &DEVPKEY_Device_Service, LOCALE_NEUTRAL, 0,
+                                          0, nullptr, &req_sz, &prop_type);
+        if (st == STATUS_OBJECT_NAME_NOT_FOUND) {
+                return false;
+        }
+
+        if (!is_valid_string_list_probe(st, req_sz)) {
+                query_failed = true;
+                return false;
+        }
+
+        auto buf_sz = req_sz;
+        unique_ptr buf(PagedPool, buf_sz + sizeof(wchar_t));
+        if (!buf) {
+                query_failed = true;
+                return false;
+        }
+
+        st = IoGetDevicePropertyData(pdo, &DEVPKEY_Device_Service, LOCALE_NEUTRAL, 0,
+                                     buf_sz, buf.get(), &req_sz, &prop_type);
+        if (!(NT_SUCCESS(st) && prop_type == DEVPROP_TYPE_STRING && is_valid_string_list_size(req_sz, buf_sz))) {
+                query_failed = true;
+                return false;
+        }
+
+        UNICODE_STRING svc;
+        st = RtlUnicodeStringInit(&svc, buf.get<wchar_t>());
+        if (!NT_SUCCESS(st)) {
+                query_failed = true;
+                return false;
+        }
+
+        const UNICODE_STRING services[] {
+                RTL_CONSTANT_STRING(L"USBSTOR"),
+                RTL_CONSTANT_STRING(L"UASPStor"),
+                RTL_CONSTANT_STRING(L"sfloppy"),
+        };
+
+        for (const auto &s: services) {
+                if (RtlEqualUnicodeString(&svc, &s, true)) {
+                        return true;
+                }
+        }
+
+        return false;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED bool is_storage_class_guid(_In_ DEVICE_OBJECT *pdo, _Out_ bool &query_failed)
+{
+        PAGED_CODE();
+        query_failed = false;
+
+        GUID cls{};
+        ULONG req_sz{};
+        DEVPROPTYPE prop_type{};
+        auto st = IoGetDevicePropertyData(pdo, &DEVPKEY_Device_ClassGuid, LOCALE_NEUTRAL, 0,
+                                          sizeof(cls), &cls, &req_sz, &prop_type);
+        if (st == STATUS_OBJECT_NAME_NOT_FOUND) {
+                return false;
+        }
+
+        if (!(NT_SUCCESS(st) && prop_type == DEVPROP_TYPE_GUID && req_sz == sizeof(cls))) {
+                query_failed = true;
+                return false;
+        }
+
+        const GUID *classes[] {
+                &GUID_DEVCLASS_DISKDRIVE,
+                &GUID_DEVCLASS_CDROM,
+                &GUID_DEVCLASS_FLOPPYDISK,
+                &GUID_DEVCLASS_TAPEDRIVE,
+                &GUID_DEVCLASS_SCSIADAPTER,
+                &GUID_DEVCLASS_MTD,
+                &GUID_DEVCLASS_VOLUME,
+        };
+
+        for (auto g: classes) {
+                if (cls == *g) {
+                        return true;
+                }
+        }
+
+        return false;
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED bool is_storage_pdo(_In_ DEVICE_OBJECT *pdo, _Out_ bool &query_failed)
+{
+        PAGED_CODE();
+        query_failed = false;
+
+        if (check_id_list(pdo, DEVPKEY_Device_CompatibleIds, is_storage_id, query_failed)) {
+                return true;
+        }
+        if (query_failed) {
+                return false;
+        }
+
+        if (check_id_list(pdo, DEVPKEY_Device_HardwareIds, is_storage_id, query_failed)) {
+                return true;
+        }
+        if (query_failed) {
+                return false;
+        }
+
+        if (is_storage_service(pdo, query_failed)) {
+                return true;
+        }
+        if (query_failed) {
+                return false;
+        }
+
+        return is_storage_class_guid(pdo, query_failed);
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
+PAGED auto deny_storage_pdo(_In_ const filter_ext &fltr, _In_ ULONG port)
+{
+        PAGED_CODE();
+
+        bool query_failed{};
+        if (is_storage_pdo(fltr.pdo, query_failed) || query_failed) {
+                Trace(TRACE_LEVEL_WARNING,
+                      "PDO %04x, port %lu, USB storage device is not supported in isolated modes; use isolation::none",
+                      ptr04x(fltr.pdo), port);
+                return STATUS_ACCESS_DENIED;
+        }
+
+        return STATUS_SUCCESS;
 }
 
 _IRQL_requires_same_
@@ -726,6 +863,11 @@ PAGED auto apply_user_isolation(
                 return STATUS_DEVICE_CONFIGURATION_ERROR;
         }
 
+        auto st = deny_storage_pdo(fltr, port);
+        if (!NT_SUCCESS(st)) {
+                return st;
+        }
+
         if (fltr.is_function() && is_hid_usb_driver(fltr.pdo->DriverObject)) {
                 bool query_failed{};
                 if (is_hid_system_input_pdo(fltr.pdo, query_failed) || query_failed) {
@@ -736,7 +878,7 @@ PAGED auto apply_user_isolation(
                 }
         }
 
-        auto st = clear_session_id(fltr.pdo, port);
+        st = clear_session_id(fltr.pdo, port);
         if (NT_SUCCESS(st)) {
                 st = harden_device_dacl(fltr.pdo, port, iso);
         }
@@ -771,7 +913,10 @@ PAGED auto do_apply_isolation(_Inout_ filter_ext &fltr)
                 break;
         case isolation::session:
                 fltr.self->Characteristics |= FILE_DEVICE_SECURE_OPEN;
-                st = stamp_session_id(fltr.pdo, port, iso);
+                st = deny_storage_pdo(fltr, port);
+                if (NT_SUCCESS(st)) {
+                        st = stamp_session_id(fltr.pdo, port, iso);
+                }
                 if (NT_SUCCESS(st)) {
                         st = harden_device_dacl(fltr.pdo, port, iso);
                 }

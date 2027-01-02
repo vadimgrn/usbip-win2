@@ -58,11 +58,10 @@ USBIP_API const char *get_tcp_port() noexcept;
 
 /**
  * Creates a manual-reset event for cancelling operations.
- * The event can be passed as cancel_event to connect() or isolate_port_volumes().
+ * The event can be passed as cancel_event to connect().
  * @param initial_state whether the event is initially signaled
  * @return event handle, or an invalid NullableHandle on failure (call GetLastError())
  * @see connect
- * @see isolate_port_volumes
  */
 USBIP_API NullableHandle create_cancel_event(_In_ bool initial_state = false) noexcept;
 

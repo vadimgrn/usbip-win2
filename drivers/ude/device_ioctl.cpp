@@ -10,7 +10,7 @@
 #include "wsk_context.h"
 #include "device.h"
 #include "endpoint_list.h"
-#include "volume_isolation.h"
+#include "isolation.h"
 #include "request_list.h"
 #include "wsk_receive.h"
 #include "proto.h"

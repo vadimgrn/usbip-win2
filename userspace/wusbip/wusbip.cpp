@@ -559,13 +559,6 @@ MainFrame* MainFrame::create(_In_ Handle read, _In_ int appearance)
 {
         auto frame = new MainFrame(std::move(read), appearance);
 
-        frame->m_volume_isolator.start([frame] (int port, DWORD err) {
-                frame->CallAfter([port, err] {
-                        wxLogError(_("Storage volume isolation failed on port %d\nError %lu\n%s"),
-                                   port, err, get_last_error_msg(err));
-                });
-        });
-
         frame->m_state_reader.start(
                 [frame] (device_state st) {
                         frame->QueueEvent(new DeviceStateEvent(std::move(st)));
@@ -606,7 +599,6 @@ MainFrame::~MainFrame()
 void MainFrame::stop_workers()
 {
         m_state_reader.stop();
-        m_volume_isolator.stop();
 }
 
 void MainFrame::check_view_appearance(_In_ int appearance)
@@ -788,12 +780,6 @@ void MainFrame::notify_device_state(_In_ const device_state &st)
                 if (!st.device.config.user.empty()) {
                         entry.user = st.device.config.user;
                 }
-        }
-
-        if (st.state == state::plugged && st.device.port > 0) {
-                m_volume_isolator.enqueue(st.device.port, st.source_id);
-        } else if ((st.state == state::disconnected || st.state == state::unplugged) && st.device.port > 0) {
-                m_volume_isolator.cleanup(st.device.port, st.source_id);
         }
 
         if (m_taskbar_icon && m_taskbar_icon->IsIconInstalled()) {
@@ -1170,14 +1156,10 @@ DWORD MainFrame::attach(_In_ device_config cfg)
 
         auto msg = make_device_url(cfg.location);
         DWORD err = ERROR_CAN_NOT_COMPLETE;
-        auto f = [this, &err, cfg = std::move(cfg), vhci = get_vhci().get()] (std::stop_token stoken)
+        auto f = [&err, cfg = std::move(cfg), vhci = get_vhci().get()] (std::stop_token)
         {
                 auto port = vhci::attach(vhci, cfg);
                 err = port > 0 ? ERROR_SUCCESS : GetLastError();
-
-                if (!err) {
-                        err = m_volume_isolator.isolate_sync(vhci, port, stoken);
-                }
         };
 
         if (!run_cancellable(this, msg, _("Attaching"), std::move(f), cancel_vhci_io)) {

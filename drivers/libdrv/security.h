@@ -41,18 +41,6 @@ _IRQL_requires_(PASSIVE_LEVEL)
 PAGED NTSTATUS get_requestor_sid(_In_ IRP *irp, _Out_ sid_blob &result);
 
 /*
- * Retrieves the logon session SID (SE_GROUP_LOGON_ID) of the caller who issued the IRP.
- *
- * @param irp caller request
- * @param result out buffer for SID bytes and length
- * @return STATUS_SUCCESS on success, STATUS_NOT_FOUND if the token has no logon SID,
- *         STATUS_NO_TOKEN if no token is available, or another NTSTATUS failure code.
- */
-_IRQL_requires_same_
-_IRQL_requires_(PASSIVE_LEVEL)
-PAGED NTSTATUS get_requestor_logon_sid(_In_ IRP *irp, _Out_ sid_blob &result);
-
-/*
  * The Terminal Server session that issued the request, or session::invalid if it cannot be
  * determined (e.g. a kernel-mode request), which denies ownership by design.
  * Honors thread impersonation tokens (failing closed below SecurityImpersonation),
@@ -160,15 +148,6 @@ _IRQL_requires_(PASSIVE_LEVEL)
 PAGED NTSTATUS sid_from_hex(_Out_ sid_blob &sid, _In_ const UNICODE_STRING &hex);
 
 /*
- * Sets a protected volume/disk DACL on a device object (and its attached stack via
- * IopSetDeviceSecurityDescriptors) without opening a file handle or sending IRPs.
- */
-_IRQL_requires_same_
-_IRQL_requires_(PASSIVE_LEVEL)
-PAGED NTSTATUS set_volume_dacl(
-        _In_ DEVICE_OBJECT *devobj, _In_ const sid_blob &user_sid, _In_ const sid_blob &logon_sid);
-
-/*
  * Sets a protected DACL on a device object (and its attached device stack via
  * IopSetDeviceSecurityDescriptors) granting GENERIC_ALL to SYSTEM, LOCAL SERVICE,
  * NETWORK SERVICE, and user_sid (omitting Everyone and Administrators).
@@ -176,22 +155,5 @@ PAGED NTSTATUS set_volume_dacl(
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED NTSTATUS set_device_dacl(_In_ DEVICE_OBJECT *devobj, _In_ const sid_blob &user_sid);
-
-/*
- * Removes \GLOBAL??\<drive_letter>: if and only if its target matches expected_nt_device.
- */
-_IRQL_requires_same_
-_IRQL_requires_(PASSIVE_LEVEL)
-PAGED NTSTATUS remove_global_drive_letter(
-        _In_ wchar_t drive_letter, _In_ const UNICODE_STRING &expected_nt_device);
-
-/*
- * Scans \GLOBAL??\A: through \GLOBAL??\Z: and removes the symbolic link whose target
- * matches expected_nt_device.
- */
-_IRQL_requires_same_
-_IRQL_requires_(PASSIVE_LEVEL)
-PAGED NTSTATUS remove_global_drive_letter(
-        _In_ const UNICODE_STRING &expected_nt_device, _Out_ wchar_t &drive_letter);
 
 } // namespace libdrv

@@ -11,7 +11,6 @@
 #include "device_ioctl.h"
 #include "endpoint_list.h"
 #include "isolation.h"
-#include "volume_isolation.h"
 
 #include <usbip/offsetof_ex.h>
 #include <libdrv/dbgcommon.h>

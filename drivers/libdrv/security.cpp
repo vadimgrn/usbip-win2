@@ -284,48 +284,6 @@ PAGED inline auto add_ace(_Inout_ ACL *acl, _In_ PSID sid)
 template<auto ace_cnt>
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED auto init_volume_acl(
-        _Out_writes_bytes_(acl_size) ACL *acl, _In_ ULONG acl_size,
-        _In_ const sid_blob &user_sid, _In_ const sid_blob &logon_sid)
-{
-        PAGED_CODE();
-
-        auto st = RtlCreateAcl(acl, acl_size, ACL_REVISION);
-        if (!NT_SUCCESS(st)) {
-                return st;
-        }
-
-        static_assert(ace_cnt == 3); // SYSTEM, user_sid, logon_sid
-
-        st = add_ace(acl, SeExports->SeLocalSystemSid);
-        if (!NT_SUCCESS(st)) {
-                return st;
-        }
-
-        if (NT_ASSERT(libdrv::is_valid(user_sid)); // already validated by set_volume_dacl
-            !libdrv::is_system_sid(user_sid)) {
-
-                st = add_ace(acl, const_cast<UCHAR*>(user_sid.data));
-                if (!NT_SUCCESS(st)) {
-                        return st;
-                }
-        }
-
-        if (libdrv::is_valid(logon_sid) && logon_sid != user_sid && // logon_sid is optional
-            !libdrv::is_system_sid(logon_sid)) {
-
-                st = add_ace(acl, const_cast<UCHAR*>(logon_sid.data));
-                if (!NT_SUCCESS(st)) {
-                        return st;
-                }
-        }
-
-        return STATUS_SUCCESS;
-}
-
-template<auto ace_cnt>
-_IRQL_requires_same_
-_IRQL_requires_(PASSIVE_LEVEL)
 PAGED auto init_device_acl(
         _Out_writes_bytes_(acl_size) ACL *acl, _In_ ULONG acl_size, _In_ const sid_blob &user_sid)
 {
@@ -448,35 +406,6 @@ PAGED NTSTATUS libdrv::get_requestor_sid(_In_ IRP *irp, _Out_ sid_blob &result)
         libdrv::pool_ptr<TOKEN_USER> del(tu);
 
         return assign_sid(result, tu->User.Sid);
-}
-
-_IRQL_requires_same_
-_IRQL_requires_(PASSIVE_LEVEL)
-PAGED NTSTATUS libdrv::get_requestor_logon_sid(_In_ IRP *irp, _Out_ sid_blob &result)
-{
-        PAGED_CODE();
-        result = {};
-
-        auto token = reference_caller_token(irp);
-        if (!token) {
-                return STATUS_NO_TOKEN;
-        }
-
-        TOKEN_GROUPS *tg{};
-        auto st = SeQueryInformationToken(token.get(), TokenGroups, reinterpret_cast<PVOID*>(&tg));
-        if (!NT_SUCCESS(st)) {
-                return st;
-        }
-        libdrv::pool_ptr<TOKEN_GROUPS> del(tg);
-
-        for (ULONG i = 0; i < tg->GroupCount; ++i) {
-                if (const auto &g = tg->Groups[i];
-                    (g.Attributes & se_group_logon_id) == se_group_logon_id) {
-                        return assign_sid(result, g.Sid);
-                }
-        }
-
-        return STATUS_NOT_FOUND;
 }
 
 _IRQL_requires_same_
@@ -706,38 +635,6 @@ PAGED NTSTATUS libdrv::sid_from_hex(_Out_ sid_blob &sid, _In_ const UNICODE_STRI
 }
 
 /*
- * ACL itself has alignof(ACL) == 2 (USHORT fields only), but RtlCreateAcl and
- * ACCESS_ALLOWED_ACE require 4-byte (ULONG) alignment.
- *
- * Zero-initialize acl_buf: RtlCreateAcl sets AclSize = sizeof(acl_buf) without
- * clearing the buffer, and ZwSetSecurityObject copies all AclSize bytes (including
- * unused trailing slack space when SIDs are shorter than SECURITY_MAX_SID_SIZE),
- * which would otherwise leak uninitialized kernel stack memory.
- */
-_IRQL_requires_same_
-_IRQL_requires_(PASSIVE_LEVEL)
-PAGED NTSTATUS libdrv::set_volume_dacl(
-        _In_ DEVICE_OBJECT *devobj, _In_ const sid_blob &user_sid, _In_ const sid_blob &logon_sid)
-{
-        PAGED_CODE();
-
-        if (!(devobj && is_valid(user_sid))) {
-                return STATUS_INVALID_PARAMETER;
-        }
-
-        constexpr auto ace_cnt = 3; // SYSTEM, user_sid, logon_sid
-        alignas(ULONG) UCHAR acl_buf[max_acl_size(ace_cnt)] {};
-        auto acl = reinterpret_cast<ACL*>(acl_buf);
-
-        auto st = init_volume_acl<ace_cnt>(acl, sizeof(acl_buf), user_sid, logon_sid);
-        if (!NT_SUCCESS(st)) {
-                return st;
-        }
-
-        return set_object_dacl(devobj, acl);
-}
-
-/*
  * Opening a DEVICE_OBJECT directly via ObOpenObjectByPointer produces a kernel handle
  * with FileObject == NULL. Calling ZwSetSecurityObject on that handle invokes
  * ntoskrnl!IopGetSetSecurityObject -> IopSetDeviceSecurityDescriptors, which walks
@@ -749,6 +646,14 @@ PAGED NTSTATUS libdrv::set_volume_dacl(
  * SeLocalSystemSid and user_sid so Session 0 system services and UMDF hosts
  * (WUDFHost.exe, Audiosrv, FrameServer, SCardSvr) can open the device stack,
  * matching is_service_sid() in ude_filter.
+ *
+ * ACL itself has alignof(ACL) == 2 (USHORT fields only), but RtlCreateAcl and
+ * ACCESS_ALLOWED_ACE require 4-byte (ULONG) alignment.
+ *
+ * Zero-initialize acl_buf: RtlCreateAcl sets AclSize = sizeof(acl_buf) without
+ * clearing the buffer, and ZwSetSecurityObject copies all AclSize bytes (including
+ * unused trailing slack space when SIDs are shorter than SECURITY_MAX_SID_SIZE),
+ * which would otherwise leak uninitialized kernel stack memory.
  */
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -770,73 +675,4 @@ PAGED NTSTATUS libdrv::set_device_dacl(_In_ DEVICE_OBJECT *devobj, _In_ const si
         }
 
         return set_object_dacl(devobj, acl);
-}
-
-_IRQL_requires_same_
-_IRQL_requires_(PASSIVE_LEVEL)
-PAGED NTSTATUS libdrv::remove_global_drive_letter(
-        _In_ wchar_t drive_letter, _In_ const UNICODE_STRING &expected_nt_device)
-{
-        PAGED_CODE();
-
-        if (!(is_drive_letter(drive_letter) && has_text(expected_nt_device))) {
-                return STATUS_INVALID_PARAMETER;
-        }
-
-        wchar_t link_buf[] { L'\\', L'G', L'L', L'O', L'B', L'A', L'L', L'?', L'?', L'\\', drive_letter, L':' };
-        UNICODE_STRING link_name {
-                .Length = sizeof(link_buf),
-                .MaximumLength = sizeof(link_buf),
-                .Buffer = link_buf
-        };
-
-        OBJECT_ATTRIBUTES attr;
-        InitializeObjectAttributes(&attr, &link_name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, nullptr, nullptr);
-
-        HANDLE hlink;
-        auto st = ZwOpenSymbolicLinkObject(&hlink, SYMBOLIC_LINK_QUERY | DELETE, &attr);
-        if (!NT_SUCCESS(st)) {
-                return st;
-        }
-        libdrv::zw_handle del(hlink);
-
-        wchar_t target_buf[MAX_PATH];
-        UNICODE_STRING target {
-                .MaximumLength = sizeof(target_buf),
-                .Buffer = target_buf
-        };
-
-        st = ZwQuerySymbolicLinkObject(hlink, &target, nullptr);
-        if (!NT_SUCCESS(st)) {
-                return st;
-        }
-
-        if (!RtlEqualUnicodeString(&target, &expected_nt_device, true)) {
-                return STATUS_OBJECT_NAME_NOT_FOUND;
-        }
-
-        return ZwMakeTemporaryObject(hlink);
-}
-
-_IRQL_requires_same_
-_IRQL_requires_(PASSIVE_LEVEL)
-PAGED NTSTATUS libdrv::remove_global_drive_letter(
-        _In_ const UNICODE_STRING &expected_nt_device, _Out_ wchar_t &drive_letter)
-{
-        PAGED_CODE();
-        drive_letter = L'\0';
-
-        if (!has_text(expected_nt_device)) {
-                return STATUS_INVALID_PARAMETER;
-        }
-
-        for (wchar_t ch = L'A'; ch <= L'Z'; ++ch) {
-                auto st = remove_global_drive_letter(ch, expected_nt_device);
-                if (NT_SUCCESS(st)) {
-                        drive_letter = ch;
-                        return st;
-                }
-        }
-
-        return STATUS_OBJECT_NAME_NOT_FOUND;
 }

@@ -12,7 +12,6 @@
 #include <libusbip/remote.h>
 #include <libusbip/vhci.h>
 #include <libusbip/persistent.h>
-#include <libusbip/volume_isolation.h>
 
 #include <unordered_set>
 #include <utility>
@@ -136,22 +135,5 @@ int main(int argc, char*[])
         std::vector<device_config> pdevs{ cfg };
         [[maybe_unused]] auto set_pers = vhci::set_persistent(dev.get(), pdevs);
         [[maybe_unused]] auto get_pers = vhci::get_persistent(dev.get());
-
-        // volume_isolation.h
-        if (auto vols = isolate_port_volumes(dev.get(), 1); vols && !vols->empty()) {
-                [[maybe_unused]] auto &nt_dev = vols->front().nt_device;
-                [[maybe_unused]] auto letter = vols->front().drive_letter;
-                cleanup_isolated_volumes(*vols);
-        }
-        if (auto vols = isolate_port_volumes(dev.get(), 1, 100, nullptr); vols && !vols->empty()) {
-                [[maybe_unused]] auto &nt_dev = vols->front().nt_device;
-                [[maybe_unused]] auto letter = vols->front().drive_letter;
-                cleanup_isolated_volumes(*vols);
-        }
-#if __cplusplus >= 202002L || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002L)
-        if (auto vols = isolate_port_volumes(dev.get(), 1, 100, ssrc.get_token()); vols && !vols->empty()) {
-                [[maybe_unused]] auto &nt_dev = vols->front().nt_device;
-        }
-#endif
 }
 

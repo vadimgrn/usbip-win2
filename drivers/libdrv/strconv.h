@@ -10,28 +10,6 @@ namespace libdrv
 {
 
 _IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
-constexpr auto isdigit(_In_ wchar_t ch)
-{
-        return ch <= L'9' && ch >= L'0';
-}
-
-_IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
-constexpr wchar_t ascii_toupper(_In_ wchar_t ch)
-{
-        return ch >= L'a' && ch <= L'z' ? ch - L'a' + L'A' : ch;
-}
-
-_IRQL_requires_same_
-_IRQL_requires_max_(DISPATCH_LEVEL)
-constexpr auto is_drive_letter(_In_ wchar_t ch)
-{
-        ch = ascii_toupper(ch);
-        return ch >= L'A' && ch <= L'Z';
-}
-
-_IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
 PAGED NTSTATUS unicode_to_utf8(_Inout_ UTF8_STRING &dst, _In_ const UNICODE_STRING &src);
 

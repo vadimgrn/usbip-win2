@@ -10,7 +10,7 @@
 #include "vhci.h"
 #include "driver.h"
 #include "persistent.h"
-#include "volume_isolation.h"
+#include "isolation.h"
 #include "ring_buffer.h"
 #include "device_ioctl.h"
 #include "request_list.h"
@@ -84,7 +84,7 @@ void device_cleanup(_In_ WDFOBJECT object)
 /*
  * Not PAGED: EvtDestroyCallback on a UDECXUSBDEVICE can be invoked at DISPATCH_LEVEL.
  * Keep ctx_ext alive until all WdfObjectReference(device) holders have dropped their
- * references so concurrent callers (e.g. volume isolation, IOCTLs) can safely read
+ * references so concurrent callers (e.g. IOCTLs) can safely read
  * dev.attributes() after UdecxUsbDevicePlugOutAndDelete runs device_cleanup.
  */
 _Function_class_(EVT_WDF_OBJECT_CONTEXT_DESTROY)
@@ -809,9 +809,6 @@ PAGED NTSTATUS usbip::device::create(_Out_ UDECXUSBDEVICE &device, _In_ WDFDEVIC
         ext.ctx = &ctx;
 
         st = init_device(device, ctx);
-        if (NT_SUCCESS(st) && (ctx.is_session_isolated() || ctx.is_user_isolated())) {
-                st = session::init_device_isolation(device);
-        }
 
         if (NT_SUCCESS(st)) {
                 WdfObjectReference(ctx_ext); // owned by device until device_destroy
@@ -924,8 +921,6 @@ PAGED wdm::object_reference usbip::device::detach(
 
         wdf::ObjectRef ref(dev.ctx_ext); // prevent its destruction after UdecxUsbDevicePlugOutAndDelete
         auto &ext = get_device_ctx_ext(dev.ctx_ext);
-
-        session::clear_pdo_properties(dev);
 
         if (plugout_and_delete) {
                 if (was_plugged) {
