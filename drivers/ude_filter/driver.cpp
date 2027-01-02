@@ -199,6 +199,9 @@ PAGED bool is_hub_reset_allowed(_Inout_ filter_ext &hub, _In_ IRP *irp, _In_ ULO
 
         for (auto e = hub.children.Flink; e != &hub.children; e = e->Flink) {
                 auto child = CONTAINING_RECORD(e, filter_ext, device.sibling_entry);
+                if (!is_device_present(*child)) {
+                        continue;
+                }
                 auto iso = get_isolation(*child);
                 if (!is_isolation_access_allowed(iso, caller_sid, session_id)) {
                         return false;

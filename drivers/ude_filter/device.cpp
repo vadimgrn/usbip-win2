@@ -524,6 +524,9 @@ PAGED bool usbip::get_hub_port_isolation(
 
         for (auto e = hub.children.Flink; e != &hub.children; e = e->Flink) {
                 auto child = CONTAINING_RECORD(e, filter_ext, device.sibling_entry);
+                if (!is_device_present(*child)) {
+                        continue;
+                }
 
                 ULONG child_port;
                 vhci::isolation_data child_iso;

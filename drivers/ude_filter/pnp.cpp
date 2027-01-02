@@ -272,7 +272,7 @@ PAGED bool is_hard_remove(_In_ const filter_ext &fltr)
 {
         PAGED_CODE();
 
-        if (fltr.is_hub() || !is_bus_present(fltr) || is_surprise_removed(fltr)) {
+        if (fltr.is_hub() || !is_device_present(fltr)) {
                 return true;
         }
 
@@ -287,6 +287,27 @@ PAGED bool is_hard_remove(_In_ const filter_ext &fltr)
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
+PAGED void reset_device_isolation(_Inout_ filter_ext &fltr)
+{
+        PAGED_CODE();
+        NT_ASSERT(!fltr.is_hub());
+
+        ULONG port{};
+        vhci::isolation_data iso;
+        get_device_isolation(fltr, port, iso);
+        if (iso.mode == vhci::isolation::session) {
+                clear_session_id(fltr.pdo, port);
+        }
+
+        fltr.self->Characteristics |= FILE_DEVICE_SECURE_OPEN;
+        if (fltr.is_device()) {
+                set_device_id(fltr, 0);
+        }
+        set_device_isolation(fltr, 0, { .mode = isolation_invalid });
+}
+
+_IRQL_requires_same_
+_IRQL_requires_(PASSIVE_LEVEL)
 PAGED auto remove_device(_Inout_ filter_ext &fltr, _In_ IRP *irp, _Inout_ remove_lock_guard &lock)
 {
         PAGED_CODE();
@@ -297,18 +318,7 @@ PAGED auto remove_device(_Inout_ filter_ext &fltr, _In_ IRP *irp, _Inout_ remove
                 NT_ASSERT(!fltr.is_hub());
                 set_removing(fltr, false);
 
-                ULONG port{};
-                vhci::isolation_data iso;
-                get_device_isolation(fltr, port, iso);
-                if (iso.mode == vhci::isolation::session) {
-                        clear_session_id(fltr.pdo, port);
-                }
-
-                fltr.self->Characteristics |= FILE_DEVICE_SECURE_OPEN;
-                if (fltr.is_device()) {
-                        set_device_id(fltr, 0);
-                }
-                set_device_isolation(fltr, 0, { .mode = isolation_invalid });
+                reset_device_isolation(fltr);
                 destroy_relations(fltr.previous);
 
                 irp->IoStatus.Status = STATUS_SUCCESS;
@@ -862,6 +872,9 @@ PAGED NTSTATUS usbip::pnp(_In_ DEVICE_OBJECT *devobj, _In_ IRP *irp)
         case IRP_MN_SURPRISE_REMOVAL:
                 set_removing(fltr, true);
                 set_surprise_removed(fltr, true);
+                if (!fltr.is_hub()) {
+                        reset_device_isolation(fltr);
+                }
                 irp->IoStatus.Status = STATUS_SUCCESS;
                 break;
         case IRP_MN_REMOVE_DEVICE:

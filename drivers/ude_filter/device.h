@@ -212,6 +212,13 @@ inline void set_bus_present(_Inout_ filter_ext &fltr, _In_ bool present)
 
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
+inline bool is_device_present(_In_ const filter_ext &fltr)
+{
+        return is_bus_present(fltr) && !is_surprise_removed(fltr);
+}
+
+_IRQL_requires_same_
+_IRQL_requires_max_(DISPATCH_LEVEL)
 inline DEVICE_OBJECT* get_hub_vhci(_In_ const filter_ext &hub)
 {
         NT_ASSERT(hub.is_hub());
