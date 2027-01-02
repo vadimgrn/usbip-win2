@@ -33,6 +33,8 @@ using namespace libdrv;
  * canceled is set under reattach.lock when removed/canceled so WdfRequestReuse()
  * clearing WDF's internal cancellation state cannot resurrect a stopped retry.
  */
+enum class send_state : UCHAR { idle, sending, sent };
+
 struct attach_ctx
 {
         LIST_ENTRY entry; // head is vhci_ctx::reattach.requests, protected by reattach.lock
@@ -49,9 +51,10 @@ struct attach_ctx
         ULONG location_hash; // hash(host,port,busid)
         LONG canceled; // use set_flag/get_flag
 
-        bool in_flight; // protected by reattach.lock
+        send_state state; // protected by reattach.lock
         bool delete_pending; // protected by reattach.lock
         bool active_counted; // tracked in vhci_ctx::reattach.active_cnt
+        ULONG send_gen; // protected by reattach.lock
         ULONG cancel_refs; // protected by reattach.lock
 
         vhci::isolation_data iso; // isolation mode and owner of the device being (re)attached
@@ -89,7 +92,7 @@ void delete_attach_request(_In_ WDFREQUEST request)
 
         {
                 wdm::spin_lock lck(vhci.reattach.lock);
-                NT_ASSERT(!r.in_flight);
+                NT_ASSERT(r.state == send_state::idle);
                 NT_ASSERT(!r.delete_pending);
 
                 reattach_req_remove_locked(vhci, r);
@@ -330,8 +333,8 @@ auto reattach_req_remove(
 
                 set_flag(r.canceled);
                 timer_stopped = WdfTimerStop(r.timer, false);
-                NT_ASSERT(!(timer_stopped && r.in_flight));
-                cancel_sent = !timer_stopped && r.in_flight;
+                NT_ASSERT(!(timer_stopped && r.state != send_state::idle));
+                cancel_sent = !timer_stopped && r.state == send_state::sent;
                 if (cancel_sent) {
                         ++r.cancel_refs;
                 }
@@ -637,7 +640,8 @@ void on_plugin_hardware(
 
         {
                 wdm::spin_lock lck(vhci.reattach.lock);
-                req.in_flight = false;
+                NT_ASSERT(req.state == send_state::sending || req.state == send_state::sent);
+                req.state = send_state::idle;
         }
 
         auto retry_cnt = req.retry_cnt++; // from zero
@@ -709,14 +713,16 @@ void send_plugin_hardware(
         auto &r = *get_attach_ctx(request);
         auto &vhci = *get_vhci_ctx(r.vhci);
 
+        ULONG send_gen{};
         {
                 wdm::spin_lock lck(vhci.reattach.lock);
                 if (auto reason = cancel_reason(r, vhci)) {
                         TraceDbg("req %04x, %s before send", ptr04x(request), reason);
                         return;
                 }
-                NT_ASSERT(!r.in_flight);
-                r.in_flight = true;
+                NT_ASSERT(r.state == send_state::idle);
+                r.state = send_state::sending;
+                send_gen = ++r.send_gen;
                 ++r.cancel_refs; // keep request and context alive across WdfRequestSend
         }
 
@@ -728,7 +734,8 @@ void send_plugin_hardware(
 
                 {
                         wdm::spin_lock lck(vhci.reattach.lock);
-                        r.in_flight = false;
+                        NT_ASSERT(r.state == send_state::sending && r.send_gen == send_gen);
+                        r.state = send_state::idle;
                 }
                 delete_attach_request(request);
                 finish_cancel_ref(request);
@@ -738,8 +745,11 @@ void send_plugin_hardware(
         bool cancel_now{};
         {
                 wdm::spin_lock lck(vhci.reattach.lock);
-                if (r.in_flight && cancel_reason(r, vhci)) {
-                        cancel_now = true;
+                if (r.state == send_state::sending && r.send_gen == send_gen) {
+                        r.state = send_state::sent;
+                        if (cancel_reason(r, vhci)) {
+                                cancel_now = true;
+                        }
                 }
         }
 
