@@ -408,6 +408,7 @@ PAGED auto init_context(_In_ WDFDEVICE vhci)
 
         InitializeListHead(&ctx.events.fileobjects);
         InitializeListHead(&ctx.ports.pending_attaches);
+        KeInitializeSpinLock(&ctx.ports.lock);
         InitializeListHead(&ctx.reattach.requests);
         KeInitializeSpinLock(&ctx.reattach.lock);
         KeInitializeEvent(&ctx.reattach.drained_event, NotificationEvent, true);
@@ -417,12 +418,6 @@ PAGED auto init_context(_In_ WDFDEVICE vhci)
         WDF_OBJECT_ATTRIBUTES attr;
         WDF_OBJECT_ATTRIBUTES_INIT(&attr);
         attr.ParentObject = vhci;
-
-        st = WdfSpinLockCreate(&attr, &ctx.ports.lock);
-        if (!NT_SUCCESS(st)) {
-                Trace(TRACE_LEVEL_ERROR, "WdfSpinLockCreate %!STATUS!", st);
-                return st;
-        }
 
         for (WDFWAITLOCK* v[] { &ctx.events.lock, &ctx.ude_lock }; auto lck: v) {
                 st = WdfWaitLockCreate(&attr, lck);
@@ -1283,7 +1278,7 @@ void execute_irp_cancel(_Inout_ vhci_ctx &ctx, _In_ const pending_irp_cancel &it
 
         bool free_irp{};
         {
-                wdf::spinlock lck(ctx.ports.lock);
+                wdm::spin_lock lck(ctx.ports.lock);
                 auto &ext = get_device_ctx_ext(item.ext_mem);
                 NT_ASSERT(ext.attach.wsk_irp_refs);
                 free_irp = --ext.attach.wsk_irp_refs == 0;
@@ -1321,7 +1316,7 @@ NTSTATUS usbip::vhci::claim_roothub_port(_In_ UDECXUSBDEVICE device, _Out_ int &
 
         auto [begin, end] = get_port_range(vhci, dev.speed());
 
-        wdf::spinlock lck(vhci.ports.lock); // function must be resident, do not use PAGED
+        wdm::spin_lock lck(vhci.ports.lock); // function must be resident, do not use PAGED
 
         if (get_flag(vhci.removing)) {
                 return STATUS_CANCELLED;
@@ -1362,7 +1357,7 @@ int usbip::vhci::reclaim_roothub_port(_In_ UDECXUSBDEVICE device)
 
         int portnum = 0;
         {
-                wdf::spinlock lck(vhci.ports.lock);
+                wdm::spin_lock lck(vhci.ports.lock);
 
                 if (auto &port = dev.port) {
                         NT_ASSERT(is_valid_port(vhci, port));
@@ -1390,7 +1385,7 @@ bool usbip::vhci::has_device(_In_ WDFDEVICE vhci, _In_ ULONG location_hash)
         NT_ASSERT(location_hash);
 
         auto &ctx = *get_vhci_ctx(vhci);
-        wdf::spinlock lck(ctx.ports.lock);
+        wdm::spin_lock lck(ctx.ports.lock);
 
         for (int i = 0; i < ctx.ports.total; ++i) {
 
@@ -1444,7 +1439,7 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS usbip::vhci::register_pending_attach(_In_ WDFDEVICE vhci, _Inout_ device_ctx_ext &ext)
 {
         auto &ctx = *get_vhci_ctx(vhci);
-        wdf::spinlock lck(ctx.ports.lock);
+        wdm::spin_lock lck(ctx.ports.lock);
 
         if (get_flag(ctx.removing)) {
                 return STATUS_CANCELLED;
@@ -1476,7 +1471,7 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 void usbip::vhci::unregister_pending_attach(_In_ WDFDEVICE vhci, _Inout_ device_ctx_ext &ext)
 {
         auto &ctx = *get_vhci_ctx(vhci);
-        wdf::spinlock lck(ctx.ports.lock);
+        wdm::spin_lock lck(ctx.ports.lock);
         unregister_pending_attach_locked(ctx, ext);
 }
 
@@ -1486,7 +1481,7 @@ NTSTATUS usbip::vhci::arm_wsk_irp(
         _In_ WDFDEVICE vhci, _Inout_ device_ctx_ext &ext, _Inout_ libdrv::irp_ptr &irp)
 {
         auto &ctx = *get_vhci_ctx(vhci);
-        wdf::spinlock lck(ctx.ports.lock);
+        wdm::spin_lock lck(ctx.ports.lock);
 
         if (get_flag(ctx.removing) || get_flag(ext.attach.aborted)) {
                 return STATUS_CANCELLED;
@@ -1512,7 +1507,7 @@ NTSTATUS usbip::vhci::consume_wsk_irp(_In_ WDFDEVICE vhci, _Inout_ device_ctx_ex
         bool free_irp{};
 
         {
-                wdf::spinlock lck(ctx.ports.lock);
+                wdm::spin_lock lck(ctx.ports.lock);
                 NT_ASSERT(ext.attach.wsk_irp);
                 NT_ASSERT(ext.attach.wsk_irp_refs);
 
@@ -1539,7 +1534,7 @@ void usbip::vhci::abort_pending_attach(_In_ WDFDEVICE vhci, _Inout_ device_ctx_e
         pending_irp_cancel item;
 
         {
-                wdf::spinlock lck(ctx.ports.lock);
+                wdm::spin_lock lck(ctx.ports.lock);
                 item = mark_attach_aborted_locked(ext);
         }
 
@@ -1558,7 +1553,7 @@ int usbip::vhci::abort_pending_attaches(_In_ WDFDEVICE vhci, _In_ ULONG session_
                 bool found{};
 
                 {
-                        wdf::spinlock lck(ctx.ports.lock);
+                        wdm::spin_lock lck(ctx.ports.lock);
 
                         for (auto e = ctx.ports.pending_attaches.Flink; e != &ctx.ports.pending_attaches; e = e->Flink) {
                                 auto &ext = *CONTAINING_RECORD(e, device_ctx_ext, attach.entry);
@@ -1596,7 +1591,7 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 bool usbip::vhci::has_isolated_device(_In_ WDFDEVICE vhci)
 {
         auto &ctx = *get_vhci_ctx(vhci);
-        wdf::spinlock lck(ctx.ports.lock);
+        wdm::spin_lock lck(ctx.ports.lock);
 
         for (int i = 0; i < ctx.ports.total; ++i) {
                 if (auto device = ctx.ports.devices[i]) {
@@ -1614,7 +1609,7 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
 bool usbip::vhci::has_isolated_storage_device(_In_ WDFDEVICE vhci)
 {
         auto &ctx = *get_vhci_ctx(vhci);
-        wdf::spinlock lck(ctx.ports.lock);
+        wdm::spin_lock lck(ctx.ports.lock);
 
         for (int i = 0; i < ctx.ports.total; ++i) {
 
@@ -1659,7 +1654,7 @@ NTSTATUS usbip::vhci::get_device(_In_ WDFDEVICE vhci, _In_ int port, _Out_ wdf::
                 return STATUS_INVALID_PARAMETER;
         }
 
-        wdf::spinlock lck(ctx.ports.lock);
+        wdm::spin_lock lck(ctx.ports.lock);
 
         if (auto hdev = ctx.ports.devices[port - 1]) {
                 NT_ASSERT(get_device_ctx(hdev)->port == port);

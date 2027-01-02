@@ -46,7 +46,7 @@ struct vhci_ctx
                 int pending_attaches_cnt;
                 UDECXUSBDEVICE *devices; // do not access directly, functions must be used
                 LIST_ENTRY pending_attaches; // device_ctx_ext::attach.entry
-                WDFSPINLOCK lock; // protects pending_attaches_cnt, devices, pending_attaches
+                KSPIN_LOCK lock; // embedded; protects pending_attaches_cnt, devices, pending_attaches
         } ports;
 
         struct {
@@ -233,7 +233,7 @@ struct device_ctx
 
         struct {
                 LIST_ENTRY list; // head for endpoint_ctx::entry, protected by lock
-                WDFSPINLOCK lock; // for endpoint_ctx::entry
+                KSPIN_LOCK lock; // embedded so it stays valid while a WdfObjectReference keeps device alive
                 EX_RUNDOWN_REF rundown;
                 LONG configured; // UdecxUsbEndpointCreate succeeded or endpoints_configure ran, use set_flag/get_flag
                 ude_config_state config_state;

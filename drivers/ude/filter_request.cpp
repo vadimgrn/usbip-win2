@@ -80,7 +80,7 @@ void update_pipe_properties(
                 }
                 auto endp = get_endpoint_ctx(endp_ref.get<UDECXUSBENDPOINT>());
 
-                wdf::spinlock lck(dev.endpoints.lock);
+                wdm::spin_lock lck(dev.endpoints.lock);
 
                 TraceDbg("pipes[%lu], EndpointAddress %#x{%s %s[%d]} -> PipeHandle %04x (was %04x)",
                         i, pipe.endpoint_address, usbd_pipe_type_str(usb_endpoint_type(endp->descriptor)),

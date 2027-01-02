@@ -615,23 +615,6 @@ PAGED auto prepare_init(_In_ _UDECXUSBDEVICE_INIT *init, _In_ usb_device_speed s
 
 _IRQL_requires_same_
 _IRQL_requires_(PASSIVE_LEVEL)
-PAGED auto create_spin_lock(_Out_ WDFSPINLOCK *handle, _In_ WDFOBJECT parent)
-{
-        PAGED_CODE();
-
-        WDF_OBJECT_ATTRIBUTES attr;
-        WDF_OBJECT_ATTRIBUTES_INIT(&attr);
-        attr.ParentObject = parent;
-
-        auto st = WdfSpinLockCreate(&attr, handle);
-        if (!NT_SUCCESS(st)) {
-                Trace(TRACE_LEVEL_ERROR, "WdfSpinLockCreate %!STATUS!", st);
-        }
-        return st;
-}
-
-_IRQL_requires_same_
-_IRQL_requires_(PASSIVE_LEVEL)
 PAGED auto init_device(_In_ UDECXUSBDEVICE device, _Inout_ device_ctx &dev)
 {
         PAGED_CODE();
@@ -641,6 +624,7 @@ PAGED auto init_device(_In_ UDECXUSBDEVICE device, _Inout_ device_ctx &dev)
         NT_ASSERT(dev.id);
 
         InitializeListHead(&dev.endpoints.list);
+        KeInitializeSpinLock(&dev.endpoints.lock);
         InitializeListHead(&dev.requests.sent);
         InitializeListHead(&dev.requests.completions);
         KeInitializeSpinLock(&dev.requests.lock);
@@ -656,11 +640,6 @@ PAGED auto init_device(_In_ UDECXUSBDEVICE device, _Inout_ device_ctx &dev)
         auto st = WdfWaitLockCreate(&attr, &dev.state_lock);
         if (!NT_SUCCESS(st)) {
                 Trace(TRACE_LEVEL_ERROR, "WdfWaitLockCreate %!STATUS!", st);
-                return st;
-        }
-
-        st = create_spin_lock(&dev.endpoints.lock, device);
-        if (!NT_SUCCESS(st)) {
                 return st;
         }
 
